@@ -181,6 +181,20 @@ struct PrismCamStudioTests {
         #expect(allQuadVisible)
 
         #expect(LayoutTemplate.allCases.count == 6)
+
+        // 7. Regression guard: EVERY template handles 0, 1, 2, 3, 4, and 5 layers without range traps
+        for count in [0, 1, 2, 3, 4, 5] {
+            for template in LayoutTemplate.allCases {
+                var layers = (0..<count).map { idx in
+                    SceneLayer(name: "L\(idx)", sourceID: UUID(), isVisible: true)
+                }
+                LayoutTemplateEngine.apply(template: template, to: &layers)
+                #expect(layers.count == count)
+                if count >= 1 {
+                    #expect(layers[0].isVisible)
+                }
+            }
+        }
     }
 
     // MARK: - 3. SharedFrameBridge Read/Write Pixel-for-Pixel Round-Trip

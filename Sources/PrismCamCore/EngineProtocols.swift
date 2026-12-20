@@ -316,8 +316,10 @@ public enum LayoutTemplateEngine {
             layers[0].transform.cornerRadius = 0
             layers[0].transform.borderWidth = 0
             layers[0].transform.dropShadow = false
-            for idx in 1..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 1 {
+                for idx in 1..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         case .pipBottomRight:
             layers[0].isVisible = true
@@ -332,8 +334,10 @@ public enum LayoutTemplateEngine {
                 layers[1].transform.borderWidth = 4
                 layers[1].transform.dropShadow = true
             }
-            for idx in 2..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 2 {
+                for idx in 2..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         case .pipTopRight:
             layers[0].isVisible = true
@@ -348,8 +352,10 @@ public enum LayoutTemplateEngine {
                 layers[1].transform.borderWidth = 4
                 layers[1].transform.dropShadow = true
             }
-            for idx in 2..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 2 {
+                for idx in 2..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         case .splitHorizontal:
             layers[0].isVisible = true
@@ -364,8 +370,10 @@ public enum LayoutTemplateEngine {
                 layers[1].transform.borderWidth = 0
                 layers[1].transform.dropShadow = false
             }
-            for idx in 2..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 2 {
+                for idx in 2..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         case .presenterBubble:
             layers[0].isVisible = true
@@ -381,8 +389,10 @@ public enum LayoutTemplateEngine {
                 layers[1].transform.borderColor = .accent
                 layers[1].transform.dropShadow = true
             }
-            for idx in 2..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 2 {
+                for idx in 2..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         case .quadGrid:
             let rects: [NormalizedRect] = [
@@ -398,8 +408,10 @@ public enum LayoutTemplateEngine {
                 layers[idx].transform.borderWidth = 1
                 layers[idx].transform.dropShadow = false
             }
-            for idx in 4..<layers.count {
-                layers[idx].isVisible = false
+            if layers.count > 4 {
+                for idx in 4..<layers.count {
+                    layers[idx].isVisible = false
+                }
             }
         }
     }

@@ -8,10 +8,10 @@
 - **License**: GNU General Public License v3.0 (GPLv3) — legally guaranteed free and open source forever
 - **Price**: $0 forever (no pro tiers, no watermarks, no accounts)
 - **Platform**: macOS 14.0 (Sonoma) or later on Apple Silicon (`arm64`: M1, M2, M3, M4, M5+)
-- **Latest Version**: v1.5.0
-- **Direct Notarized DMG**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.5.0/PrismCamStudio-1.5.0-arm64.dmg
+- **Latest Version**: v1.5.1
+- **Direct Notarized DMG**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.5.1/PrismCamStudio-1.5.1-arm64.dmg
 - **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
-- **Simple & Pro Modes + AI & Presentation Highlights (v1.5.0)**: Calm **Simple Mode** by default with 1-click switch to the full 8-tab **Pro Mode**, 1-click offline Face-Aware On-Device Auto-Tune (Apple Vision), opt-in loopback Keychain-authenticated Local MCP Bridge (`--mcp-bridge`) with HMAC server handshake & 4 built-in Director skills for Claude Desktop/Cursor/Antigravity, Direct Vision AI (Ollama/LM Studio auto-discovery + optional Keychain API keys), and Smart 1080p Screen Presentation Auto-Size for 4K/5K/ultrawide displays.
+- **Simple & Pro Modes + AI & Presentation Highlights (v1.5.1)**: Calm **Simple Mode** by default with 1-click switch to the full 8-tab **Pro Mode**, 1-click offline Face-Aware On-Device Auto-Tune (Apple Vision), opt-in loopback Keychain-authenticated Local MCP Bridge (`--mcp-bridge`) with HMAC server handshake & 4 built-in Director skills for Claude Desktop/Cursor/Antigravity, Direct Vision AI (Ollama/LM Studio auto-discovery + optional Keychain API keys), and Smart 1080p Screen Presentation Auto-Size for 4K/5K/ultrawide displays.
 - **Security & Privacy**: Zero telemetry, zero third-party dependencies, off-by-default token-authenticated local/LAN, MCP & mobile feeds, macOS Keychain secret storage with redacted project exports & persistent untrusted-import pause, Hardened Runtime with full library validation, GitHub Actions CI-signed, Apple notarized, and SLSA Build Provenance attested with SHA-256 checksums.
 - **Efficiency**: Engineered exclusively for Apple Silicon Unified Memory, precompiled TBDR Metal GPU shaders, zero-copy IOSurface overlays, async Neural Engine AI, and hardware VideoToolbox—noticeably lighter and less resource-intensive than cross-platform & paid webcam suites like ManyCam, with an idle-aware virtual camera extension.
 

@@ -47,12 +47,28 @@ public struct SimpleStudioInspectorView: View {
                 Text("AI Picture & Studio Director")
                     .font(.system(size: 12.5, weight: .bold))
                 Spacer()
-                Text("OFFLINE")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
+                if engine.project.mcpServerEnabled {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                        Text("MCP LIVE")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(Color.green)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .background(Color.green.opacity(0.15), in: Capsule())
+                    .help("Local MCP server active on 127.0.0.1:\(engine.project.mcpServerPort)")
+                } else {
+                    Text("ON-DEVICE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .help("1-Click Auto-Tune runs locally on Apple Silicon (no cloud required). Click AI Director… to enable MCP.")
+                }
             }
 
             Text("Instant Apple Vision Auto-Tune · Local MCP (Claude / Cursor / Antigravity) · Ollama")
@@ -379,8 +395,7 @@ public struct SimpleStudioInspectorView: View {
                 .font(.system(size: 11.5, weight: .medium))
             } else {
                 Button {
-                    _ = engine.addSource(kind: .screenDisplay, name: "Presentation Display", addLayerToCurrentPreset: true)
-                    engine.applyLayoutTemplate(.presenterBubble)
+                    engine.shareScreenWithPresenterBubble()
                 } label: {
                     Label("Share Screen (Auto-Fit 1080p + PiP)", systemImage: "rectangle.inset.filled.and.person.filled")
                         .font(.system(size: 11, weight: .semibold))

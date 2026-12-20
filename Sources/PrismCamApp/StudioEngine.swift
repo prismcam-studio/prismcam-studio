@@ -1147,7 +1147,30 @@ public final class StudioEngine: ObservableObject {
 
     public func applyLayoutTemplate(_ template: LayoutTemplate) {
         guard let pIdx = editingPresetIndex else { return }
+        if (template == .presenterBubble || template == .pipBottomRight || template == .pipTopRight),
+           project.presets[pIdx].layers.count >= 2 {
+            // Ensure presentation/screen/media fills the background (index 0) and webcam sits in the PiP/Bubble (index 1)
+            let kind0 = project.sources.first(where: { $0.id == project.presets[pIdx].layers[0].sourceID })?.kind
+            let kind1 = project.sources.first(where: { $0.id == project.presets[pIdx].layers[1].sourceID })?.kind
+            if kind0 == .webcam, let kind1, kind1 != .webcam {
+                project.presets[pIdx].layers.swapAt(0, 1)
+            }
+        }
         LayoutTemplateEngine.apply(template: template, to: &project.presets[pIdx].layers)
+        if project.presets[pIdx].layers.count < 2 && template != .singleFull {
+            notify("Add a 2nd source (or click Share Screen) to use \(template.rawValue).")
+        }
+    }
+
+    /// Adds a 1080p-auto-fitted presentation screen as the background layer (index 0)
+    /// and places your webcam cleanly in the Presenter Bubble overlay (index 1).
+    public func shareScreenWithPresenterBubble() {
+        let screenSrc = addSource(kind: .screenDisplay, name: "Presentation Display", addLayerToCurrentPreset: false)
+        guard let pIdx = editingPresetIndex else { return }
+        let screenLayer = SceneLayer(name: screenSrc.name, sourceID: screenSrc.id, isVisible: true)
+        project.presets[pIdx].layers.insert(screenLayer, at: 0)
+        applyLayoutTemplate(.presenterBubble)
+        notify("Sharing screen (1080p Smart Fit) with Presenter Bubble.")
     }
 
     public func isSourceFlippedHorizontal(_ sourceID: UUID) -> Bool {
@@ -1737,6 +1760,7 @@ public final class StudioEngine: ObservableObject {
             mcpServer.stop()
             notify("Local AI Bridge (MCP) stopped.")
         }
+        saveProjectQuietly()
     }
 
     /// Safely adds or updates ONLY the `"prismcam-studio"` entry inside Claude Desktop's config

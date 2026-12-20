@@ -2,6 +2,12 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.5.1] — 2026-12-20
+
+### Bug Fixes & UX Polish
+- **Fixed Single-Layer Layout Template Crash (Bubble / PiP / Split / Quad)**: Guarded all extra-layer hiding loops in `LayoutTemplateEngine.apply` so clicking **Bubble**, **PiP**, **Split**, or **2×2 Quad** on a preset with fewer than 2 (or 4) layers never triggers a Swift range fatal trap (`2..<1`), added automatic layer ordering so **Share Screen (Auto-Fit 1080p + PiP)** places the screen as background (`layers[0]`) and your webcam in the Presenter Bubble (`layers[1]`), and added exhaustive `0...5`-layer regression tests across all 6 layout templates.
+- **Clear Live MCP Status Badge in Simple Mode**: Replaced the static `OFFLINE` pill on the **AI Picture & Studio Director** card with a live reactive pill showing green **`● MCP LIVE`** when the Local AI Bridge is active and blue **`ON-DEVICE`** when running offline Apple Vision Auto-Tune alone, and persisted MCP toggle changes immediately to disk.
+
 ## [1.5.0] — 2026-12-20
 
 ### New Features & UI Polish
