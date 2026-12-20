@@ -213,7 +213,24 @@ public final class StudioEngine: ObservableObject {
     public let lanDiscovery = LANStreamDiscovery()
     public nonisolated let ndiBroadcaster = NDIOutputBroadcaster()
     public nonisolated let virtualCamera = VirtualCameraController()
+    public nonisolated let mcpServer = LocalMCPServer()
     public let hotkeyManager = HotkeyManager()
+
+    // AI Studio Director live state & 1-click Undo snapshot
+    public struct AILookUndoSnapshot {
+        public let presetIndex: Int
+        public let layerID: UUID
+        public let sourceID: UUID
+        public let color: ColorAdjustment
+        public let face: FaceTrackingConfig
+        public let virtualBG: VirtualBackgroundConfig
+        public let hardware: CameraHardwareSettings?
+    }
+    @Published public var lastAIRecipe: AIStudioLookRecipe?
+    @Published public var canRevertAILook: Bool = false
+    @Published public var isComparingOriginalLook: Bool = false
+    private var aiUndoSnapshot: AILookUndoSnapshot?
+    private var aiAppliedLookBackup: (color: ColorAdjustment, face: FaceTrackingConfig, virtualBG: VirtualBackgroundConfig)?
 
     // MARK: - Off-Main-Thread Render Loop Internals
     private struct RenderSnapshot {
@@ -239,6 +256,7 @@ public final class StudioEngine: ObservableObject {
     private nonisolated(unsafe) var lastProgramPixelBuffer: CVPixelBuffer?
 
     private nonisolated(unsafe) var renderTimer: DispatchSourceTimer?
+    private nonisolated(unsafe) var isShuttingDown: Bool = false
     private nonisolated(unsafe) var isRenderTimerStandby: Bool = false
     private nonisolated(unsafe) var activeTimerFPS: Int = 30
     private nonisolated let renderQueue = DispatchQueue(
@@ -484,13 +502,20 @@ public final class StudioEngine: ObservableObject {
         lanDiscovery.start()
 
         if project.lanBroadcastEnabled {
+            let persistedToken = KeychainSecretStore.loadOrCreateLANBroadcastToken()
             lanBroadcaster.start(
                 port: project.lanBroadcastPort,
-                allowRemoteNetwork: project.lanBroadcastAllowRemoteNetwork
+                allowRemoteNetwork: project.lanBroadcastAllowRemoteNetwork,
+                accessToken: persistedToken
             )
         }
         if project.ndiOutputEnabled {
             ndiBroadcaster.start(name: project.ndiOutputName, fps: project.frameRate.rawValue)
+        }
+
+        configureMCPServerHandlers()
+        if project.mcpServerEnabled {
+            mcpServer.start(port: project.mcpServerPort)
         }
 
         Task {
@@ -565,11 +590,15 @@ public final class StudioEngine: ObservableObject {
             NotificationCenter.default.removeObserver(obs)
         }
         deviceObservers.removeAll()
-        renderTimer?.cancel()
-        renderTimer = nil
+        renderQueue.sync {
+            isShuttingDown = true
+            renderTimer?.cancel()
+            renderTimer = nil
+        }
         hotkeyManager.stop()
         rtmpStreamer.stopStreaming()
         lanBroadcaster.stop()
+        mcpServer.stop()
         ndiBroadcaster.stop()
         lanDiscovery.stop()
         audioMixer.stop()
@@ -693,7 +722,13 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func syncAllSources() {
-        sourceManager.syncSources(project.sources)
+        let persistedPaused = Set(
+            project.sources
+                .filter { $0.requiresConnectionConfirmation && StudioProject.isNetworkActiveSourceKind($0.kind) }
+                .map(\.id)
+        )
+        let deferred = deferredNetworkSourceIDs.union(persistedPaused)
+        sourceManager.syncSources(project.sources, deferredStartIDs: deferred)
     }
 
     // MARK: - Computed Helpers
@@ -1008,12 +1043,28 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func removeSource(_ sourceID: UUID) {
+        KeychainSecretStore.deleteSourcePassword(for: sourceID)
+        deferredNetworkSourceIDs.remove(sourceID)
         project.sources.removeAll { $0.id == sourceID }
         for i in project.presets.indices {
             project.presets[i].layers.removeAll { $0.sourceID == sourceID }
         }
         project.globalLayers.removeAll { $0.sourceID == sourceID }
         syncAllSources()
+    }
+
+    public func removeRTMPDestination(_ destinationID: UUID) {
+        KeychainSecretStore.deleteRTMPStreamKey(for: destinationID)
+        project.rtmpDestinations.removeAll { $0.id == destinationID }
+    }
+
+    @discardableResult
+    public func rotateLANBroadcastToken() -> String {
+        let newToken = lanBroadcaster.regenerateAccessToken()
+        KeychainSecretStore.saveLANBroadcastToken(newToken)
+        telemetry.lanStreamURL = lanBroadcaster.broadcastURL
+        notify("Access token rotated — existing stream connections closed.")
+        return newToken
     }
 
     public func addLayer(using sourceID: UUID, asGlobal: Bool = false) {
@@ -1144,6 +1195,7 @@ public final class StudioEngine: ObservableObject {
         if drawTargetWhiteboard, let wbID = activeWhiteboardSourceID {
             project.whiteboardStrokes[wbID, default: []].append(stroke)
             whiteboardRedoStack[wbID] = []
+            markThumbnailVisualChanged()
         } else {
             project.overlays.annotationEnabled = true
             project.overlays.annotations.append(stroke)
@@ -1167,6 +1219,7 @@ public final class StudioEngine: ObservableObject {
             guard var strokes = project.whiteboardStrokes[wbID], let last = strokes.popLast() else { return }
             project.whiteboardStrokes[wbID] = strokes
             whiteboardRedoStack[wbID, default: []].append(last)
+            markThumbnailVisualChanged()
         } else {
             guard let last = project.overlays.annotations.popLast() else { return }
             annotationRedoStack.append(last)
@@ -1178,6 +1231,7 @@ public final class StudioEngine: ObservableObject {
             guard var redo = whiteboardRedoStack[wbID], let item = redo.popLast() else { return }
             whiteboardRedoStack[wbID] = redo
             project.whiteboardStrokes[wbID, default: []].append(item)
+            markThumbnailVisualChanged()
         } else {
             guard let item = annotationRedoStack.popLast() else { return }
             project.overlays.annotations.append(item)
@@ -1188,10 +1242,17 @@ public final class StudioEngine: ObservableObject {
         if drawTargetWhiteboard, let wbID = activeWhiteboardSourceID {
             project.whiteboardStrokes[wbID] = []
             whiteboardRedoStack[wbID] = []
+            markThumbnailVisualChanged()
         } else {
             project.overlays.annotations = []
             annotationRedoStack = []
         }
+    }
+
+    public func markThumbnailVisualChanged() {
+        thumbnailVisualRevision &+= 1
+        lastThumbnailVisualChangeTime = CACurrentMediaTime()
+        syncRenderSnapshot()
     }
 
     // MARK: - Audio, Recording, Streaming, Snapshots, Virtual Cam & LAN
@@ -1316,9 +1377,11 @@ public final class StudioEngine: ObservableObject {
     public func toggleLANBroadcast() {
         project.lanBroadcastEnabled.toggle()
         if project.lanBroadcastEnabled {
+            let persistedToken = KeychainSecretStore.loadOrCreateLANBroadcastToken()
             lanBroadcaster.start(
                 port: project.lanBroadcastPort,
-                allowRemoteNetwork: project.lanBroadcastAllowRemoteNetwork
+                allowRemoteNetwork: project.lanBroadcastAllowRemoteNetwork,
+                accessToken: persistedToken
             )
             telemetry.lanStreamURL = lanBroadcaster.broadcastURL
             let scope = project.lanBroadcastAllowRemoteNetwork ? "LAN" : "Localhost (127.0.0.1)"
@@ -1386,6 +1449,7 @@ public final class StudioEngine: ObservableObject {
         let (sanitized, deferredNetIDs) = loaded.sanitizedForUntrustedImport()
 
         lanBroadcaster.stop()
+        mcpServer.stop()
         ndiBroadcaster.stop()
         deferredNetworkSourceIDs = deferredNetIDs
 
@@ -1401,8 +1465,21 @@ public final class StudioEngine: ObservableObject {
 
         if !deferredNetIDs.isEmpty {
             let networkSources = project.sources.filter { deferredNetIDs.contains($0.id) }
-            let summaryLines = networkSources.prefix(6).map { src -> String in
-                let detail = src.streamURL ?? src.webURL ?? src.ndiSourceName ?? "port \(src.mobilePort)"
+            let summaryLines = networkSources.map { src -> String in
+                var parts: [String] = []
+                if src.kind == .webPage, let web = src.webURL, !web.isEmpty {
+                    parts.append("web: \(web)")
+                }
+                if let stream = src.streamURL, !stream.isEmpty {
+                    parts.append("stream: \(stream)")
+                }
+                if src.kind == .ndiSource, let ndi = src.ndiSourceName, !ndi.isEmpty {
+                    parts.append("ndi: \(ndi)")
+                }
+                if src.kind == .mobileCompanion {
+                    parts.append("port \(src.mobilePort)")
+                }
+                let detail = parts.isEmpty ? "no URL configured" : parts.joined(separator: " | ")
                 return "• \(src.name) (\(src.kind.displayName)): \(detail)"
             }.joined(separator: "\n")
 
@@ -1410,27 +1487,343 @@ public final class StudioEngine: ObservableObject {
             alert.alertStyle = .informational
             alert.messageText = "Imported Project Contains Network Sources"
             alert.informativeText = """
-            For security, PrismCam Studio paused \(networkSources.count) network source(s) from "\(sanitized.name)" and disabled LAN/NDI broadcasting & webhooks:
+            For security, PrismCam Studio paused \(networkSources.count) network source(s) from "\(sanitized.name)", disabled RTMP destinations, LAN/NDI broadcasting & webhooks, and removed modifier-less hotkeys:
 
             \(summaryLines)
 
-            Only connect network sources from projects you trust.
+            Only connect network sources from projects you trust. Paused sources remain paused even after restart until approved.
             """
             alert.addButton(withTitle: "Keep Paused (Recommended)")
             alert.addButton(withTitle: "Connect Network Sources")
 
             if alert.runModal() == .alertSecondButtonReturn {
+                for idx in project.sources.indices where deferredNetIDs.contains(project.sources[idx].id) {
+                    project.sources[idx].requiresConnectionConfirmation = false
+                }
                 for id in deferredNetIDs {
                     sourceManager.startProvider(for: id)
                 }
                 deferredNetworkSourceIDs.removeAll()
                 notify("Loaded project: \(sanitized.name) (network sources connected)")
             } else {
-                notify("Loaded project: \(sanitized.name) (\(networkSources.count) network source(s) paused)")
+                notify("Loaded project: \(sanitized.name) (\(networkSources.count) network source(s) kept paused)")
             }
         } else {
             notify("Loaded project: \(sanitized.name)")
         }
+    }
+
+    // MARK: - AI Studio Director & Local MCP Integration
+
+    /// Resolves the primary camera/editable layer targeted by AI Studio Director & MCP tools.
+    private func resolveAITargetLayerLocation() -> (presetIndex: Int, layerIndex: Int, layer: SceneLayer)? {
+        guard let pIdx = editingPresetIndex ?? activePresetIndex,
+              project.presets.indices.contains(pIdx) else {
+            return nil
+        }
+        let layers = project.presets[pIdx].layers
+        if let selID = selectedLayerID,
+           let lIdx = layers.firstIndex(where: { $0.id == selID }) {
+            return (pIdx, lIdx, layers[lIdx])
+        }
+        if let camIdx = layers.firstIndex(where: { layer in
+            project.sources.first(where: { $0.id == layer.sourceID })?.kind == .webcam
+        }) {
+            return (pIdx, camIdx, layers[camIdx])
+        }
+        guard !layers.isEmpty else { return nil }
+        return (pIdx, 0, layers[0])
+    }
+
+    public func currentAITargetColorAndHardware() -> (ColorAdjustment, CameraHardwareSettings?) {
+        guard let target = resolveAITargetLayerLocation() else {
+            return (ColorAdjustment(), nil)
+        }
+        let hw = project.sources.first(where: { $0.id == target.layer.sourceID })?.cameraHardware
+        return (target.layer.color, hw)
+    }
+
+    /// Captures a clean, resized vision-ready JPEG of the current live program/camera frame.
+    public func captureVisionSnapshotJPEG(maxWidth: Int = 768) -> Data? {
+        guard let pb = latestProgramPixelBufferSnapshot() else { return nil }
+        guard let cg = compositor.createCGImage(from: pb) else { return nil }
+        return AIStudioDirectorClient.encodeVisionJPEG(from: cg, maxWidth: maxWidth)
+    }
+
+    public func latestProgramPixelBufferSnapshot() -> CVPixelBuffer? {
+        snapshotLock.lock()
+        let pb = lastProgramPixelBuffer
+        snapshotLock.unlock()
+        return pb ?? videoSurfaceBus.latestPixelBuffer(for: .program)
+    }
+
+    /// Runs instant, 100% offline Face-Aware Apple Silicon Auto-Tune on the live frame and applies it cleanly.
+    @discardableResult
+    public func runOnDeviceFaceAwareAutoTune(goal: AIStudioGoal) -> AIStudioLookRecipe? {
+        guard let pb = latestProgramPixelBufferSnapshot(),
+              let target = resolveAITargetLayerLocation() else {
+            notify("No live camera frame available yet to analyze.")
+            return nil
+        }
+        let (recipe, _) = OnDeviceFaceAwareAutoTuner.analyze(
+            pixelBuffer: pb,
+            currentColor: target.layer.color,
+            goal: goal
+        )
+        applyAILookRecipe(recipe, sourceLabel: "On-Device Auto-Tune")
+        return recipe
+    }
+
+    /// Safely applies a clamped `AIStudioLookRecipe` (software Metal grading, subtle beauty/blur,
+    /// and optional UVC hardware focus/exposure/WB) while preserving a 1-click Undo snapshot.
+    public func applyAILookRecipe(_ recipe: AIStudioLookRecipe, sourceLabel: String = "AI Director") {
+        guard let target = resolveAITargetLayerLocation() else { return }
+        let safe = recipe.clamped()
+
+        if aiUndoSnapshot == nil {
+            let srcHW = project.sources.first(where: { $0.id == target.layer.sourceID })?.cameraHardware
+            aiUndoSnapshot = AILookUndoSnapshot(
+                presetIndex: target.presetIndex,
+                layerID: target.layer.id,
+                sourceID: target.layer.sourceID,
+                color: target.layer.color,
+                face: target.layer.faceTracking,
+                virtualBG: target.layer.virtualBackground,
+                hardware: srcHW
+            )
+        }
+        isComparingOriginalLook = false
+
+        var updatedLayer = project.presets[target.presetIndex].layers[target.layerIndex]
+        updatedLayer.color = safe.applied(to: updatedLayer.color)
+        if let skin = safe.skinSmoothing, skin >= 0.02 {
+            if updatedLayer.faceTracking.faceEffect == .none || updatedLayer.faceTracking.faceEffect == .studioBeauty {
+                updatedLayer.faceTracking.faceEffect = .studioBeauty
+                updatedLayer.faceTracking.beautyStrength = skin
+            }
+        }
+        if let blur = safe.backgroundBlurRadius, blur >= 1.0 {
+            updatedLayer.virtualBackground.mode = .blur
+            updatedLayer.virtualBackground.blurRadius = blur
+        }
+        project.presets[target.presetIndex].layers[target.layerIndex] = updatedLayer
+
+        if let sIdx = project.sources.firstIndex(where: { $0.id == target.layer.sourceID }),
+           project.sources[sIdx].kind == .webcam {
+            var hwChanged = false
+            var hw = project.sources[sIdx].cameraHardware
+            if let lockAF = safe.lockAutoFocus {
+                hw.autoFocus = !lockAF
+                hwChanged = true
+            }
+            if let ev = safe.cameraExposureBias {
+                hw.autoExposure = false
+                hw.exposureBias = ev
+                hwChanged = true
+            }
+            if let wb = safe.cameraWhiteBalanceKelvin {
+                hw.autoWhiteBalance = false
+                hw.whiteBalanceKelvin = wb
+                hwChanged = true
+            }
+            if hwChanged {
+                project.sources[sIdx].cameraHardware = hw
+                if let camProvider = sourceManager.provider(for: project.sources[sIdx].id) as? WebcamSourceProvider {
+                    camProvider.applyHardwareSettings(hw)
+                }
+            }
+        }
+
+        aiAppliedLookBackup = (updatedLayer.color, updatedLayer.faceTracking, updatedLayer.virtualBackground)
+        lastAIRecipe = safe
+        canRevertAILook = true
+        notify("\(sourceLabel): \(safe.summary)")
+    }
+
+    /// Toggles live Before / After comparison on the real video feed without losing the AI look.
+    public func setCompareOriginalLook(_ showOriginal: Bool) {
+        guard let snap = aiUndoSnapshot,
+              project.presets.indices.contains(snap.presetIndex),
+              let lIdx = project.presets[snap.presetIndex].layers.firstIndex(where: { $0.id == snap.layerID }) else {
+            return
+        }
+        if showOriginal && !isComparingOriginalLook {
+            let cur = project.presets[snap.presetIndex].layers[lIdx]
+            aiAppliedLookBackup = (cur.color, cur.faceTracking, cur.virtualBackground)
+            project.presets[snap.presetIndex].layers[lIdx].color = snap.color
+            project.presets[snap.presetIndex].layers[lIdx].faceTracking = snap.face
+            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = snap.virtualBG
+            isComparingOriginalLook = true
+        } else if !showOriginal && isComparingOriginalLook, let applied = aiAppliedLookBackup {
+            project.presets[snap.presetIndex].layers[lIdx].color = applied.color
+            project.presets[snap.presetIndex].layers[lIdx].faceTracking = applied.face
+            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = applied.virtualBG
+            isComparingOriginalLook = false
+        }
+    }
+
+    /// Restores the exact pre-AI color, beauty, virtual background, and camera hardware settings.
+    public func revertAILookRecipe() {
+        guard let snap = aiUndoSnapshot else { return }
+        if project.presets.indices.contains(snap.presetIndex),
+           let lIdx = project.presets[snap.presetIndex].layers.firstIndex(where: { $0.id == snap.layerID }) {
+            project.presets[snap.presetIndex].layers[lIdx].color = snap.color
+            project.presets[snap.presetIndex].layers[lIdx].faceTracking = snap.face
+            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = snap.virtualBG
+        }
+        if let hw = snap.hardware,
+           let sIdx = project.sources.firstIndex(where: { $0.id == snap.sourceID }) {
+            project.sources[sIdx].cameraHardware = hw
+            if let camProvider = sourceManager.provider(for: snap.sourceID) as? WebcamSourceProvider {
+                camProvider.applyHardwareSettings(hw)
+            }
+        }
+        aiUndoSnapshot = nil
+        aiAppliedLookBackup = nil
+        isComparingOriginalLook = false
+        canRevertAILook = false
+        notify("Restored original picture settings.")
+    }
+
+    public func setMCPServerEnabled(_ enabled: Bool) {
+        project.mcpServerEnabled = enabled
+        if enabled {
+            configureMCPServerHandlers()
+            mcpServer.start(port: project.mcpServerPort)
+            notify("Local AI Bridge (MCP) active on 127.0.0.1:\(project.mcpServerPort)")
+        } else {
+            mcpServer.stop()
+            notify("Local AI Bridge (MCP) stopped.")
+        }
+    }
+
+    /// Safely adds or updates ONLY the `"prismcam-studio"` entry inside Claude Desktop's config
+    /// after explicit user confirmation — storing zero plaintext tokens (auth reads from macOS Keychain).
+    public func installIntoClaudeDesktopConfig() {
+        let configDir = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/Claude", isDirectory: true)
+        let configURL = configDir.appendingPathComponent("claude_desktop_config.json")
+        let execPath = Bundle.main.executableURL?.path ?? "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
+        let args: [String] = project.mcpServerPort == LocalMCPServer.defaultPort
+            ? ["--mcp-bridge"]
+            : ["--mcp-bridge", "--mcp-port", "\(project.mcpServerPort)"]
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Connect PrismCam Studio to Claude Desktop?"
+        alert.informativeText = """
+        This adds a "prismcam-studio" MCP entry to:
+        \(configURL.path)
+
+        Zero secrets or tokens are written to the file — PrismCam authenticates locally via macOS Keychain over 127.0.0.1 only when Local AI Bridge is enabled.
+        """
+        alert.addButton(withTitle: "Connect Claude Desktop")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        do {
+            try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            var root: [String: Any] = [:]
+            if let existing = try? Data(contentsOf: configURL),
+               let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+                root = parsed
+            }
+            var servers = root["mcpServers"] as? [String: Any] ?? [:]
+            servers["prismcam-studio"] = [
+                "command": execPath,
+                "args": args
+            ]
+            root["mcpServers"] = servers
+            let outData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            try outData.write(to: configURL, options: .atomic)
+            if !project.mcpServerEnabled {
+                setMCPServerEnabled(true)
+            }
+            notify("Connected! Restart Claude Desktop once, then say \"Optimize my PrismCam\".")
+        } catch {
+            notify("Could not update Claude Desktop config: \(error.localizedDescription)")
+        }
+    }
+
+    private func configureMCPServerHandlers() {
+        mcpServer.configure(handlers: LocalMCPServer.ToolHandlers(
+            captureSnapshotJPEG: { [weak self] in
+                guard let engine = self else { return nil }
+                return await MainActor.run {
+                    engine.captureVisionSnapshotJPEG(maxWidth: 768)
+                }
+            },
+            getPictureStateJSON: { [weak self] in
+                guard let engine = self else { return [:] }
+                return await MainActor.run {
+                    let target = engine.resolveAITargetLayerLocation()
+                    let c = target?.layer.color ?? ColorAdjustment()
+                    let f = target?.layer.faceTracking ?? FaceTrackingConfig()
+                    let bg = target?.layer.virtualBackground ?? VirtualBackgroundConfig()
+                    let hw = target.flatMap { loc in
+                        engine.project.sources.first(where: { $0.id == loc.layer.sourceID })?.cameraHardware
+                    }
+                    return [
+                        "activePreset": engine.activePreset?.name ?? "",
+                        "availablePresets": engine.project.presets.map { ["id": $0.id.uuidString, "name": $0.name] },
+                        "resolution": "\(engine.project.resolution.width)x\(engine.project.resolution.height)",
+                        "fps": engine.project.frameRate.rawValue,
+                        "color": [
+                            "exposure": c.exposure,
+                            "brightness": c.brightness,
+                            "contrast": c.contrast,
+                            "saturation": c.saturation,
+                            "gamma": c.gamma,
+                            "temperature": c.temperature,
+                            "tint": c.tint,
+                            "sharpness": c.sharpness,
+                            "vignette": c.vignette
+                        ],
+                        "studioPolish": [
+                            "faceEffect": f.faceEffect.rawValue,
+                            "skinSmoothing": f.faceEffect == .studioBeauty ? f.beautyStrength : 0.0,
+                            "autoFraming": f.autoFraming,
+                            "virtualBackgroundMode": bg.mode.rawValue,
+                            "backgroundBlurRadius": bg.blurRadius
+                        ],
+                        "cameraHardware": hw.map {
+                            [
+                                "autoExposure": $0.autoExposure,
+                                "exposureBias": $0.exposureBias,
+                                "autoWhiteBalance": $0.autoWhiteBalance,
+                                "whiteBalanceKelvin": $0.whiteBalanceKelvin,
+                                "autoFocus": $0.autoFocus
+                            ]
+                        } ?? [:]
+                    ]
+                }
+            },
+            applyPictureLook: { [weak self] recipe in
+                guard let engine = self else { return ["ok": false] }
+                return await MainActor.run {
+                    engine.applyAILookRecipe(recipe, sourceLabel: "MCP AI Director")
+                    return [
+                        "ok": true,
+                        "appliedSummary": recipe.summary,
+                        "coachingTips": recipe.coachingTips
+                    ]
+                }
+            },
+            switchPreset: { [weak self] query in
+                guard let engine = self else { return ["ok": false] }
+                return await MainActor.run {
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let match = engine.project.presets.first(where: {
+                        $0.id.uuidString.caseInsensitiveCompare(trimmed) == .orderedSame ||
+                        $0.name.localizedCaseInsensitiveContains(trimmed)
+                    }) {
+                        engine.selectPreset(match.id)
+                        return ["ok": true, "activePreset": match.name]
+                    }
+                    return ["ok": false, "error": "No scene preset matching '\(trimmed)'"]
+                }
+            }
+        ))
     }
 
     public func notify(_ message: String) {
@@ -1506,6 +1899,7 @@ public final class StudioEngine: ObservableObject {
     }
 
     private nonisolated func configureRenderTimerOnRenderQueue(standby: Bool, fps: Int) {
+        guard !isShuttingDown else { return }
         if renderTimer != nil && isRenderTimerStandby == standby && (standby || activeTimerFPS == fps) {
             return
         }
@@ -1529,7 +1923,7 @@ public final class StudioEngine: ObservableObject {
 
     private nonisolated func scheduleFrameDrivenTick() {
         renderQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isShuttingDown else { return }
             let snap = self.readRenderSnapshot()
             let shouldPresent = snap.isMainWindowVisible || snap.isCleanFeedWindowOpen
             let wantsVCam = snap.project.virtualCameraEnabled && self.virtualCamera.shouldPublishFrames
@@ -1817,11 +2211,18 @@ public final class StudioEngine: ObservableObject {
 
         var usedFastPath = false
         if let fastInputs {
-            let overlayPB = compositor.overlayRenderer.renderOverlaysPixelBuffer(
+            let overlayLease = compositor.overlayRenderer.renderOverlaysPixelBufferWithLease(
                 overlays,
                 size: canvasSize,
                 elapsedTime: elapsed
             )
+            let overlayPB = overlayLease?.pixelBuffer
+            var leaseTransferredToGPU = false
+            defer {
+                if !leaseTransferredToGPU {
+                    overlayLease?.release()
+                }
+            }
 
             // TIER 0: Pure Zero-Copy Direct Camera Passthrough (0% GPU shader work!)
             // Applies when 1 clean unmodified layer has no overlays, no Virtual BG, and matches active consumers.
@@ -1858,13 +2259,17 @@ public final class StudioEngine: ObservableObject {
 
             // TIER 1: Custom Fused Apple Silicon TBDR Metal Uber-Shader (FP16 + Function Constants + NV12/BGRA, 0% CoreImage!)
             if !usedFastPath {
+                leaseTransferredToGPU = true
                 usedFastPath = compositor.fastMetal.renderAsync(
                     layers: fastInputs,
                     backgroundColor: programPreset.backgroundColor,
                     overlayCGImage: nil,
                     overlayPixelBuffer: overlayPB,
                     canvasSize: canvasSize,
-                    outputFormat: preferredOutputFormat
+                    outputFormat: preferredOutputFormat,
+                    overlayCompletion: {
+                        overlayLease?.release()
+                    }
                 ) { renderedPB in
                     publishBuffer(renderedPB, mediaPTS)
                 }
@@ -1978,20 +2383,21 @@ public final class StudioEngine: ObservableObject {
                 if ok { prevFastInputs = collected }
             }
 
-            // Composite active on-screen annotations onto Studio Preview via zero-copy pooled IOSurface
-            let previewOverlayPB: CVPixelBuffer?
+            // Composite active on-screen annotations onto Studio Preview via GPU-fenced pooled IOSurface
+            let previewOverlayLease: OverlayAndWhiteboardRenderer.OverlayBufferLease?
             if overlays.annotationEnabled && !overlays.annotations.isEmpty {
                 var annotOnly = OverlayStack()
                 annotOnly.annotationEnabled = true
                 annotOnly.annotations = overlays.annotations
-                previewOverlayPB = compositor.overlayRenderer.renderOverlaysPixelBuffer(
+                previewOverlayLease = compositor.overlayRenderer.renderOverlaysPixelBufferWithLease(
                     annotOnly,
                     size: previewSize,
                     elapsedTime: elapsed
                 )
             } else {
-                previewOverlayPB = nil
+                previewOverlayLease = nil
             }
+            let previewOverlayPB = previewOverlayLease?.pixelBuffer
 
             if let prevFastInputs {
                 // Studio Mode Preview only feeds AVSampleBufferDisplayLayer -> always use native NV12 (-62.5% RAM!)
@@ -2001,7 +2407,10 @@ public final class StudioEngine: ObservableObject {
                     overlayCGImage: nil,
                     overlayPixelBuffer: previewOverlayPB,
                     canvasSize: previewSize,
-                    outputFormat: .nv12VideoRange
+                    outputFormat: .nv12VideoRange,
+                    overlayCompletion: {
+                        previewOverlayLease?.release()
+                    }
                 ) { [weak self] prevPB in
                     self?.videoSurfaceBus.enqueue(
                         pixelBuffer: prevPB,
@@ -2010,6 +2419,7 @@ public final class StudioEngine: ObservableObject {
                     )
                 }
             } else {
+                defer { previewOverlayLease?.release() }
                 let lookup: (UUID) -> (VideoSourceConfig?, CIImage?) = { id in
                     (sourcesByID[id], srcMgr.frame(for: id))
                 }
@@ -2079,6 +2489,7 @@ public final class StudioEngine: ObservableObject {
                 }
 
                 var handledAsync = false
+                var usedFastMetalPath = false
                 if compositor.fastMetal.isAvailable && !pLayers.isEmpty {
                     var fastThumbInputs: [MetalFastCompositor.FastLayerInput] = []
                     var ok = true
@@ -2099,22 +2510,27 @@ public final class StudioEngine: ObservableObject {
                         )
                     }
                     if ok {
+                        usedFastMetalPath = true
                         let presetID = preset.id
                         handledAsync = compositor.fastMetal.renderAsync(
                             layers: fastThumbInputs,
                             backgroundColor: preset.backgroundColor,
                             overlayCGImage: nil,
-                            canvasSize: thumbSize
+                            canvasSize: thumbSize,
+                            isThumbnail: true
                         ) { [weak self] renderedThumbPB in
                             guard let self, let cg = self.compositor.createCGImage(from: renderedThumbPB) else { return }
                             Task { @MainActor [weak self] in
-                                self?.thumbnailStore.thumbnails[presetID] = cg
+                                guard let self,
+                                      self.project.presets.contains(where: { $0.id == presetID }) else { return }
+                                self.thumbnailStore.thumbnails[presetID] = cg
                             }
                         }
                     }
                 }
 
-                if !handledAsync {
+                var renderedSync = false
+                if !usedFastMetalPath {
                     let thumbCI = compositor.composePreset(
                         preset,
                         globalLayers: [],
@@ -2125,10 +2541,12 @@ public final class StudioEngine: ObservableObject {
                     )
                     if let cg = compositor.createCGImage(from: thumbCI, size: thumbSize) {
                         generated[preset.id] = cg
+                        renderedSync = true
                     }
                 }
 
-                if allLayerSourcesReady || pLayers.isEmpty {
+                // Only mark preset done if a thumbnail was actually scheduled or rendered (never silently drop when busy!)
+                if (handledAsync || renderedSync) && (allLayerSourcesReady || pLayers.isEmpty) {
                     pendingThumbnailPresetIDs.remove(preset.id)
                     populatedThumbnailPresetIDs.insert(preset.id)
                 }

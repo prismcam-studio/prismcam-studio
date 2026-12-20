@@ -835,7 +835,7 @@ public struct AudioAndBroadcastView: View {
                 .disabled(engine.isStreaming)
 
                 Button(role: .destructive) {
-                    engine.project.rtmpDestinations.removeAll { $0.id == dest.id }
+                    engine.removeRTMPDestination(dest.id)
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption)
@@ -1117,7 +1117,7 @@ public struct AudioAndBroadcastView: View {
                         .buttonStyle(.bordered)
 
                         Button {
-                            _ = engine.lanBroadcaster.regenerateAccessToken()
+                            _ = engine.rotateLANBroadcastToken()
                             engine.telemetry.lanStreamURL = engine.lanBroadcaster.broadcastURL
                             engine.notify("Rotated Local/LAN Access Token")
                         } label: {

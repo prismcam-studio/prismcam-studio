@@ -52,19 +52,46 @@ public final class OverlayAndWhiteboardRenderer {
         let height: Int
     }
 
+    /// GPU-completion-fenced lease for a pooled IOSurface overlay `CVPixelBuffer`.
+    /// Call `release()` from the Metal command buffer completion handler (or let `deinit` release it).
+    public final class OverlayBufferLease: @unchecked Sendable {
+        public let pixelBuffer: CVPixelBuffer
+        private let releaseLock = NSLock()
+        private var onRelease: (() -> Void)?
+
+        init(pixelBuffer: CVPixelBuffer, onRelease: @escaping () -> Void) {
+            self.pixelBuffer = pixelBuffer
+            self.onRelease = onRelease
+        }
+
+        public func release() {
+            releaseLock.lock()
+            let cb = onRelease
+            onRelease = nil
+            releaseLock.unlock()
+            cb?()
+        }
+
+        deinit {
+            release()
+        }
+    }
+
     private final class OverlaySurfaceRing {
         let buffers: [CVPixelBuffer]
-        var nextIndex: Int = 0
+        var inUseCounts: [Int]
+        var staticCacheKey: StaticOverlayCacheKey?
+        var staticBufferIndex: Int?
+        var nextSearchIndex: Int = 0
         init(buffers: [CVPixelBuffer]) {
             self.buffers = buffers
+            self.inUseCounts = Array(repeating: 0, count: buffers.count)
         }
     }
 
     private var cachedOverlayKey: StaticOverlayCacheKey?
     private var cachedOverlayImage: CIImage?
     private var cachedOverlayCGImage: CGImage?
-    private var cachedOverlayPBKey: StaticOverlayCacheKey?
-    private var cachedOverlayPixelBuffer: CVPixelBuffer?
     private var overlaySurfaceRings: [OverlaySurfaceSizeKey: OverlaySurfaceRing] = [:]
     private var overlaySurfaceRingOrder: [OverlaySurfaceSizeKey] = []
     private static let maxOverlaySurfaceSizes = 2
@@ -92,8 +119,6 @@ public final class OverlayAndWhiteboardRenderer {
         cachedOverlayKey = nil
         cachedOverlayImage = nil
         cachedOverlayCGImage = nil
-        cachedOverlayPBKey = nil
-        cachedOverlayPixelBuffer = nil
         overlaySurfaceRings.removeAll()
         overlaySurfaceRingOrder.removeAll()
     }
@@ -146,18 +171,34 @@ public final class OverlayAndWhiteboardRenderer {
 
     // MARK: - Full Broadcast Overlay Stack Rendering
 
-    /// Renders active broadcast overlays directly into a pooled double-buffered IOSurface `CVPixelBuffer`
-    /// (`32BGRA`, Metal-compatible) for zero-copy GPU compositing in `MetalFastCompositor` — eliminating
-    /// per-frame `[UInt8]` copies and `MTLTexture` allocations on scrolling tickers, clocks, and annotations.
-    /// Static overlays return the cached `CVPixelBuffer` immediately with zero CPU drawing.
+    /// Renders active broadcast overlays directly into a GPU-fenced 3-buffer IOSurface `CVPixelBuffer`
+    /// (`32BGRA`, Metal-compatible) for zero-copy GPU compositing in `MetalFastCompositor`.
+    /// Convenience wrapper returning the `CVPixelBuffer` directly (for synchronous callers/tests).
     public func renderOverlaysPixelBuffer(
         _ overlays: OverlayStack,
         size: CGSize,
         elapsedTime: Double
     ) -> CVPixelBuffer? {
+        guard let lease = renderOverlaysPixelBufferWithLease(overlays, size: size, elapsedTime: elapsedTime) else {
+            return nil
+        }
+        let pb = lease.pixelBuffer
+        lease.release()
+        return pb
+    }
+
+    /// Renders active broadcast overlays directly into a GPU-fenced 3-buffer IOSurface `CVPixelBuffer`
+    /// keyed per canvas size (so Program and Studio Preview never thrash a single slot), returning an
+    /// `OverlayBufferLease` whose `release()` MUST be invoked once the GPU command buffer finishes reading.
+    public func renderOverlaysPixelBufferWithLease(
+        _ overlays: OverlayStack,
+        size: CGSize,
+        elapsedTime: Double
+    ) -> OverlayBufferLease? {
         let w = max(2, Int(size.width.rounded()))
         let h = max(2, Int(size.height.rounded()))
         let canvasSize = CGSize(width: w, height: h)
+        let sizeKey = OverlaySurfaceSizeKey(width: w, height: h)
 
         let (ltProgress, activeLowerThird) = advanceLowerThirdAnimation(
             config: overlays.lowerThird,
@@ -213,15 +254,34 @@ public final class OverlayAndWhiteboardRenderer {
             staticKey = candidateKey
 
             lock.lock()
-            if cachedOverlayPBKey == candidateKey, let cached = cachedOverlayPixelBuffer {
+            if let ring = overlaySurfaceRings[sizeKey],
+               ring.staticCacheKey == candidateKey,
+               let idx = ring.staticBufferIndex,
+               ring.buffers.indices.contains(idx) {
+                ring.inUseCounts[idx] += 1
+                let cachedPB = ring.buffers[idx]
                 lock.unlock()
-                return cached
+                return OverlayBufferLease(pixelBuffer: cachedPB) { [weak self, weak ring] in
+                    guard let self, let ring else { return }
+                    self.lock.lock()
+                    if ring.inUseCounts.indices.contains(idx) {
+                        ring.inUseCounts[idx] = max(0, ring.inUseCounts[idx] - 1)
+                    }
+                    self.lock.unlock()
+                }
             }
             lock.unlock()
         }
 
-        guard let pixelBuffer = acquireOverlayIOSurfaceBuffer(width: w, height: h) else {
+        guard let acquired = acquireOverlayIOSurfaceSlot(width: w, height: h) else {
             return nil
+        }
+        let pixelBuffer = acquired.pixelBuffer
+        var drawingSucceeded = false
+        defer {
+            if !drawingSucceeded {
+                acquired.releaseSlot()
+            }
         }
 
         guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else {
@@ -272,32 +332,21 @@ public final class OverlayAndWhiteboardRenderer {
         }
 
         lock.lock()
-        if let staticKey {
-            cachedOverlayPBKey = staticKey
-            cachedOverlayPixelBuffer = pixelBuffer
-        } else {
-            cachedOverlayPBKey = nil
-            cachedOverlayPixelBuffer = nil
+        if let ring = acquired.ring, let slotIndex = acquired.slotIndex {
+            if let staticKey {
+                ring.staticCacheKey = staticKey
+                ring.staticBufferIndex = slotIndex
+            } else {
+                ring.staticCacheKey = nil
+                ring.staticBufferIndex = nil
+            }
         }
         lock.unlock()
-        return pixelBuffer
+        drawingSucceeded = true
+        return OverlayBufferLease(pixelBuffer: pixelBuffer, onRelease: acquired.releaseSlot)
     }
 
-    private func acquireOverlayIOSurfaceBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-        let key = OverlaySurfaceSizeKey(width: width, height: height)
-        lock.lock()
-        if let ring = overlaySurfaceRings[key], !ring.buffers.isEmpty {
-            let pb = ring.buffers[ring.nextIndex % ring.buffers.count]
-            ring.nextIndex = (ring.nextIndex + 1) % ring.buffers.count
-            if overlaySurfaceRingOrder.last != key {
-                overlaySurfaceRingOrder.removeAll { $0 == key }
-                overlaySurfaceRingOrder.append(key)
-            }
-            lock.unlock()
-            return pb
-        }
-        lock.unlock()
-
+    private func makeSingleOverlayIOSurface(width: Int, height: Int) -> CVPixelBuffer? {
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,
@@ -307,19 +356,72 @@ public final class OverlayAndWhiteboardRenderer {
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
+        var pbOpt: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt) == kCVReturnSuccess else {
+            return nil
+        }
+        return pbOpt
+    }
+
+    private func acquireOverlayIOSurfaceSlot(
+        width: Int,
+        height: Int
+    ) -> (pixelBuffer: CVPixelBuffer, ring: OverlaySurfaceRing?, slotIndex: Int?, releaseSlot: () -> Void)? {
+        let key = OverlaySurfaceSizeKey(width: width, height: height)
+        lock.lock()
+        if let ring = overlaySurfaceRings[key], !ring.buffers.isEmpty {
+            let count = ring.buffers.count
+            var chosenIndex: Int?
+            for offset in 0..<count {
+                let candidate = (ring.nextSearchIndex + offset) % count
+                if ring.inUseCounts[candidate] == 0 {
+                    chosenIndex = candidate
+                    break
+                }
+            }
+            if overlaySurfaceRingOrder.last != key {
+                overlaySurfaceRingOrder.removeAll { $0 == key }
+                overlaySurfaceRingOrder.append(key)
+            }
+            if let idx = chosenIndex {
+                ring.inUseCounts[idx] = 1
+                ring.nextSearchIndex = (idx + 1) % count
+                if ring.staticBufferIndex == idx {
+                    ring.staticCacheKey = nil
+                    ring.staticBufferIndex = nil
+                }
+                let pb = ring.buffers[idx]
+                lock.unlock()
+                return (pb, ring, idx, { [weak self, weak ring] in
+                    guard let self, let ring else { return }
+                    self.lock.lock()
+                    if ring.inUseCounts.indices.contains(idx) {
+                        ring.inUseCounts[idx] = max(0, ring.inUseCounts[idx] - 1)
+                    }
+                    self.lock.unlock()
+                })
+            }
+            lock.unlock()
+            // All 3 ring buffers are actively being read by the GPU — allocate a clean transient buffer instead of tearing!
+            if let overflowPB = makeSingleOverlayIOSurface(width: width, height: height) {
+                return (overflowPB, nil, nil, {})
+            }
+            return nil
+        }
+        lock.unlock()
+
         var created: [CVPixelBuffer] = []
-        created.reserveCapacity(2)
-        for _ in 0..<2 {
-            var pbOpt: CVPixelBuffer?
-            if CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt) == kCVReturnSuccess,
-               let pb = pbOpt {
+        created.reserveCapacity(3)
+        for _ in 0..<3 {
+            if let pb = makeSingleOverlayIOSurface(width: width, height: height) {
                 created.append(pb)
             }
         }
         guard !created.isEmpty else { return nil }
 
         let ring = OverlaySurfaceRing(buffers: created)
-        ring.nextIndex = created.count > 1 ? 1 : 0
+        ring.inUseCounts[0] = 1
+        ring.nextSearchIndex = created.count > 1 ? 1 : 0
 
         lock.lock()
         overlaySurfaceRings[key] = ring
@@ -330,7 +432,14 @@ public final class OverlayAndWhiteboardRenderer {
             overlaySurfaceRings.removeValue(forKey: oldest)
         }
         lock.unlock()
-        return created[0]
+        return (created[0], ring, 0, { [weak self, weak ring] in
+            guard let self, let ring else { return }
+            self.lock.lock()
+            if !ring.inUseCounts.isEmpty {
+                ring.inUseCounts[0] = max(0, ring.inUseCounts[0] - 1)
+            }
+            self.lock.unlock()
+        })
     }
 
     /// Returns the rendered overlay stack as a `CGImage` (reusing the static cache when unchanged)

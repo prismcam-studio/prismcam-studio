@@ -10,6 +10,19 @@
   const pageOrigin = window.location.origin;
   if (!pageOrigin || pageOrigin === "null") return;
 
+  const extOrigin = (() => {
+    try {
+      return new URL(api.runtime.getURL("")).origin;
+    } catch {
+      return null;
+    }
+  })();
+
+  // Refuse plain HTTP web pages completely — only HTTPS pages or extension's own test page may connect.
+  if (window.location.protocol !== "https:" && (!extOrigin || pageOrigin !== extOrigin)) {
+    return;
+  }
+
   const isBrowserNamespace = Boolean(globalThis.browser?.storage?.local);
   const STORAGE_KEY = "prismcamSettings";
 
@@ -217,6 +230,30 @@
     }
   }
 
+  /**
+   * Verifies real browser camera permission from the isolated content-script world,
+   * where page JavaScript cannot tamper with `Array.prototype` or `MediaDeviceInfo` getters.
+   */
+  async function hasIsolatedCameraPermission() {
+    if (extOrigin && pageOrigin === extOrigin) return true;
+    try {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
+        return false;
+      }
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (!Array.isArray(devices)) return false;
+      for (let i = 0; i < devices.length; i += 1) {
+        const d = devices[i];
+        if (d && d.kind === "videoinput" && typeof d.label === "string" && d.label.trim().length > 0) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   // One-time document_start private MessageChannel handshake with inject.js.
   // Once bound, the window message listener is removed immediately so page scripts
   // can never spoof commands or intercept video frames via window.postMessage.
@@ -246,8 +283,16 @@
           postToPage({ type: "status", online: false, reason: "disabled_or_not_allowed" });
           return;
         }
-        streamingRequested = true;
-        ensureStreamPortConnected();
+        hasIsolatedCameraPermission().then((granted) => {
+          if (!granted || !isBridgeActiveForPage()) {
+            streamingRequested = false;
+            disconnectStreamPort();
+            postToPage({ type: "status", online: false, reason: "camera_permission_required" });
+            return;
+          }
+          streamingRequested = true;
+          ensureStreamPortConnected();
+        });
       } else if (msg.type === "stopStream") {
         streamingRequested = false;
         disconnectStreamPort();

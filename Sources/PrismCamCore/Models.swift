@@ -286,6 +286,12 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
     public var showCursor: Bool
     public var captureSystemAudio: Bool
     public var screenCropRect: NormalizedRect
+    /// Automatically scales oversized desktop/window/region captures (4K/5K/ultrawide) cleanly to fit 1920×1080.
+    public var autoFit1080p: Bool
+
+    // Security / Untrusted Import Gate
+    /// Persisted safety pause for network sources imported from external project files until user approves connecting.
+    public var requiresConnectionConfirmation: Bool
 
     // Media File & Playlist
     public var filePath: String?
@@ -325,6 +331,8 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         showCursor: Bool = true,
         captureSystemAudio: Bool = false,
         screenCropRect: NormalizedRect = .full,
+        autoFit1080p: Bool = true,
+        requiresConnectionConfirmation: Bool = false,
         filePath: String? = nil,
         loopMedia: Bool = true,
         playlist: PlaylistConfig = PlaylistConfig(),
@@ -351,6 +359,8 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         self.showCursor = showCursor
         self.captureSystemAudio = captureSystemAudio
         self.screenCropRect = screenCropRect
+        self.autoFit1080p = autoFit1080p
+        self.requiresConnectionConfirmation = requiresConnectionConfirmation
         self.filePath = filePath
         self.loopMedia = loopMedia
         self.playlist = playlist
@@ -365,6 +375,47 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         self.secondaryColor = secondaryColor
         self.useGradient = useGradient
         self.whiteboardStyle = whiteboardStyle
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, deviceUniqueID, cameraHardware
+        case displayID, windowID, windowTitle, showCursor, captureSystemAudio, screenCropRect, autoFit1080p
+        case requiresConnectionConfirmation
+        case filePath, loopMedia, playlist
+        case streamURL, streamUsername, streamPassword, ndiSourceName
+        case mobilePort, webURL, webCustomCSS
+        case primaryColor, secondaryColor, useGradient, whiteboardStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(VideoSourceKind.self, forKey: .kind)
+        deviceUniqueID = try c.decodeIfPresent(String.self, forKey: .deviceUniqueID)
+        cameraHardware = try c.decodeIfPresent(CameraHardwareSettings.self, forKey: .cameraHardware) ?? CameraHardwareSettings()
+        displayID = try c.decodeIfPresent(UInt32.self, forKey: .displayID)
+        windowID = try c.decodeIfPresent(UInt32.self, forKey: .windowID)
+        windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
+        showCursor = try c.decodeIfPresent(Bool.self, forKey: .showCursor) ?? true
+        captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? false
+        screenCropRect = try c.decodeIfPresent(NormalizedRect.self, forKey: .screenCropRect) ?? .full
+        autoFit1080p = try c.decodeIfPresent(Bool.self, forKey: .autoFit1080p) ?? true
+        requiresConnectionConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requiresConnectionConfirmation) ?? false
+        filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
+        loopMedia = try c.decodeIfPresent(Bool.self, forKey: .loopMedia) ?? true
+        playlist = try c.decodeIfPresent(PlaylistConfig.self, forKey: .playlist) ?? PlaylistConfig()
+        streamURL = try c.decodeIfPresent(String.self, forKey: .streamURL)
+        streamUsername = try c.decodeIfPresent(String.self, forKey: .streamUsername)
+        streamPassword = try c.decodeIfPresent(String.self, forKey: .streamPassword)
+        ndiSourceName = try c.decodeIfPresent(String.self, forKey: .ndiSourceName)
+        mobilePort = try c.decodeIfPresent(UInt16.self, forKey: .mobilePort) ?? 8765
+        webURL = try c.decodeIfPresent(String.self, forKey: .webURL)
+        webCustomCSS = try c.decodeIfPresent(String.self, forKey: .webCustomCSS)
+        primaryColor = try c.decodeIfPresent(RGBA.self, forKey: .primaryColor) ?? RGBA(r: 0.12, g: 0.15, b: 0.24, a: 1)
+        secondaryColor = try c.decodeIfPresent(RGBA.self, forKey: .secondaryColor) ?? RGBA(r: 0.05, g: 0.07, b: 0.12, a: 1)
+        useGradient = try c.decodeIfPresent(Bool.self, forKey: .useGradient) ?? true
+        whiteboardStyle = try c.decodeIfPresent(WhiteboardBackgroundStyle.self, forKey: .whiteboardStyle) ?? .cleanWhite
     }
 }
 
@@ -1077,7 +1128,7 @@ public enum StreamPlatformPreset: String, Codable, CaseIterable, Identifiable {
         case .twitch: return "rtmps://ingest.global-contribute.live-video.net/app"
         case .facebook: return "rtmps://live-api-s.facebook.com:443/rtmp/"
         case .kick: return "rtmps://fa723fc1b171.global-contribute.live-video.net/app"
-        case .linkedin: return "rtmps://"
+        case .linkedin: return ""
         case .customRTMP: return "rtmps://localhost/live"
         }
     }
@@ -1277,6 +1328,8 @@ public struct StudioProject: Codable, Equatable {
     public var virtualAudioOutputUID: String?
     public var virtualCameraEnabled: Bool
     public var autoMatchOutputResolution: Bool
+    public var mcpServerEnabled: Bool
+    public var mcpServerPort: UInt16
 
     public init(
         schemaVersion: Int = 2,
@@ -1308,7 +1361,9 @@ public struct StudioProject: Codable, Equatable {
         virtualAudioRoutingEnabled: Bool = false,
         virtualAudioOutputUID: String? = nil,
         virtualCameraEnabled: Bool = true,
-        autoMatchOutputResolution: Bool = true
+        autoMatchOutputResolution: Bool = true,
+        mcpServerEnabled: Bool = false,
+        mcpServerPort: UInt16 = 8901
     ) {
         self.schemaVersion = schemaVersion
         self.name = name
@@ -1340,6 +1395,8 @@ public struct StudioProject: Codable, Equatable {
         self.virtualAudioOutputUID = virtualAudioOutputUID
         self.virtualCameraEnabled = virtualCameraEnabled
         self.autoMatchOutputResolution = autoMatchOutputResolution
+        self.mcpServerEnabled = mcpServerEnabled
+        self.mcpServerPort = mcpServerPort
     }
 
     public init(from decoder: Decoder) throws {
@@ -1374,6 +1431,8 @@ public struct StudioProject: Codable, Equatable {
         virtualAudioOutputUID = try c.decodeIfPresent(String.self, forKey: .virtualAudioOutputUID)
         virtualCameraEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualCameraEnabled) ?? true
         autoMatchOutputResolution = try c.decodeIfPresent(Bool.self, forKey: .autoMatchOutputResolution) ?? true
+        mcpServerEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpServerEnabled) ?? false
+        mcpServerPort = try c.decodeIfPresent(UInt16.self, forKey: .mcpServerPort) ?? 8901
     }
 
     /// Resolves the optimal Apple Silicon render canvas size: steps down >1080p canvases (e.g. 4K/1440p)

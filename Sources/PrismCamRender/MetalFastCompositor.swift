@@ -630,6 +630,8 @@ public final class MetalFastCompositor: @unchecked Sendable {
 
     /// Double-buffered async GPU submission semaphore (prevents >2 concurrent frames in flight).
     private let inFlightSemaphore = DispatchSemaphore(value: 2)
+    /// Dedicated thumbnail in-flight slot so background preset cards never starve Program/Preview frames.
+    private let thumbnailSemaphore = DispatchSemaphore(value: 1)
 
     /// Number of Function-Constant-specialized render pipelines currently cached.
     public var specializedPipelineCount: Int {
@@ -881,6 +883,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
 
     /// Encodes a fused Apple Silicon TBDR Metal render pass (optional lossless-compressed NV12 output
     /// and Tier 1 AI Virtual Background) and invokes `completion` asynchronously when GPU finishes.
+    /// - Parameters:
+    ///   - isThumbnail: Uses a dedicated thumbnail semaphore and returns `false` if busy (never steals
+    ///     live Program slots and lets the caller retry instead of silently dropping the thumbnail).
+    ///   - overlayCompletion: Invoked strictly after the Metal command buffer finishes sampling `overlayPixelBuffer`.
     @discardableResult
     public func renderAsync(
         layers: [FastLayerInput],
@@ -889,11 +895,20 @@ public final class MetalFastCompositor: @unchecked Sendable {
         overlayPixelBuffer: CVPixelBuffer? = nil,
         canvasSize: CGSize,
         outputFormat: OutputPixelFormat = .bgra32,
+        isThumbnail: Bool = false,
+        overlayCompletion: (() -> Void)? = nil,
         completion: @escaping (CVPixelBuffer) -> Void
     ) -> Bool {
-        guard isAvailable else { return false }
-        guard inFlightSemaphore.wait(timeout: .now()) == .success else {
-            return true
+        guard isAvailable else {
+            overlayCompletion?()
+            return false
+        }
+        let sem = isThumbnail ? thumbnailSemaphore : inFlightSemaphore
+        guard sem.wait(timeout: .now()) == .success else {
+            overlayCompletion?()
+            // For live Program/Preview frames, return true so busy GPU skips dropping to slow CoreImage;
+            // for thumbnails, return false so the caller keeps the preset pending and retries cleanly.
+            return !isThumbnail
         }
 
         guard let encoded = encodeRenderCommandBuffer(
@@ -904,16 +919,17 @@ public final class MetalFastCompositor: @unchecked Sendable {
             canvasSize: canvasSize,
             outputFormat: outputFormat
         ) else {
-            inFlightSemaphore.signal()
+            overlayCompletion?()
+            sem.signal()
             return false
         }
 
         let pb = encoded.pixelBuffer
         let retainedCVTextures = encoded.retainedTextures
         let retainedOverlayPB = overlayPixelBuffer
-        let sem = inFlightSemaphore
         encoded.commandBuffer.addCompletedHandler { _ in
             withExtendedLifetime((retainedCVTextures, retainedOverlayPB)) {}
+            overlayCompletion?()
             sem.signal()
             completion(pb)
         }

@@ -780,6 +780,12 @@ public struct SourcesInspectorView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
 
+            Toggle("Auto-size presentation to 1080p", isOn: binding(for: source, keyPath: \.autoFit1080p))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+                .help("Automatically scales 4K/5K/ultrawide displays cleanly into 1920×1080 while preserving aspect ratio")
+
             Toggle("Show Mouse Cursor", isOn: binding(for: source, keyPath: \.showCursor))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -844,6 +850,12 @@ public struct SourcesInspectorView: View {
                 .labelsHidden()
                 .controlSize(.small)
             }
+
+            Toggle("Auto-size presentation to 1080p", isOn: binding(for: source, keyPath: \.autoFit1080p))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+                .help("Automatically scales oversized Retina/4K/5K windows cleanly into 1920×1080 while preserving aspect ratio")
 
             Toggle("Show Mouse Cursor", isOn: binding(for: source, keyPath: \.showCursor))
                 .toggleStyle(.switch)
@@ -1012,6 +1024,12 @@ public struct SourcesInspectorView: View {
             )
 
             Divider()
+
+            Toggle("Auto-size presentation to 1080p", isOn: binding(for: source, keyPath: \.autoFit1080p))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+                .help("Automatically scales large cropped screen regions cleanly into 1920×1080 while preserving aspect ratio")
 
             Toggle("Show Mouse Cursor", isOn: binding(for: source, keyPath: \.showCursor))
                 .toggleStyle(.switch)

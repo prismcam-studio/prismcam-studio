@@ -53,6 +53,9 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
     private var desiredRunning: Bool = false
     private var observers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var isReconnectPending: Bool = false
+    private var consecutiveReconnectAttempts: Int = 0
+    private static let maxReconnectAttempts: Int = 5
     private var preferredMaxWidth: Int32 = 1920
     private var preferredMaxHeight: Int32 = 1080
     private var preferredMaxFPS: Double = 60.0
@@ -734,11 +737,27 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         ) { [weak self] notification in
             guard let self else { return }
             let err = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-            self.setState(running: false, status: "Camera runtime error: \(err?.localizedDescription ?? "Unknown") — reconnecting…")
-            self.sessionQueue.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            self.sessionQueue.async { [weak self] in
                 guard let self, self.desiredRunning else { return }
-                self.teardownSessionOnSessionQueue(status: "Reconnecting camera…")
-                self.startIfAuthorizedOnSessionQueue()
+                guard !self.isReconnectPending else { return }
+                guard self.consecutiveReconnectAttempts < Self.maxReconnectAttempts else {
+                    self.setState(running: false, status: "Camera runtime error: \(err?.localizedDescription ?? "Unknown") (stopped retrying)")
+                    return
+                }
+                self.isReconnectPending = true
+                self.consecutiveReconnectAttempts += 1
+                let delaySeconds = min(16.0, pow(2.0, Double(self.consecutiveReconnectAttempts - 1)))
+                self.setState(
+                    running: false,
+                    status: "Camera runtime error: \(err?.localizedDescription ?? "Unknown") — retrying in \(Int(delaySeconds))s…"
+                )
+                self.sessionQueue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
+                    guard let self else { return }
+                    self.isReconnectPending = false
+                    guard self.desiredRunning else { return }
+                    self.teardownSessionOnSessionQueue(status: "Reconnecting camera…")
+                    self.startIfAuthorizedOnSessionQueue()
+                }
             }
         }
 
@@ -810,7 +829,14 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         _latestImage = nil
         _frameSequence &+= 1
         let callback = _onNewFrame
+        let isFirstFrameAfterRecovery = (_frameSequence == 1)
         stateLock.unlock()
+
+        if isFirstFrameAfterRecovery || consecutiveReconnectAttempts > 0 {
+            sessionQueue.async { [weak self] in
+                self?.consecutiveReconnectAttempts = 0
+            }
+        }
 
         callback?()
     }

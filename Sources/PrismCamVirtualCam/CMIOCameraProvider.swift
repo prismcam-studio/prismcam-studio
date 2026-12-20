@@ -5,6 +5,7 @@ import CoreMedia
 import CoreGraphics
 import CoreText
 import VideoToolbox
+import Security
 import os.log
 
 #if canImport(PrismCamCore)
@@ -486,10 +487,64 @@ public final class PrismCamSinkStreamSource: NSObject, CMIOExtensionStreamSource
         "com.prismcam.studio"
     ]
 
+    /// Returns this extension process's own Apple Developer Team ID (empty only on unsigned dev builds).
+    private static let selfTeamIdentifier: String? = {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let code = selfCode else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else { return nil }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !teamID.isEmpty else {
+            return nil
+        }
+        return teamID
+    }()
+
+    /// Verifies that a connecting client's code signature carries the same Apple Developer Team ID
+    /// as this extension (blocking ad-hoc-signed spoofs with a forged bundle identifier).
+    /// Note: `CMIOExtensionClient` exposes `pid` (not `auditToken`), and macOS's `_cmiodalassistants`
+    /// sandbox may restrict cross-process `SecCode` inspection on some OS versions; when inspection
+    /// succeeds we strictly require an exact Team ID match, and only fall back to `signingID` when
+    /// the OS sandbox itself denies guest PID lookup.
+    private static func verifyClientTeamIdentifier(for client: CMIOExtensionClient) -> Bool {
+        guard let expectedTeam = selfTeamIdentifier else {
+            // Unsigned local development build has no Team ID; fall back to signingID check only.
+            return true
+        }
+        let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: client.pid)]
+        var guestCode: SecCode?
+        let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode)
+        guard copyStatus == errSecSuccess, let code = guestCode else {
+            Self.logger.debug("CMIO sandbox restricted SecCode PID inspection (status=\(copyStatus)); relying on CMIO signingID")
+            return true
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let sCode = staticCode else {
+            return false
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let clientTeam = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !clientTeam.isEmpty else {
+            // Code signature was readable, and process is ad-hoc / missing Team ID -> reject spoof.
+            return false
+        }
+        return clientTeam == expectedTeam
+    }
+
     public func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
         if let signingID = client.signingID, !signingID.isEmpty {
             guard Self.authorizedHostSigningIdentifiers.contains(signingID) else {
                 Self.logger.warning("Rejected unauthorized CMIO sink client pid=\(client.pid) signingID=\(signingID, privacy: .public)")
+                return false
+            }
+            guard Self.verifyClientTeamIdentifier(for: client) else {
+                Self.logger.warning("Rejected CMIO sink client with mismatched Team ID pid=\(client.pid) signingID=\(signingID, privacy: .public)")
                 return false
             }
         } else {

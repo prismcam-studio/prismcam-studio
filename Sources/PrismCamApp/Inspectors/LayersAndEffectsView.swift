@@ -11,6 +11,7 @@ public struct LayersAndEffectsView: View {
     @State private var showColorSection: Bool = false
     @State private var showFaceTrackingSection: Bool = false
     @State private var lutErrorMessage: String?
+    @State private var showingAIDirectorSheet: Bool = false
 
     public init(engine: StudioEngine) {
         self.engine = engine
@@ -19,6 +20,7 @@ public struct LayersAndEffectsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                aiDirectorLaunchBanner
                 layoutTemplatesCard
                 layerStackCard
 
@@ -42,6 +44,59 @@ public struct LayersAndEffectsView: View {
         .onChange(of: engine.selectedLayerID) { _, _ in
             lutErrorMessage = nil
         }
+        .sheet(isPresented: $showingAIDirectorSheet) {
+            AIStudioDirectorSheet(engine: engine)
+        }
+    }
+
+    private var aiDirectorLaunchBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.tv")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI Picture & Studio Director")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Instant on-device face Auto-Tune · MCP · Vision AI")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 6) {
+                Button {
+                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio)
+                } label: {
+                    Label("Auto-Tune", systemImage: "wand.and.stars")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("AI Director…") {
+                    showingAIDirectorSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if engine.canRevertAILook {
+                    Button {
+                        engine.revertAILookRecipe()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Revert last Auto-Tune / AI Director look")
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(10)
+        .background(cardBackground)
     }
 
     // MARK: - 1. Quick Layout Templates (2-Column Grid)

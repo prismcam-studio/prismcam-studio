@@ -679,16 +679,32 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
     }
 
     private static func isSafeExecutableBinary(at path: String) -> Bool {
-        guard !path.hasPrefix("/tmp/"), !path.hasPrefix("/private/tmp/"), !path.hasPrefix("/var/tmp/") else {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        guard !resolved.hasPrefix("/tmp/"),
+              !resolved.hasPrefix("/private/tmp/"),
+              !resolved.hasPrefix("/var/tmp/") else {
             return false
         }
-        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         var st = stat()
+        let currentUID = getuid()
         guard stat(resolved, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
-              (st.st_mode & S_IWOTH) == 0,
+              (st.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+              (st.st_uid == 0 || st.st_uid == currentUID),
               FileManager.default.isExecutableFile(atPath: resolved) else {
             return false
+        }
+        var parentURL = URL(fileURLWithPath: resolved).deletingLastPathComponent()
+        while parentURL.path != "/" && !parentURL.path.isEmpty {
+            var dirSt = stat()
+            if stat(parentURL.path, &dirSt) == 0 {
+                if (dirSt.st_mode & S_IWOTH) != 0 {
+                    return false
+                }
+            }
+            let next = parentURL.deletingLastPathComponent()
+            if next.path == parentURL.path { break }
+            parentURL = next
         }
         return true
     }
@@ -1617,9 +1633,10 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
                 // Check if error references a specific destination URL
                 var matchedSpecificDestination = false
                 if let errMsg = parsed.errorMessage {
+                    let safeErr = StudioProject.redactCredentialsInLogLine(errMsg)
                     for dest in activeDestinations {
                         if errMsg.contains(dest.serverURL) || errMsg.contains(dest.fullRTMPURL) {
-                            destinationStatuses[dest.id]?.lastError = errMsg
+                            destinationStatuses[dest.id]?.lastError = safeErr
                             if activeDestinations.count == 1 {
                                 destinationStatuses[dest.id]?.isLive = false
                             }
@@ -1636,7 +1653,7 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
                         destinationStatuses[dest.id]?.uptimeSeconds = uptime
                     }
                     if let errMsg = parsed.errorMessage, !matchedSpecificDestination {
-                        destinationStatuses[dest.id]?.lastError = errMsg
+                        destinationStatuses[dest.id]?.lastError = StudioProject.redactCredentialsInLogLine(errMsg)
                     }
                 }
             }

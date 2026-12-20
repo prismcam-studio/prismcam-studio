@@ -39,7 +39,8 @@
     if (typeof raw !== "string") return null;
     try {
       const parsed = new URL(raw);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      // Only allow HTTPS web origins (never plain HTTP, where active MITM or missing mediaDevices breaks isolation)
+      if (parsed.protocol === "https:") {
         return parsed.origin;
       }
       return null;
@@ -366,6 +367,10 @@
 
   api.runtime.onConnect.addListener((port) => {
     if (port.name !== "prismcam-stream") return;
+    if (port.sender?.id && api.runtime?.id && port.sender.id !== api.runtime.id) {
+      try { port.disconnect(); } catch { /* ignore */ }
+      return;
+    }
 
     // Never allow subframes / ad iframes to open stream ports.
     if (typeof port.sender?.frameId === "number" && port.sender.frameId !== 0) {
@@ -386,7 +391,8 @@
       }
     })();
 
-    settingsReady.then((cfg) => {
+    settingsReady.then(() => {
+      const cfg = settings;
       if (!cfg.enabled || !cfg.token || !isOriginAllowed(senderOrigin, cfg)) {
         try {
           port.disconnect();
@@ -433,7 +439,8 @@
   // MARK: - Popup & Control Messages
 
   async function handleGetStatus() {
-    const cfg = await settingsReady;
+    await settingsReady;
+    const cfg = { ...settings, allowedOrigins: settings.allowedOrigins.slice() };
     const baseUrl = `http://127.0.0.1:${cfg.port}`;
 
     if (!cfg.token) {
@@ -531,7 +538,8 @@
   }
 
   async function handleUpdateSettings(partial) {
-    const prev = await settingsReady;
+    await settingsReady;
+    const prev = settings;
     const next = sanitizeSettings({ ...prev, ...(partial || {}) });
     const connectionChanged = next.port !== prev.port || next.token !== prev.token;
 
@@ -549,10 +557,29 @@
     return { ok: true, settings: next };
   }
 
-  api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  function isTrustedExtensionPage(sender) {
+    if (!sender || (api.runtime?.id && sender.id !== api.runtime.id)) return false;
+    if (sender.tab) return false;
+    const url = sender.url || "";
+    try {
+      const extPrefix = api.runtime.getURL("");
+      return url.startsWith(extPrefix);
+    } catch {
+      return false;
+    }
+  }
+
+  api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message !== "object") return false;
+    if (api.runtime?.id && sender?.id !== api.runtime.id) return false;
+
+    const fromExtensionUI = isTrustedExtensionPage(sender);
 
     if (message.type === "getStatus") {
+      if (!fromExtensionUI) {
+        sendResponse({ ok: false, error: "Unauthorized caller" });
+        return false;
+      }
       handleGetStatus()
         .then((res) => sendResponse(res))
         .catch((err) =>
@@ -567,6 +594,10 @@
     }
 
     if (message.type === "updateSettings") {
+      if (!fromExtensionUI) {
+        sendResponse({ ok: false, error: "Unauthorized caller" });
+        return false;
+      }
       handleUpdateSettings(message.settings)
         .then((res) => sendResponse(res))
         .catch((err) =>
@@ -581,8 +612,17 @@
 
     if (message.type === "getSettings") {
       settingsReady
-        .then((cfg) => sendResponse({ ok: true, settings: cfg }))
-        .catch(() => sendResponse({ ok: true, settings: { ...DEFAULT_SETTINGS, allowedOrigins: [] } }));
+        .then(() => {
+          if (fromExtensionUI) {
+            sendResponse({ ok: true, settings: { ...settings, allowedOrigins: settings.allowedOrigins.slice() } });
+          } else {
+            const origin = (() => {
+              try { return new URL(sender?.url || "").origin; } catch { return ""; }
+            })();
+            sendResponse({ ok: true, settings: publicConfigForOrigin(settings, origin) });
+          }
+        })
+        .catch(() => sendResponse({ ok: true, settings: publicConfigForOrigin(DEFAULT_SETTINGS, "") }));
       return true;
     }
 

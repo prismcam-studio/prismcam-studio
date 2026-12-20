@@ -150,17 +150,27 @@ public final class LANBroadcaster: @unchecked Sendable {
         stop()
     }
 
-    /// Rotates the per-session access token immediately and updates displayed URLs.
+    /// Rotates the access token immediately, disconnects all existing live MJPEG viewers
+    /// (so previously authenticated streams cannot stay open on the revoked token), and updates URLs.
     @discardableResult
     public func regenerateAccessToken() -> String {
         let newToken = Self.generateAccessToken()
         stateLock.withLock {
             _accessToken = newToken
+            _connectedClientCount = 0
             if _isRunning, let port = _activePort {
                 let ip = _allowRemoteNetwork ? (Self.localIPv4Address() ?? "127.0.0.1") : "127.0.0.1"
                 _broadcastURL = "http://\(ip):\(port)/live.mjpg?token=\(newToken)"
                 _viewerURL = "http://\(ip):\(port)/?token=\(newToken)"
             }
+        }
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            for client in self.streamingClients.values {
+                client.connection.stateUpdateHandler = nil
+                client.connection.cancel()
+            }
+            self.streamingClients.removeAll()
         }
         return newToken
     }
@@ -192,10 +202,16 @@ public final class LANBroadcaster: @unchecked Sendable {
     /// Starts the local MJPEG HTTP server on `port`.
     /// Defaults to loopback (`127.0.0.1`) with no Bonjour broadcast unless `allowRemoteNetwork` is explicitly `true`.
     /// Passing `0` requests an ephemeral OS-assigned port.
-    public func start(port: UInt16 = 8900, allowRemoteNetwork: Bool = false) {
+    /// When `accessToken` is supplied (e.g. persisted in Keychain), reuses it; otherwise generates a fresh random token.
+    public func start(port: UInt16 = 8900, allowRemoteNetwork: Bool = false, accessToken: String? = nil) {
         stop()
 
-        let token = Self.generateAccessToken()
+        let token: String
+        if let provided = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines), provided.count >= 24 {
+            token = provided
+        } else {
+            token = Self.generateAccessToken()
+        }
         let hostIP = allowRemoteNetwork ? (Self.localIPv4Address() ?? "127.0.0.1") : "127.0.0.1"
         let currentServiceName = stateLock.withLock {
             _accessToken = token

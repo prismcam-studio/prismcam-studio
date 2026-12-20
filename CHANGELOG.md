@@ -2,6 +2,23 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.4.0] — 2026-12-20
+
+### New Features
+- **AI Studio Director (Face-Aware Auto-Tune + Native Local MCP Server + Vision AI)**:
+  - **1-Click Face-Aware On-Device Auto-Tune**: Uses Apple Vision face detection on Apple Silicon to meter exposure, backlighting, white balance, and contrast directly on your face (100% offline, zero API key or account needed) with real-time Before/After preview, 1-click Revert, and physical lighting/framing coaching tips.
+  - **Native Local MCP Server & Built-In Director Skills (`--mcp-bridge`)**: Opt-in, loopback-only (`127.0.0.1`), Keychain-authenticated Model Context Protocol (MCP) JSON-RPC 2.0 server so normal Claude Desktop, Cursor, Windsurf, and Antigravity subscribers can let their AI see their live camera, tune Metal color grading + UVC camera hardware (focus lock, exposure, WB) + subtle blur, and visually verify the result — with 4 built-in MCP Prompts (`studio_picture_director`, `podcast_cinema_look`, `low_light_rescue`, `crisp_presentation_look`), 1-click Claude Desktop setup (zero plaintext tokens in config), and an installable `MCP/SKILL.md`.
+  - **Direct 1-Click Vision AI + Browser Chat Fallback**: Auto-detects local Apple Silicon Vision models (**Ollama** & **LM Studio**), supports Keychain-backed **Claude / OpenAI / Gemini / Custom HTTPS** API keys with optional 2-pass closed-loop visual verification, and includes a quick web-chat prompt/snapshot helper.
+- **1080p Smart Screen Presentation Auto-Size**: Screen, Application Window, and Custom Region captures now default to **Auto-size presentation to 1080p** — automatically scaling oversized 4K, 5K Studio Display, 6K, Retina MacBook Pro, and ultrawide desktops proportionally into crisp `1920×1080` via ScreenCaptureKit hardware scaling.
+
+### Security, Reliability & GPU Fixes
+- **Virtual Camera Auto-Reconnect**: Added a lightweight 2-second reconnect timer on `VirtualCameraController` whenever enabled and disconnected (stopping immediately once connected), fixing the case where a newly activated or upgraded Camera Extension wasn't yet ready at app launch.
+- **Persistent Untrusted Import Protection**: Persisted `requiresConnectionConfirmation` on paused imported network sources across restarts, forced imported RTMP destinations off, dropped modifier-less hotkeys on import (and blocked modifier-less global hotkeys in `HotkeyManager`), listed every paused source with exact URLs in the confirmation dialog, and restricted `WebPageSourceProvider` strictly to `http`/`https`.
+- **Browser Extension v1.2.0 Hardening**: Fixed settings-revert race in `background.js`, moved real camera-permission verification into `bridge.js`'s isolated world (immune to page prototype tampering), blocked plain `http://` web origins across manifests/popup/background, enforced `sender.id === runtime.id`, stopped returning tokens to content scripts, and removed unused `http://localhost/*` permission.
+- **Keychain & Credential Protection**: Stopped deleting Keychain secrets on empty in-memory fields (deleting only when a source or RTMP destination is explicitly deleted), stripped `user:pass@` from RTMP `serverURL` and `webURL` on save & export, redacted credentials from `ffmpeg` stderr diagnostics, persisted the LAN broadcast token in Keychain (disconnecting active streams immediately on token rotation), verified Apple Developer Team ID in CoreMediaIO sink stream authorization, and added an overflow-safe upper-bound check in `SharedFrameBridge`.
+- **GPU Thumbnails, Overlay Fencing & Camera Recovery**: Gave background thumbnails a dedicated in-flight semaphore (retrying when busy instead of dropping, ignoring deleted presets, refreshing on whiteboard edits), upgraded overlay IOSurface reuse to a GPU-completion-fenced 3-buffer ring with separate per-size Program/Preview caches, added exponential backoff to webcam runtime-error reconnection, and serialized `renderTimer` teardown onto `renderQueue` during shutdown.
+- **Release Pipeline Hardening**: Pinned manual `workflow_dispatch` runs in `.github/workflows/release.yml` to the exact immutable git tag and refused to overwrite already-published release assets.
+
 ## [1.3.0] — 2026-12-20
 
 ### Security & Privacy Hardening

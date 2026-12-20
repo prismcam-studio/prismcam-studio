@@ -8,6 +8,7 @@ import QuartzCore
 import Darwin
 import PrismCamCore
 import PrismCamRender
+import PrismCamMedia
 
 // MARK: - Automated GPU Smoke Test (--smoke-test)
 
@@ -796,7 +797,16 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - Executable Entry Point
 
-if CommandLine.arguments.contains("--smoke-test") {
+if CommandLine.arguments.contains("--mcp-bridge") {
+    var mcpPort: UInt16 = LocalMCPServer.defaultPort
+    if let idx = CommandLine.arguments.firstIndex(of: "--mcp-port"),
+       idx + 1 < CommandLine.arguments.count,
+       let parsed = UInt16(CommandLine.arguments[idx + 1]),
+       parsed >= 1024 {
+        mcpPort = parsed
+    }
+    LocalMCPServer.runStdioBridge(port: mcpPort)
+} else if CommandLine.arguments.contains("--smoke-test") {
     MainActor.assumeIsolated {
         runSmokeTest()
     }

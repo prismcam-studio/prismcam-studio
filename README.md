@@ -67,7 +67,8 @@ Because PrismCam Studio skips cross-platform wrappers (no Electron, no Qt, no Ro
 - **No Open Ports by Default**: The Local/LAN HTTP feed is **off by default**, binds strictly to loopback (`127.0.0.1`) unless you explicitly opt into LAN sharing, enforces a random per-session access token and strict `Host` header validation, and sends zero `Access-Control-Allow-Origin: *` headers.
 - **Authenticated Wi-Fi Mobile Camera & Ephemeral TLS**: Mobile companion pairing requires a random per-session token embedded in the QR code, validates incoming image formats, enforces connection/body/idle limits, and loads its self-signed TLS identity into memory with zero private keys left on disk.
 - **macOS Keychain & Safe Project Sharing**: RTMP stream keys and IP camera passwords are stored in your **macOS Keychain** rather than plaintext JSON, and `Export Project` automatically redacts all secrets, URL credentials, webhooks, and broadcast flags. Importing external projects pauses network sources until you explicitly approve them.
-- **Hardened Runtime & CI-Built Signed Releases**: Built with macOS Hardened Runtime and full library validation, signed and Apple-notarized, with a public [GitHub Actions release workflow](.github/workflows/release.yml) and `SHA256SUMS.txt` checksums so every binary can be verified against this source tree.
+- **Hardened Runtime & Verifiable CI-Signed Releases**: Built on GitHub Actions with macOS Hardened Runtime and full library validation, Developer ID signed, Apple-notarized, and published with **SLSA Build Provenance Attestations** (`gh attestation verify`) plus `SHA256SUMS.txt` checksums so every binary is cryptographically linked to this exact source tree.
+- **Persistent Untrusted-Import Safety & HTTPS-Only Extension**: External `.prismcam.json` imports persist a safety pause on network sources across restarts, disable RTMP destinations and Local MCP, and strip modifier-less hotkeys; the optional Browser Extension (`v1.2.0`) enforces `https://`-only allowlisting and isolated-world camera permission checks.
 
 ---
 
@@ -97,7 +98,7 @@ Because PrismCam Studio skips cross-platform wrappers (no Electron, no Qt, no Ro
 
 ### Video & Audio Input Sources
 - **Webcams & Continuity Camera**: Up to 4K60 plus raw `IOKit` USB **UVC hardware controls** (Exposure, White Balance, Focus, Pan/Tilt/Zoom, Anti-Flicker)
-- **Screen, Window & Interactive Region Capture**: Native `ScreenCaptureKit` with System Audio capture and an **interactive draggable desktop capture frame** (invisible to viewers)
+- **Screen, Window & Interactive Region Capture (1080p Auto-Size)**: Native `ScreenCaptureKit` with System Audio capture, **Smart 1080p Presentation Auto-Size** (automatically scales 4K/5K/Retina/ultrawide displays proportionally to `1920×1080` in hardware, toggleable for native 4K capture), and an **interactive draggable desktop capture frame** (invisible to viewers)
 - **Media, Playlists & Slide Decks**: Videos, images, animated GIFs, `.pdf`, `.pptx`, `.key`, and `.odp` decks with Fit/Fill/Stretch framing, Prev/Hold/Next slide controls, clickable slide jump bar, and **native media audio mixed directly into recordings & streams**
 - **Wireless Mobile Companion**: Scan a QR code on iPhone or Android to stream your phone's camera over local HTTPS Wi-Fi with zero mobile app install
 - **Network & Creative Sources**: RTSP/MJPEG IP Cameras, Web Page / Browser Source (`WKWebView` with transparent CSS), dynamic **NDI®** input & output, LAN Bonjour discovery, Interactive Whiteboard, and Solid/Gradient/SMPTE patterns
@@ -105,6 +106,7 @@ Because PrismCam Studio skips cross-platform wrappers (no Electron, no Qt, no Ro
 ### GPU & Apple Neural Engine Effects
 - **AI Virtual Backgrounds**: Background Blur, Transparent Cutout, Color, Studio Backdrops, Custom Images, and Looping Video Backgrounds with temporal smoothing
 - **Metal Compute Chroma Key**: Green/Blue/Custom screen with spill suppression and edge choke
+- **AI Picture & Studio Director**: 1-click **On-Device Face-Aware Auto-Tune** (Apple Vision exposure, backlighting, white balance, and framing analysis—100% offline, zero accounts) with live Before/After preview and 1-click Undo; plus an optional **Native Local MCP Bridge** (`--mcp-bridge`, off by default, loopback `127.0.0.1` + macOS Keychain auth, 4 built-in Director skills & [`MCP/SKILL.md`](MCP/SKILL.md)) for Claude Desktop, Cursor, and Antigravity subscribers, plus Direct Vision AI (auto-detected Ollama/LM Studio or optional Keychain API keys with 2-pass visual verify)
 - **Color Grading & Custom `.cube` 3D LUTs**: 9 real-time color sliders, 11 studio presets, and full support for importing custom **`.cube` 3D LUTs** (including 65-point DaVinci Resolve LUTs) with adjustable intensity
 - **Face Tracking & Polish**: Center Stage Auto-Framing, Skin Smooth Beauty, custom PNG stickers, and AR overlays
 - **Overlays & Live Drawing**: 6 animated Lower Thirds, scrolling text tickers, Clock/Countdown/Stopwatch widgets, custom logo watermark, and a 7-tool live annotation pen/arrow/shape toolbar

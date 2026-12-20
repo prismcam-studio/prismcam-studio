@@ -256,7 +256,8 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
 
         let streamPropsChanged =
             oldConfig.showCursor != newConfig.showCursor ||
-            oldConfig.screenCropRect != newConfig.screenCropRect
+            oldConfig.screenCropRect != newConfig.screenCropRect ||
+            oldConfig.autoFit1080p != newConfig.autoFit1080p
 
         if targetChanged {
             start()
@@ -448,6 +449,31 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
         }
     }
 
+    /// Computes even-pixel ScreenCaptureKit capture dimensions preserving the exact aspect ratio.
+    /// When `autoFit1080p` is enabled (default), desktops/windows larger than 1080p (e.g. 4K, 5K, 6K,
+    /// Retina MacBook Pro, or ultrawide displays) are automatically scaled down proportionally to fit
+    /// cleanly inside `1920×1080` so presentations stay crisp without wasting GPU/memory bandwidth.
+    public static func resolvedCaptureDimensions(
+        pointsSize: CGSize,
+        pointScale: CGFloat,
+        autoFit1080p: Bool
+    ) -> (width: Int, height: Int) {
+        var pixelWidth = max(64.0, pointsSize.width * max(1.0, pointScale))
+        var pixelHeight = max(64.0, pointsSize.height * max(1.0, pointScale))
+        let maxW: CGFloat = autoFit1080p ? 1920 : 3840
+        let maxH: CGFloat = autoFit1080p ? 1080 : 2160
+
+        if pixelWidth > maxW || pixelHeight > maxH {
+            let ratio = min(maxW / max(1, pixelWidth), maxH / max(1, pixelHeight))
+            pixelWidth *= ratio
+            pixelHeight *= ratio
+        }
+
+        let evenW = max(64, Int(pixelWidth.rounded()) & ~1)
+        let evenH = max(64, Int(pixelHeight.rounded()) & ~1)
+        return (evenW, evenH)
+    }
+
     private func buildStreamConfiguration(
         for config: VideoSourceConfig,
         targetSizePoints: CGSize,
@@ -486,22 +512,14 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
             effectivePointsSize = targetSizePoints
         }
 
-        // Compute crisp output pixel dimensions capped at 4K UHD while keeping even numbers
-        var pixelWidth = effectivePointsSize.width * pointScale
-        var pixelHeight = effectivePointsSize.height * pointScale
-        let maxW: CGFloat = 3840
-        let maxH: CGFloat = 2160
-
-        if pixelWidth > maxW || pixelHeight > maxH {
-            let ratio = min(maxW / max(1, pixelWidth), maxH / max(1, pixelHeight))
-            pixelWidth *= ratio
-            pixelHeight *= ratio
-        }
-
-        let evenW = max(64, Int(pixelWidth) & ~1)
-        let evenH = max(64, Int(pixelHeight) & ~1)
-        streamConfig.width = evenW
-        streamConfig.height = evenH
+        let dims = Self.resolvedCaptureDimensions(
+            pointsSize: effectivePointsSize,
+            pointScale: pointScale,
+            autoFit1080p: config.autoFit1080p
+        )
+        streamConfig.width = dims.width
+        streamConfig.height = dims.height
+        streamConfig.scalesToFit = true
 
         return streamConfig
     }

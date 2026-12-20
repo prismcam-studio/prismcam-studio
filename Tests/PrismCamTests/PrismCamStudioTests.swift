@@ -2921,4 +2921,272 @@ struct PrismCamStudioTests {
             #expect(text.contains("16. Limitation of Liability."))
         }
     }
+
+    // MARK: - 43. v1.4.0 Security Regression Fixes (Persistent Import Pause, Keychain, OOB Check & Extension)
+
+    @Test func testV14SecurityRegressionsPersistenceAndBounds() throws {
+        // 1. Untrusted import persists requiresConnectionConfirmation, disables RTMP & MCP, strips modifier-less hotkeys & URL creds
+        var imported = StudioProject.makeStarterProject()
+        let netSrc = VideoSourceConfig(
+            name: "Untrusted Web",
+            kind: .webPage,
+            streamURL: "rtsp://admin:pw@10.0.0.5/live",
+            webURL: "https://user:pass@evil.example/page"
+        )
+        imported.sources.append(netSrc)
+        imported.rtmpDestinations = [
+            RTMPDestination(name: "Attacker", platform: .customRTMP, serverURL: "rtmps://u:p@attacker.example/live", streamKey: "", enabled: true)
+        ]
+        imported.hotkeys = [
+            HotkeyBinding(action: .toggleStreaming, keyEquivalent: "s", command: false, shift: false, option: false, control: false),
+            HotkeyBinding(action: .toggleRecording, keyEquivalent: "r", command: true, shift: true, option: false, control: false)
+        ]
+        imported.mcpServerEnabled = true
+
+        let (sanitized, deferred) = imported.sanitizedForUntrustedImport()
+        #expect(deferred.contains(netSrc.id))
+        #expect(sanitized.mcpServerEnabled == false)
+        #expect(sanitized.rtmpDestinations.allSatisfy { !$0.enabled })
+        #expect(sanitized.rtmpDestinations.first?.serverURL == "rtmps://attacker.example/live")
+        #expect(sanitized.hotkeys.count == 1)
+        #expect(sanitized.hotkeys.first?.action == .toggleRecording)
+
+        let roundTripped = try ProjectSerializer.decode(try ProjectSerializer.encode(sanitized))
+        let persistedSrc = try #require(roundTripped.sources.first(where: { $0.id == netSrc.id }))
+        #expect(persistedSrc.requiresConnectionConfirmation == true)
+
+        // 2. Redacting credentials in FFmpeg stderr lines
+        let rawErr = "Failed to open rtsp://alice:supersecret@192.168.1.9/stream and rtmps://a.rtmps.youtube.com/live2/abcd-1234-efgh"
+        let cleanErr = StudioProject.redactCredentialsInLogLine(rawErr)
+        #expect(!cleanErr.contains("supersecret"))
+        #expect(!cleanErr.contains("abcd-1234-efgh"))
+        #expect(cleanErr.contains("***@"))
+        #expect(cleanErr.contains("<redacted>"))
+
+        // 3. Keychain saveSecret("") never wipes an existing secret
+        let testAccount = "prismcam-unit-test-\(UUID().uuidString)"
+        defer { _ = KeychainSecretStore.deleteSecret(account: testAccount) }
+        if KeychainSecretStore.saveSecret("keep-me-123", account: testAccount) {
+            #expect(KeychainSecretStore.saveSecret("", account: testAccount) == false)
+            #expect(KeychainSecretStore.loadSecret(account: testAccount) == "keep-me-123")
+        }
+
+        // 4. SharedFrameBridge rejects corrupted oversized bytesPerRow (prevents OOB read)
+        let oobURL = FileManager.default.temporaryDirectory.appendingPathComponent("prismcam_oob_\(UUID().uuidString).shm")
+        defer { try? FileManager.default.removeItem(at: oobURL) }
+        let writer = SharedFrameBridge(fileURL: oobURL)
+        #expect(writer.openForWriting())
+        defer { writer.close() }
+        var pbOpt: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 64, 36, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+        #expect(writer.writeFrame(try #require(pbOpt), fps: 30))
+
+        // Corrupt header.bytesPerRow directly on disk to exceed slot bounds
+        let fh = try FileHandle(forUpdating: oobURL)
+        try fh.seek(toOffset: 16) // offset of bytesPerRow in Header (magic, version, width, height, bytesPerRow)
+        var evilBpr: UInt32 = 1_000_000_000
+        fh.write(Data(bytes: &evilBpr, count: 4))
+        try fh.close()
+
+        let reader = SharedFrameBridge(fileURL: oobURL)
+        #expect(reader.openForReading())
+        defer { reader.close() }
+        var seq: UInt64 = 0
+        #expect(reader.readLatestFrame(lastSequence: &seq) == nil)
+
+        // 5. Browser extension manifests enforce HTTPS-only content scripts and v1.2.0
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let chromeManifest = repoRoot.appendingPathComponent("BrowserExtension/dist/chrome/manifest.json")
+        if FileManager.default.fileExists(atPath: chromeManifest.path) {
+            let txt = try String(contentsOf: chromeManifest, encoding: .utf8)
+            #expect(txt.contains("\"version\": \"1.2.0\""))
+            #expect(!txt.contains("\"http://*/*\""))
+            #expect(!txt.contains("\"http://localhost/*\""))
+        }
+    }
+
+    // MARK: - 44. 1080p Presentation Screen Auto-Size & GPU-Fenced Overlay Ring
+
+    @Test func testScreen1080pAutoFitDimensionsAndOverlayGPULease() throws {
+        // 1. 5K Studio Display (2560x1440 @ 2x) -> exact 1920x1080 when autoFit1080p = true
+        let studio5K = ScreenCaptureSourceProvider.resolvedCaptureDimensions(
+            pointsSize: CGSize(width: 2560, height: 1440),
+            pointScale: 2.0,
+            autoFit1080p: true
+        )
+        #expect(studio5K.width == 1920 && studio5K.height == 1080)
+
+        // 2. 16:10 Retina MacBook Pro (1728x1117 @ 2x) -> proportional fit within 1920x1080 with even dimensions
+        let mbp16 = ScreenCaptureSourceProvider.resolvedCaptureDimensions(
+            pointsSize: CGSize(width: 1728, height: 1117),
+            pointScale: 2.0,
+            autoFit1080p: true
+        )
+        #expect(mbp16.width <= 1920 && mbp16.height == 1080)
+        #expect(mbp16.width % 2 == 0 && mbp16.height % 2 == 0)
+
+        // 3. Ultrawide (5120x1440 @ 1x) -> 1920x540
+        let ultrawide = ScreenCaptureSourceProvider.resolvedCaptureDimensions(
+            pointsSize: CGSize(width: 5120, height: 1440),
+            pointScale: 1.0,
+            autoFit1080p: true
+        )
+        #expect(ultrawide.width == 1920 && ultrawide.height == 540)
+
+        // 4. Native 4K capture preserved when autoFit1080p = false
+        let native4K = ScreenCaptureSourceProvider.resolvedCaptureDimensions(
+            pointsSize: CGSize(width: 2560, height: 1440),
+            pointScale: 2.0,
+            autoFit1080p: false
+        )
+        #expect(native4K.width == 3840 && native4K.height == 2160)
+
+        // 5. GPU-fenced overlay ring hands out distinct IOSurface buffers while previous lease is active,
+        //    and maintains separate static caches for Program (1080p) vs Studio Preview (720p).
+        let renderer = OverlayAndWhiteboardRenderer()
+        var ticker = OverlayStack()
+        ticker.textItems = [TextOverlayItem(enabled: true, text: "LIVE TICKER", isScrollingTicker: true)]
+        let lease1 = try #require(renderer.renderOverlaysPixelBufferWithLease(ticker, size: CGSize(width: 320, height: 180), elapsedTime: 0.1))
+        let lease2 = try #require(renderer.renderOverlaysPixelBufferWithLease(ticker, size: CGSize(width: 320, height: 180), elapsedTime: 0.2))
+        #expect(Unmanaged.passUnretained(lease1.pixelBuffer).toOpaque() != Unmanaged.passUnretained(lease2.pixelBuffer).toOpaque())
+        lease1.release()
+        lease2.release()
+
+        var staticOv = OverlayStack()
+        staticOv.clock.enabled = true
+        let progA = try #require(renderer.renderOverlaysPixelBufferWithLease(staticOv, size: CGSize(width: 640, height: 360), elapsedTime: 1.0))
+        let prevA = try #require(renderer.renderOverlaysPixelBufferWithLease(staticOv, size: CGSize(width: 320, height: 180), elapsedTime: 1.0))
+        let progB = try #require(renderer.renderOverlaysPixelBufferWithLease(staticOv, size: CGSize(width: 640, height: 360), elapsedTime: 1.0))
+        #expect(Unmanaged.passUnretained(progA.pixelBuffer).toOpaque() == Unmanaged.passUnretained(progB.pixelBuffer).toOpaque())
+        progA.release()
+        prevA.release()
+        progB.release()
+    }
+
+    // MARK: - 45. AI Studio Director (Clamping, On-Device Face Auto-Tune & Local MCP Server)
+
+    @Test func testAIStudioDirectorAutoTuneClampingAndLocalMCPServer() throws {
+        // 1. Recipe parser extracts JSON from markdown prose and clamps out-of-range values strictly
+        let aiReply = """
+        Here is your optimized look:
+        ```json
+        {"exposure": 99.0, "contrast": -5.0, "gamma": 9.0, "temperature": 99999, "sharpness": 4.2, "summary": "Fixed lighting", "coachingTips": ["Move desk lamp slightly left"]}
+        ```
+        """
+        let parsed = try #require(AIStudioLookRecipe.parse(from: aiReply))
+        #expect(parsed.exposure == 1.5)
+        #expect(parsed.contrast == 0.6)
+        #expect(parsed.gamma == 1.65)
+        #expect(parsed.temperature == 0.85)
+        #expect(parsed.sharpness == 1.2)
+        #expect(parsed.coachingTips.count == 1)
+
+        // 2. Endpoint transport guard allows https & loopback only
+        #expect(AIStudioDirectorClient.isAllowedEndpointURL(URL(string: "https://api.anthropic.com/v1/messages")!))
+        #expect(AIStudioDirectorClient.isAllowedEndpointURL(URL(string: "http://127.0.0.1:11434/api/chat")!))
+        #expect(!AIStudioDirectorClient.isAllowedEndpointURL(URL(string: "http://untrusted.example.com/v1")!))
+        #expect(!AIStudioDirectorClient.isAllowedEndpointURL(URL(string: "file:///etc/passwd")!))
+
+        // 3. On-Device Auto-Tuner lifts a dark warm test frame and produces coaching tips
+        var darkOpt: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        CVPixelBufferCreate(kCFAllocatorDefault, 160, 90, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &darkOpt)
+        let darkPB = try #require(darkOpt)
+        CVPixelBufferLockBaseAddress(darkPB, [])
+        if let base = CVPixelBufferGetBaseAddress(darkPB) {
+            let bpr = CVPixelBufferGetBytesPerRow(darkPB)
+            for y in 0..<90 {
+                let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<160 {
+                    row[x * 4 + 0] = 20 // B (low -> warm cast)
+                    row[x * 4 + 1] = 32 // G
+                    row[x * 4 + 2] = 56 // R (dark + warm)
+                    row[x * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(darkPB, [])
+
+        let (tuned, metrics) = OnDeviceFaceAwareAutoTuner.analyze(
+            pixelBuffer: darkPB,
+            currentColor: ColorAdjustment(),
+            goal: .naturalStudio
+        )
+        #expect(metrics.faceMeanLuma < 0.25)
+        #expect((tuned.exposure ?? 0) > 0.25)
+        #expect((tuned.gamma ?? 1.0) > 1.10)
+        #expect((tuned.temperature ?? 0.0) < -0.10)
+        #expect(!tuned.coachingTips.isEmpty)
+
+        // 4. Local MCP Server loopback auth (401/403) + JSON-RPC 2.0 tools & built-in Director prompts
+        let mcp = LocalMCPServer()
+        mcp.configure(handlers: LocalMCPServer.ToolHandlers(
+            captureSnapshotJPEG: { Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]) },
+            getPictureStateJSON: { ["activePreset": "Main Camera"] },
+            applyPictureLook: { recipe in ["ok": true, "exposure": recipe.exposure ?? 0] },
+            switchPreset: { name in ["ok": true, "activePreset": name] }
+        ))
+        let testToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        mcp.start(port: 0, accessToken: testToken)
+        defer { mcp.stop() }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while mcp.activePort == nil && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let port = try #require(mcp.activePort)
+
+        func sendMCPHTTP(host: String, auth: String?, body: String) -> String {
+            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard sock >= 0 else { return "" }
+            defer { Darwin.close(sock) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let ok = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard ok else { return "" }
+            let authLine = auth.map { "Authorization: Bearer \($0)\r\n" } ?? ""
+            let req = "POST /mcp HTTP/1.1\r\nHost: \(host)\r\n\(authLine)Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = Darwin.recv(sock, &buf, buf.count, 0)
+                if n <= 0 { break }
+                out.append(buf, count: n)
+            }
+            return String(data: out, encoding: .utf8) ?? ""
+        }
+
+        let noAuth = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: nil, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        #expect(noAuth.contains("401 Unauthorized"))
+        #expect(!noAuth.contains("Access-Control-Allow-Origin"))
+
+        let badHost = sendMCPHTTP(host: "evil.example:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        #expect(badHost.contains("403 Forbidden"))
+
+        let toolsResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        #expect(toolsResp.contains("200 OK"))
+        #expect(toolsResp.contains("prismcam_capture_snapshot"))
+        #expect(toolsResp.contains("prismcam_apply_picture_look"))
+
+        let promptsResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}")
+        #expect(promptsResp.contains("200 OK"))
+        #expect(promptsResp.contains("studio_picture_director"))
+
+        let snapResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"prismcam_capture_snapshot\",\"arguments\":{}}}")
+        #expect(snapResp.contains("200 OK"))
+        #expect(snapResp.contains("image/jpeg"))
+    }
 }

@@ -224,6 +224,8 @@ public final class SharedFrameBridge {
         let bpr = Int(header.bytesPerRow)
         let slot = Int(header.activeSlot) % Self.slotCount
         guard width > 0, height > 0, width <= Self.maxWidth, height <= Self.maxHeight, bpr >= width * 4 else { return nil }
+        let (requiredBytes, overflow) = bpr.multipliedReportingOverflow(by: height)
+        guard !overflow, requiredBytes > 0, requiredBytes <= Self.maxFrameBytes else { return nil }
 
         var pb: CVPixelBuffer?
         let attrs: [String: Any] = [

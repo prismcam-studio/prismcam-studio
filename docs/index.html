@@ -35,12 +35,12 @@
         "applicationSubCategory": "Virtual Webcam & Live Video Production Studio",
         "operatingSystem": "macOS 14.0+ (Apple Silicon M1, M2, M3, M4, M5)",
         "processorRequirements": "Apple Silicon (arm64)",
-        "softwareVersion": "1.3.0",
+        "softwareVersion": "1.4.0",
         "fileSize": "4.2MB",
         "license": "https://www.gnu.org/licenses/gpl-3.0.en.html",
         "isAccessibleForFree": true,
         "url": "https://prismcam-studio.github.io/",
-        "downloadUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.3.0/PrismCamStudio-1.3.0-arm64.dmg",
+        "downloadUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.4.0/PrismCamStudio-1.4.0-arm64.dmg",
         "installUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/latest",
         "softwareHelp": "https://prismcam-studio.github.io/#install",
         "image": "https://prismcam-studio.github.io/assets/social-banner.png",
@@ -63,6 +63,8 @@
           "USB UVC hardware webcam controls (exposure, focus, white balance, PTZ)",
           "Zero-app QR-code Wi-Fi Mobile Companion phone camera over local HTTPS",
           "Built-in .pptx, .key, .odp, and multi-page .pdf slide deck presenter",
+          "1-Click On-Device Face-Aware AI Auto-Tune plus opt-in Local MCP Bridge and Direct Vision AI Studio Director",
+          "Smart 1080p Screen Presentation Auto-Size for 4K/5K/Retina/ultrawide displays via ScreenCaptureKit",
           "Custom .cube 3D LUT color grading (including 65-point DaVinci Resolve LUTs)",
           "Crash-safe 4K60 Fragmented MP4/MOV recording (H.264, HEVC, ProRes 422)",
           "Hardware VideoToolbox multi-RTMP streaming with automatic reconnect"
@@ -291,10 +293,10 @@
           <div class="arch-row">
             <dt>Private by design &amp; verifiable builds</dt>
             <dd>
-              Zero telemetry and zero third-party dependencies. Local/LAN and mobile companion feeds are off by default
-              and token-authenticated; RTMP keys and camera passwords live in macOS Keychain and are stripped from
-              project exports; Hardened Runtime with full library validation; signed, Apple-notarized, and verifiable
-              against public source via SHA-256 checksums.
+              Zero telemetry and zero third-party dependencies. Local/LAN, MCP, and mobile companion feeds are off by default
+              and Keychain token-authenticated; RTMP keys and camera passwords live in macOS Keychain and are stripped from
+              project exports; Hardened Runtime with full library validation; CI-built, Developer ID signed, Apple-notarized,
+              and verifiable against public source via SLSA Build Provenance Attestations and SHA-256 checksums.
             </dd>
           </div>
         </dl>
@@ -322,8 +324,8 @@
             <h3>Cameras, Screens &amp; Network</h3>
             <p>
               Built-in, Continuity, and USB webcams with raw IOKit UVC hardware controls; ScreenCaptureKit
-              display, window, and draggable desktop crop box; RTSP/MJPEG IP cameras; NDI® input &amp; output;
-              transparent browser sources; and SMPTE patterns.
+              display, window, and draggable desktop crop box with Smart 1080p Presentation Auto-Size for 4K/5K/ultrawide
+              screens; RTSP/MJPEG IP cameras; NDI® input &amp; output; transparent browser sources; and SMPTE patterns.
             </p>
           </div>
           <div class="feature-group">
@@ -342,11 +344,12 @@
             </p>
           </div>
           <div class="feature-group">
-            <h3>Backgrounds, Keying &amp; <code>.cube</code> LUTs</h3>
+            <h3>AI Studio Director, Backgrounds &amp; <code>.cube</code> LUTs</h3>
             <p>
-              Neural Engine blur, image, and looping video backgrounds; Metal green-screen chroma key
-              with spill suppression; Face Center Stage and Beauty; 9 color sliders, 11 studio looks,
-              and custom <code>.cube</code> 3D LUT import (including 65-point DaVinci Resolve LUTs).
+              1-click offline Apple Vision Face Auto-Tune, optional Local MCP Bridge (Claude Desktop / Cursor) &amp;
+              Ollama/LM Studio Vision AI; Neural Engine blur, image, and looping video backgrounds; Metal green-screen
+              chroma key; Face Center Stage &amp; Beauty; 9 color sliders, 11 studio looks, and custom
+              <code>.cube</code> 3D LUT import (including 65-point DaVinci Resolve LUTs).
             </p>
           </div>
           <div class="feature-group">

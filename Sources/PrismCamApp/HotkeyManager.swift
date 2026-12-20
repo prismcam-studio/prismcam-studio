@@ -75,6 +75,8 @@ public final class HotkeyManager {
             if binding.shift { expectedFlags.insert(.shift) }
             if binding.option { expectedFlags.insert(.option) }
             if binding.control { expectedFlags.insert(.control) }
+            // Never allow modifier-less single-key global/app hijacks
+            guard !expectedFlags.isEmpty else { continue }
             if flags == expectedFlags {
                 onAction?(binding.action)
                 return true

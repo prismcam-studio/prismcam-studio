@@ -2,10 +2,12 @@ import Foundation
 import Security
 
 /// Native macOS Keychain storage for sensitive PrismCam Studio credentials
-/// (RTMP stream keys and IP camera passwords) so secrets are never written in plaintext
-/// to `workspace.prismcam.json` or leaked inside exported `.prismcam.json` project files.
+/// (RTMP stream keys, IP camera passwords, and persistent LAN broadcast token)
+/// so secrets are never written in plaintext to `workspace.prismcam.json` or
+/// leaked inside exported `.prismcam.json` project files.
 public enum KeychainSecretStore {
     public static let serviceName = "dev.aimickyj.prismcam.secrets"
+    public static let lanBroadcastTokenAccount = "lan-broadcast-access-token"
 
     public static func rtmpStreamKeyAccount(for destinationID: UUID) -> String {
         "rtmp-stream-key-\(destinationID.uuidString.lowercased())"
@@ -15,15 +17,15 @@ public enum KeychainSecretStore {
         "source-password-\(sourceID.uuidString.lowercased())"
     }
 
-    /// Saves or updates a secret in the user's login Keychain. Deleting when `value` is empty.
+    /// Saves or updates a non-empty secret in the user's login Keychain.
+    /// Never deletes an existing Keychain item when `value` is empty (prevents accidental
+    /// credential loss on transient Keychain read failures or untrusted imports reusing an ID).
     @discardableResult
     public static func saveSecret(_ value: String, account: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            deleteSecret(account: account)
-            return true
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return false
         }
-        guard let data = trimmed.data(using: .utf8) else { return false }
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -70,7 +72,8 @@ public enum KeychainSecretStore {
         return str
     }
 
-    /// Deletes a stored secret from the user's login Keychain.
+    /// Explicitly deletes a stored secret from the user's login Keychain (call only when a source
+    /// or destination is deliberately deleted or the user explicitly clears/rotates a secret).
     @discardableResult
     public static func deleteSecret(account: String) -> Bool {
         let query: [String: Any] = [
@@ -80,6 +83,35 @@ public enum KeychainSecretStore {
         ]
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    @discardableResult
+    public static func deleteRTMPStreamKey(for destinationID: UUID) -> Bool {
+        deleteSecret(account: rtmpStreamKeyAccount(for: destinationID))
+    }
+
+    @discardableResult
+    public static func deleteSourcePassword(for sourceID: UUID) -> Bool {
+        deleteSecret(account: sourcePasswordAccount(for: sourceID))
+    }
+
+    /// Loads the persisted LAN broadcast token from Keychain, or generates and stores one if absent.
+    public static func loadOrCreateLANBroadcastToken() -> String {
+        if let existing = loadSecret(account: lanBroadcastTokenAccount), existing.count >= 24 {
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        let generated = bytes.map { String(format: "%02x", $0) }.joined()
+        _ = saveSecret(generated, account: lanBroadcastTokenAccount)
+        return generated
+    }
+
+    @discardableResult
+    public static func saveLANBroadcastToken(_ token: String) -> Bool {
+        saveSecret(token, account: lanBroadcastTokenAccount)
     }
 }
 
@@ -98,47 +130,66 @@ public extension StudioProject {
         return rawURL
     }
 
-    /// Returns a share-safe copy with all secrets, credentials, webhooks, and active network broadcast flags stripped.
+    /// Redacts embedded `user:pass@` URL credentials and RTMP stream keys from diagnostic/stderr log lines.
+    static func redactCredentialsInLogLine(_ line: String) -> String {
+        var out = line
+        // 1. Redact scheme://user:pass@host -> scheme://***@host
+        if let regex = try? NSRegularExpression(pattern: "([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\\s]+)@", options: []) {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1***@")
+        }
+        // 2. Redact trailing path segment on rtmp/rtmps URLs (typically the stream key)
+        if let regex = try? NSRegularExpression(pattern: "(rtmps?://[^\\s\"'\\]]+/[^\\s/\"'\\]]+/)([^\\s\"'\\]]+)", options: [.caseInsensitive]) {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1<redacted>")
+        }
+        return out
+    }
+
+    /// Returns a share-safe copy with all secrets, embedded URL credentials, webhooks, and active network broadcast flags stripped.
     func redactedForExport() -> StudioProject {
         var copy = self
         for idx in copy.rtmpDestinations.indices {
             copy.rtmpDestinations[idx].streamKey = ""
+            copy.rtmpDestinations[idx].serverURL = Self.strippingURLCredentials(copy.rtmpDestinations[idx].serverURL) ?? ""
         }
         for idx in copy.sources.indices {
             copy.sources[idx].streamPassword = nil
             copy.sources[idx].streamURL = Self.strippingURLCredentials(copy.sources[idx].streamURL)
+            copy.sources[idx].webURL = Self.strippingURLCredentials(copy.sources[idx].webURL)
         }
         copy.motionDetection.webhookURL = nil
         copy.motionDetection.alertEmailAddress = nil
         copy.lanBroadcastEnabled = false
         copy.lanBroadcastAllowRemoteNetwork = false
         copy.ndiOutputEnabled = false
+        copy.mcpServerEnabled = false
         return copy
     }
 
     /// Persists all non-empty RTMP stream keys and IP camera passwords into macOS Keychain,
-    /// returning a disk-safe copy whose plaintext secrets have been cleared when Keychain save succeeded.
+    /// returning a disk-safe copy whose plaintext secrets and embedded URL credentials have been stripped.
+    /// Never deletes Keychain entries just because an in-memory field is empty.
     func persistingSecretsToKeychainAndRedactingForDisk() -> StudioProject {
         var copy = self
         for idx in copy.rtmpDestinations.indices {
             let dest = copy.rtmpDestinations[idx]
             let account = KeychainSecretStore.rtmpStreamKeyAccount(for: dest.id)
-            if dest.streamKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                KeychainSecretStore.deleteSecret(account: account)
-            } else if KeychainSecretStore.saveSecret(dest.streamKey, account: account) {
+            let trimmedKey = dest.streamKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty, KeychainSecretStore.saveSecret(trimmedKey, account: account) {
                 copy.rtmpDestinations[idx].streamKey = ""
             }
+            copy.rtmpDestinations[idx].serverURL = Self.strippingURLCredentials(dest.serverURL) ?? dest.serverURL
         }
         for idx in copy.sources.indices {
             let src = copy.sources[idx]
             let account = KeychainSecretStore.sourcePasswordAccount(for: src.id)
             let pwd = (src.streamPassword ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if pwd.isEmpty {
-                KeychainSecretStore.deleteSecret(account: account)
-                copy.sources[idx].streamPassword = nil
-            } else if KeychainSecretStore.saveSecret(pwd, account: account) {
+            if !pwd.isEmpty, KeychainSecretStore.saveSecret(pwd, account: account) {
                 copy.sources[idx].streamPassword = nil
             }
+            copy.sources[idx].streamURL = Self.strippingURLCredentials(src.streamURL)
+            copy.sources[idx].webURL = Self.strippingURLCredentials(src.webURL)
         }
         return copy
     }
@@ -184,9 +235,12 @@ public extension StudioProject {
 
     /// Sanitizes an externally imported `.prismcam.json` project before loading:
     /// - Forces LAN broadcast, remote LAN access, and NDI output OFF.
+    /// - Disables every imported RTMP streaming destination (`enabled = false`).
+    /// - Drops any modifier-less keyboard shortcuts (cannot hijack single-key presses).
     /// - Clears untrusted webhook URLs and legacy email alert fields.
     /// - Resets any recording output directory outside the user's home directory or containing traversal segments.
-    /// - Returns the IDs of any network-active sources so the host app can require explicit confirmation before starting them.
+    /// - Marks every network-active source with persisted `requiresConnectionConfirmation = true` so
+    ///   paused untrusted sources stay paused even across app restarts until explicitly approved.
     func sanitizedForUntrustedImport(
         homeDirectory: String = NSHomeDirectory(),
         defaultRecordingDirectory: String = RecordingConfig().outputDirectory
@@ -195,8 +249,19 @@ public extension StudioProject {
         sanitized.lanBroadcastEnabled = false
         sanitized.lanBroadcastAllowRemoteNetwork = false
         sanitized.ndiOutputEnabled = false
+        sanitized.mcpServerEnabled = false
         sanitized.motionDetection.webhookURL = nil
         sanitized.motionDetection.alertEmailAddress = nil
+
+        for idx in sanitized.rtmpDestinations.indices {
+            sanitized.rtmpDestinations[idx].enabled = false
+            sanitized.rtmpDestinations[idx].serverURL = Self.strippingURLCredentials(sanitized.rtmpDestinations[idx].serverURL) ?? ""
+        }
+
+        // Drop modifier-less hotkeys so an imported file can never hijack single-keystrokes (e.g. 's' -> start streaming)
+        sanitized.hotkeys = sanitized.hotkeys.filter { binding in
+            binding.command || binding.shift || binding.option || binding.control
+        }
 
         let rawDir = sanitized.recording.outputDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let expandedDir = (rawDir as NSString).expandingTildeInPath
@@ -208,11 +273,13 @@ public extension StudioProject {
             sanitized.recording.outputDirectory = defaultRecordingDirectory
         }
 
-        let networkIDs = Set(
-            sanitized.sources
-                .filter { Self.isNetworkActiveSourceKind($0.kind) }
-                .map(\.id)
-        )
+        var networkIDs = Set<UUID>()
+        for idx in sanitized.sources.indices {
+            if Self.isNetworkActiveSourceKind(sanitized.sources[idx].kind) {
+                sanitized.sources[idx].requiresConnectionConfirmation = true
+                networkIDs.insert(sanitized.sources[idx].id)
+            }
+        }
         return (sanitized, networkIDs)
     }
 }

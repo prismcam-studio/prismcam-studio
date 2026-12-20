@@ -66,6 +66,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     private var _publishedFrameCount: UInt64 = 0
     private var _isEnabled: Bool = true
     private var pendingAction: PendingExtensionAction?
+    private var sinkReconnectTimer: DispatchSourceTimer?
 
     /// Invoked whenever `state` or `statusMessage` changes.
     public var onStateChanged: ((VirtualCameraState, String) -> Void)?
@@ -108,11 +109,57 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
             self._state = .error
             self._statusMessage = "Unable to initialize shared-memory frame bridge at \(bridgeFileURL.path)."
         }
+
+        if isBundled && !sinkReady {
+            scheduleSinkReconnectTimerIfNeeded()
+        }
     }
 
     deinit {
+        stopSinkReconnectTimer()
         sinkClient.disconnect()
         bridge.close()
+    }
+
+    /// Periodically attempts to attach to the CoreMediaIO sink stream while enabled & disconnected
+    /// (e.g. right after first activation, upgrade, or slow system-extension startup), stopping
+    /// immediately once connected or disabled so idle overhead stays zero.
+    public func scheduleSinkReconnectTimerIfNeeded() {
+        guard isExtensionBundled else { return }
+        requestQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isEnabled, !self.sinkClient.isConnected else {
+                self.stopSinkReconnectTimerOnQueue()
+                return
+            }
+            if self.sinkReconnectTimer != nil { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.requestQueue)
+            timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(250))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                guard self.isEnabled else {
+                    self.stopSinkReconnectTimerOnQueue()
+                    return
+                }
+                if self.sinkClient.isConnected || self.sinkClient.connectIfNeeded() {
+                    self.stopSinkReconnectTimerOnQueue()
+                    self.updateState(.active, message: "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected).")
+                }
+            }
+            self.sinkReconnectTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func stopSinkReconnectTimer() {
+        requestQueue.async { [weak self] in
+            self?.stopSinkReconnectTimerOnQueue()
+        }
+    }
+
+    private func stopSinkReconnectTimerOnQueue() {
+        sinkReconnectTimer?.cancel()
+        sinkReconnectTimer = nil
     }
 
     // MARK: - Public State Properties
@@ -145,8 +192,16 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
             stateLock.lock()
             _isEnabled = newValue
             stateLock.unlock()
-            if newValue && !isExtensionBundled && !bridge.isOpen {
-                _ = bridge.openForWriting()
+            if newValue {
+                if isExtensionBundled {
+                    if !sinkClient.isConnected {
+                        scheduleSinkReconnectTimerIfNeeded()
+                    }
+                } else if !bridge.isOpen {
+                    _ = bridge.openForWriting()
+                }
+            } else {
+                stopSinkReconnectTimer()
             }
         }
     }

@@ -213,13 +213,16 @@ public final class WebPageSourceProvider: NSObject, VideoFrameProvider, WKNaviga
             normalized = "https://\(trimmed)"
         }
 
-        guard let url = URL(string: normalized) else {
-            setStatus("Invalid URL: \(trimmed)")
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            setStatus("Blocked unsupported URL scheme (only http/https allowed)")
             return
         }
 
         activeURLString = url.absoluteString
-        setStatus("Loading \(url.host ?? url.absoluteString)...")
+        setStatus("Loading \(host)...")
         wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
     }
 

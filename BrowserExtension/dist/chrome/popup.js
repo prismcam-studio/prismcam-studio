@@ -83,7 +83,7 @@
       const url = tabs?.[0]?.url;
       if (!url) return null;
       const parsed = new URL(url);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      if (parsed.protocol === "https:") {
         return parsed.origin;
       }
       return null;
@@ -187,7 +187,7 @@
       siteAllowToggle.disabled = true;
       siteAllowToggle.checked = false;
       siteAllowTitle.textContent = "Allow on This Website";
-      siteAllowDesc.textContent = "Open an http/https site to manage per-site access";
+      siteAllowDesc.textContent = "HTTPS websites only (plain http:// is blocked)";
       siteAllowRow.style.opacity = "0.55";
       return;
     }
