@@ -1,6 +1,6 @@
 # PrismCam Studio
 
-> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5). Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Engineered to be dramatically lighter and less resource-intensive than paid cross-platform alternatives like ManyCam Studio, with a 4.2 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
+> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5). Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Engineered to be dramatically lighter and less resource-intensive than paid cross-platform alternatives like ManyCam Studio, with a 4.4 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
 
 ## Quick Facts
 - **Category**: Virtual Webcam, Live Video Switcher, Screen Recorder, Multistreaming Studio (macOS)
