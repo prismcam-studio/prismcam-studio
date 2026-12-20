@@ -2,6 +2,11 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.4.1] — 2026-12-20
+
+### Bug Fixes
+- **Cold-Launch & Wake-From-Sleep 60 FPS Camera Lock**: Fixed a macOS `AVFoundation` issue where `AVCaptureSession.startRunning()` (default `.high` preset) could silently reset a webcam's `activeFormat` and frame duration back to ~28–30 fps on relaunch until toggling 30 → 60 fps manually. `WebcamSourceProvider` now immediately re-enforces your saved target resolution and frame rate after `startRunning()`, performs a lightweight 350 ms post-start drift check for USB UVC webcams, preserves a 30 fps low-light floor when targeting 60 fps, and lets re-selecting the active FPS repair any drift.
+
 ## [1.4.0] — 2026-12-20
 
 ### New Features

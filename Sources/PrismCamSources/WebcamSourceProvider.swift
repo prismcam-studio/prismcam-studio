@@ -278,6 +278,21 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         return image
     }
 
+    /// Returns true if the camera's active minimum frame duration is invalid or drifted more than 2 fps
+    /// away from the desired capture frame rate (common on macOS after `AVCaptureSession.startRunning()`
+    /// or USB UVC cold-start stream negotiation).
+    public static func captureRateHasDrifted(
+        activeMinFrameDuration: CMTime,
+        desiredFPS: Double
+    ) -> Bool {
+        guard desiredFPS > 0 else { return false }
+        guard activeMinFrameDuration.isValid, !activeMinFrameDuration.isIndefinite else { return true }
+        let seconds = CMTimeGetSeconds(activeMinFrameDuration)
+        guard seconds.isFinite, seconds > 0 else { return true }
+        let activeFPS = 1.0 / seconds
+        return abs(activeFPS - desiredFPS) > 2.0
+    }
+
     /// Updates preferred capture ceiling to match the studio output canvas so 1080p canvases
     /// run native 1080p@60 without wasting 4x USB/GPU bandwidth, while 1440p/4K canvases capture native 4K.
     public func setPreferredCapture(maxWidth: Int32, maxHeight: Int32, maxFPS: Double) {
@@ -292,43 +307,76 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
             self.preferredMaxHeight = targetH
             self.preferredMaxFPS = targetFPS
 
-            guard changed, let device = self.activeDevice, let session = self.captureSession, session.isRunning else {
+            guard let device = self.activeDevice, let session = self.captureSession, session.isRunning else {
                 return
             }
-            let previousFormat = device.activeFormat
-            let previousSubType = CMFormatDescriptionGetMediaSubType(previousFormat.formatDescription)
-            let desired = self.selectBestFormatCandidate(
-                for: device,
-                maxWidth: targetW,
-                maxHeight: targetH,
-                maxFPS: targetFPS
+            self.applyPreferredFormatToRunningSessionOnSessionQueue(
+                session: session,
+                device: device,
+                output: self.videoOutput,
+                force: changed
             )
-            let formatWillChange = (desired != nil && desired!.format != previousFormat)
-            let selectedSummary: String
-            if formatWillChange {
-                session.beginConfiguration()
-                selectedSummary = self.configureBestFormat(
-                    for: device,
-                    maxWidth: targetW,
-                    maxHeight: targetH,
-                    maxFPS: targetFPS
-                )
-                let newSubType = CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription)
-                if newSubType != previousSubType, let output = self.videoOutput {
-                    self.configureOptimalPixelFormat(for: output, matching: device)
-                }
-                session.commitConfiguration()
-            } else {
-                selectedSummary = self.configureBestFormat(
-                    for: device,
-                    maxWidth: targetW,
-                    maxHeight: targetH,
-                    maxFPS: targetFPS
-                )
-            }
-            self.applyHardwareSettingsOnSessionQueue(self.config.cameraHardware, to: device)
-            self.setState(running: true, status: "\(device.localizedName) · \(selectedSummary)")
         }
+    }
+
+    /// Re-enforces preferred capture format, pixel format, and min/max frame durations on a live running
+    /// `AVCaptureSession`. On macOS (`AVCaptureSessionPresetInputPriority` is unavailable), cold-starting a
+    /// session via `startRunning()` can reset a camera's `activeFormat` and frame duration back to 30 fps;
+    /// calling this after `startRunning()` ensures the saved target FPS (e.g. 60 fps) sticks immediately.
+    @discardableResult
+    private func applyPreferredFormatToRunningSessionOnSessionQueue(
+        session: AVCaptureSession,
+        device: AVCaptureDevice,
+        output: AVCaptureVideoDataOutput?,
+        force: Bool
+    ) -> String {
+        let previousFormat = device.activeFormat
+        let previousSubType = CMFormatDescriptionGetMediaSubType(previousFormat.formatDescription)
+        let desired = selectBestFormatCandidate(
+            for: device,
+            maxWidth: preferredMaxWidth,
+            maxHeight: preferredMaxHeight,
+            maxFPS: preferredMaxFPS
+        )
+        let formatWillChange = (desired != nil && desired!.format != previousFormat)
+        let fpsDrifted = desired.map {
+            Self.captureRateHasDrifted(
+                activeMinFrameDuration: device.activeVideoMinFrameDuration,
+                desiredFPS: $0.targetFPS
+            )
+        } ?? false
+
+        guard force || formatWillChange || fpsDrifted else {
+            let dims = CMVideoFormatDescriptionGetDimensions(previousFormat.formatDescription)
+            let fps = Int(round(desired?.targetFPS ?? preferredMaxFPS))
+            return "\(dims.width)×\(dims.height) @ \(fps)fps"
+        }
+
+        let selectedSummary: String
+        if formatWillChange {
+            session.beginConfiguration()
+            selectedSummary = configureBestFormat(
+                for: device,
+                maxWidth: preferredMaxWidth,
+                maxHeight: preferredMaxHeight,
+                maxFPS: preferredMaxFPS
+            )
+            let newSubType = CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription)
+            if newSubType != previousSubType, let output {
+                configureOptimalPixelFormat(for: output, matching: device)
+            }
+            session.commitConfiguration()
+        } else {
+            selectedSummary = configureBestFormat(
+                for: device,
+                maxWidth: preferredMaxWidth,
+                maxHeight: preferredMaxHeight,
+                maxFPS: preferredMaxFPS
+            )
+        }
+        applyHardwareSettingsOnSessionQueue(config.cameraHardware, to: device)
+        setState(running: true, status: "\(device.localizedName) · \(selectedSummary)")
+        return selectedSummary
     }
 
     // MARK: - Camera Hardware Settings
@@ -396,7 +444,8 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
                 let targetFPS = min(self.preferredMaxFPS, max(bestRange.minFrameRate, bestRange.maxFrameRate))
                 let minDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(round(targetFPS)))))
                 if settings.lowLightBoost {
-                    let lowLightFPS = max(bestRange.minFrameRate, min(15.0, targetFPS))
+                    let floorFPS = targetFPS >= 55.0 ? 30.0 : 15.0
+                    let lowLightFPS = max(bestRange.minFrameRate, min(floorFPS, targetFPS))
                     let maxDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(round(lowLightFPS)))))
                     device.activeVideoMinFrameDuration = clampDuration(minDuration, to: bestRange)
                     device.activeVideoMaxFrameDuration = clampDuration(maxDuration, to: bestRange)
@@ -481,7 +530,7 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
                 connection.isVideoMirrored = false
             }
 
-            let selectedSummary = configureBestFormat(
+            _ = configureBestFormat(
                 for: device,
                 maxWidth: preferredMaxWidth,
                 maxHeight: preferredMaxHeight,
@@ -505,7 +554,33 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
             session.startRunning()
 
             if session.isRunning {
-                setState(running: true, status: "\(device.localizedName) · \(selectedSummary)")
+                // On macOS, `AVCaptureSession.startRunning()` uses the default `.high` preset and can reset
+                // `device.activeFormat` / `activeVideoMinFrameDuration` back to 30 fps on cold launch.
+                // Immediately re-enforce our target format & frame rate on the live running session, and
+                // run one lightweight 350ms post-start check for USB UVC cameras that renegotiate on stream open.
+                let finalSummary = applyPreferredFormatToRunningSessionOnSessionQueue(
+                    session: session,
+                    device: device,
+                    output: output,
+                    force: true
+                )
+                setState(running: true, status: "\(device.localizedName) · \(finalSummary)")
+
+                sessionQueue.asyncAfter(deadline: .now() + 0.35) { [weak self, weak session, weak device] in
+                    guard let self, let session, let device,
+                          self.desiredRunning,
+                          self.captureSession === session,
+                          self.activeDevice === device,
+                          session.isRunning else {
+                        return
+                    }
+                    _ = self.applyPreferredFormatToRunningSessionOnSessionQueue(
+                        session: session,
+                        device: device,
+                        output: self.videoOutput,
+                        force: false
+                    )
+                }
             } else {
                 setState(running: false, status: "Failed to start camera session")
             }

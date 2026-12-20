@@ -318,7 +318,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "prismcam-studio",
-                    "version": "1.4.0"
+                    "version": "1.4.1"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)

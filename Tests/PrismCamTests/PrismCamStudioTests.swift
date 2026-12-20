@@ -3189,4 +3189,40 @@ struct PrismCamStudioTests {
         #expect(snapResp.contains("200 OK"))
         #expect(snapResp.contains("image/jpeg"))
     }
+
+    // MARK: - 46. Webcam Capture Frame Rate Drift Detection (Cold-Start 60fps Lock)
+
+    @Test func testWebcamCaptureRateDriftDetection() {
+        // 30fps actual when 60fps desired -> drifted (must re-lock after startRunning)
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: CMTime(value: 1, timescale: 30),
+            desiredFPS: 60.0
+        ) == true)
+
+        // 28fps actual when 60fps desired -> drifted
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: CMTime(value: 1, timescale: 28),
+            desiredFPS: 60.0
+        ) == true)
+
+        // 59.94fps or 60fps actual when 60fps desired -> locked cleanly
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: CMTime(value: 1001, timescale: 60000),
+            desiredFPS: 60.0
+        ) == false)
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: CMTime(value: 1, timescale: 60),
+            desiredFPS: 60.0
+        ) == false)
+
+        // Invalid / indefinite duration -> drifted
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: .invalid,
+            desiredFPS: 60.0
+        ) == true)
+        #expect(WebcamSourceProvider.captureRateHasDrifted(
+            activeMinFrameDuration: .indefinite,
+            desiredFPS: 30.0
+        ) == true)
+    }
 }
