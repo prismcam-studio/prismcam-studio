@@ -521,6 +521,9 @@ public final class PrismCamSinkStreamSource: NSObject, CMIOExtensionStreamSource
             Self.logger.debug("CMIO sandbox restricted SecCode PID inspection (status=\(copyStatus)); relying on CMIO signingID")
             return true
         }
+        guard SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
+            return false
+        }
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
               let sCode = staticCode else {

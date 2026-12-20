@@ -798,6 +798,41 @@ public final class StudioEngine: ObservableObject {
         )
     }
 
+    /// Switches into Pro mode and opens the requested inspector tab cleanly.
+    public func openProTab(_ tab: InspectorTab) {
+        project.interfaceMode = .pro
+        selectedTab = tab
+    }
+
+    /// Resolves a direct SwiftUI `Binding` to the active preset's primary webcam/mobile layer
+    /// (falling back to the selected or first layer) so Simple Mode controls always affect the live camera.
+    public var primaryCameraLayerBinding: Binding<SceneLayer>? {
+        guard let pIdx = editingPresetIndex else { return selectedLayerBinding }
+        let layers = project.presets[pIdx].layers
+        let targetIdx: Int? = layers.firstIndex(where: { layer in
+            guard let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind else { return false }
+            return kind == .webcam || kind == .mobileCompanion
+        }) ?? layers.firstIndex(where: { $0.id == selectedLayerID }) ?? (layers.isEmpty ? nil : 0)
+
+        guard let lIdx = targetIdx else { return selectedLayerBinding }
+        return Binding(
+            get: { [weak self] in
+                guard let self,
+                      self.project.presets.indices.contains(pIdx),
+                      self.project.presets[pIdx].layers.indices.contains(lIdx) else {
+                    return SceneLayer(name: "", sourceID: UUID())
+                }
+                return self.project.presets[pIdx].layers[lIdx]
+            },
+            set: { [weak self] newVal in
+                guard let self,
+                      self.project.presets.indices.contains(pIdx),
+                      self.project.presets[pIdx].layers.indices.contains(lIdx) else { return }
+                self.project.presets[pIdx].layers[lIdx] = newVal
+            }
+        )
+    }
+
     public var activeWhiteboardSourceID: UUID? {
         if let preset = editingPreset {
             for layer in preset.layers where layer.isVisible {
@@ -1497,19 +1532,26 @@ public final class StudioEngine: ObservableObject {
             alert.addButton(withTitle: "Connect Network Sources")
 
             if alert.runModal() == .alertSecondButtonReturn {
-                for idx in project.sources.indices where deferredNetIDs.contains(project.sources[idx].id) {
-                    project.sources[idx].requiresConnectionConfirmation = false
-                }
-                for id in deferredNetIDs {
-                    sourceManager.startProvider(for: id)
-                }
-                deferredNetworkSourceIDs.removeAll()
+                approveImportedNetworkSources(deferredNetIDs)
                 notify("Loaded project: \(sanitized.name) (network sources connected)")
             } else {
                 notify("Loaded project: \(sanitized.name) (\(networkSources.count) network source(s) kept paused)")
             }
         } else {
             notify("Loaded project: \(sanitized.name)")
+        }
+    }
+
+    /// Explicitly approves and starts previously paused imported network sources.
+    public func approveImportedNetworkSources(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for idx in project.sources.indices where ids.contains(project.sources[idx].id) {
+            project.sources[idx].requiresConnectionConfirmation = false
+        }
+        deferredNetworkSourceIDs.subtract(ids)
+        syncAllSources()
+        for id in ids {
+            sourceManager.startProvider(for: id)
         }
     }
 
@@ -1723,10 +1765,20 @@ public final class StudioEngine: ObservableObject {
 
         do {
             try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            let resolvedURL = configURL.resolvingSymlinksInPath()
             var root: [String: Any] = [:]
-            if let existing = try? Data(contentsOf: configURL),
-               let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-                root = parsed
+            if FileManager.default.fileExists(atPath: resolvedURL.path) {
+                let existing = try Data(contentsOf: resolvedURL)
+                if !existing.isEmpty {
+                    guard let parsed = try JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+                        notify("Claude Desktop config is not a JSON object — left untouched to protect your settings.")
+                        return
+                    }
+                    root = parsed
+                }
+                // Preserve a backup copy before modifying
+                let backupURL = resolvedURL.appendingPathExtension("prismcam.bak")
+                try? existing.write(to: backupURL, options: .atomic)
             }
             var servers = root["mcpServers"] as? [String: Any] ?? [:]
             servers["prismcam-studio"] = [
@@ -1734,14 +1786,14 @@ public final class StudioEngine: ObservableObject {
                 "args": args
             ]
             root["mcpServers"] = servers
-            let outData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-            try outData.write(to: configURL, options: .atomic)
+            let outData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try outData.write(to: resolvedURL, options: .atomic)
             if !project.mcpServerEnabled {
                 setMCPServerEnabled(true)
             }
             notify("Connected! Restart Claude Desktop once, then say \"Optimize my PrismCam\".")
         } catch {
-            notify("Could not update Claude Desktop config: \(error.localizedDescription)")
+            notify("Could not safely parse/update Claude Desktop config (file left untouched): \(error.localizedDescription)")
         }
     }
 
@@ -1750,7 +1802,8 @@ public final class StudioEngine: ObservableObject {
             captureSnapshotJPEG: { [weak self] in
                 guard let engine = self else { return nil }
                 return await MainActor.run {
-                    engine.captureVisionSnapshotJPEG(maxWidth: 768)
+                    engine.notify("AI Studio Director (MCP) captured a live program snapshot.")
+                    return engine.captureVisionSnapshotJPEG(maxWidth: 768)
                 }
             },
             getPictureStateJSON: { [weak self] in

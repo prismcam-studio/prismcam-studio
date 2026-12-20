@@ -2,6 +2,26 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.5.0] — 2026-12-20
+
+### New Features & UI Polish
+- **Simple & Pro Interface Modes (`Simple | Pro` Toggle)**: Added a persisted `Simple | Pro` mode switcher at the top of the inspector sidebar so PrismCam Studio opens in a serene, focused **Simple Mode** putting everyday essentials right at your fingertips — **AI Picture & Studio Director (`Auto-Tune` + `AI Director…`)**, **Neural Engine Virtual Background (`Off / Blur / Studio / Cutout`)**, **Color Look & Custom `.cube` 3D LUT**, and **Camera / Layouts / 1080p Screen Auto-Size / Live Whiteboard Pen** — while switching to **Pro Mode** in 1 click unlocks the full 8-tab broadcast production suite (UVC hardware controls, Chroma Key, Lower Thirds, Tickers, Audio Mixer, Multi-RTMP, NDI, Motion Detection & Hotkeys).
+- **Cleaned Up Pro Layers Inspector**: Removed duplicate 3D LUT sections inside Transform & Face Tracking cards in `LayersAndEffectsView`.
+
+### Security, Reliability & Compatibility Fixes
+- **Mid-Session Virtual Camera Auto-Reconnect**: Wired `CMIOSinkClient.onDisconnected` back into `VirtualCameraController` so if the macOS Camera Extension restarts mid-session, PrismCam Studio automatically reconnects without requiring an app restart or manual toggle.
+- **MCP `--mcp-bridge` Mutual Challenge-Response & Snapshot Transparency**: Added an `HMAC-SHA256` server-identity handshake (`GET /prismcam-handshake?nonce=...`) verified by `--mcp-bridge` before ever sending its Keychain Bearer token, displayed a visible in-app toast whenever an MCP client captures a snapshot, and clarified in AI Studio Director that snapshots capture active program output (including shared screens).
+- **Safe Claude Desktop Config Writer**: Hardened `1-Click Connect Claude Desktop` so a malformed `claude_desktop_config.json` aborts with an explicit error instead of overwriting existing tools, resolves symlinks safely, and saves a `.prismcam.bak` backup prior to updating.
+- **Existing 4K Screen Projects Preserved on Upgrade**: Changed `VideoSourceConfig.autoFit1080p` backward-compatibility decoding to `false` when the key is missing from pre-v1.4.0 projects, so existing 4K screen setups stay native 4K while newly added screen sources default to crisp `1080p`.
+- **Stronger Untrusted Import, Hotkey & Credential Hygiene**:
+  - Regenerated fresh UUIDs for all imported sources (remapping layers and whiteboard strokes) and RTMP destinations, cleared imported stream keys/passwords, and reset `mcpServerPort` to `8901` so imported project files can never collide with existing Keychain credentials.
+  - Required `Command` or `Control` on global hotkeys (in both `HotkeyManager` and untrusted import sanitization), blocking bare, Shift-only, and Option-only hijacks.
+  - Updated `Reconnect Stream` and `Reconnect NDI` actions to respect `requiresConnectionConfirmation` with an explicit `"Approve & Connect"` step.
+  - Preserved the Keychain-backed LAN broadcast token across LAN port and remote-network toggles instead of creating a non-persisted ephemeral token.
+  - Hardened `strippingURLCredentials` (scheme-less `user:pass@host` and passwords containing `@`, `#`, `%`) and `redactCredentialsInLogLine` (greedy `@` authority matching and single-segment `rtmp://host/KEY` paths).
+- **CoreMediaIO & Webcam Reliability Polish**: Added `SecCodeCheckValidity` inside `CMIOCameraProvider.verifyClientTeamIdentifier` (when the macOS CMIO sandbox allows PID code inspection), aligned the App Group ID in `Packaging/Info.plist`, guarded delayed webcam reconnect attempts with a session generation counter + 5-second healthy reset window, and reused a shared `CIContext` in `OnDeviceFaceAwareAutoTuner`.
+- **Transparent Security Bounds**: Note that `ffmpeg` safety validation intentionally allows standard Apple Silicon Homebrew ownership (`/opt/homebrew/bin`, user-owned non-world-writable) so RTMP/RTSP works out of the box with `brew install ffmpeg`, and CoreMediaIO PID Team ID inspection gracefully falls back to `CMIOExtensionClient.signingID` if the macOS `_cmiodalassistants` sandbox restricts cross-process `SecCode` lookup.
+
 ## [1.4.1] — 2026-12-20
 
 ### Bug Fixes

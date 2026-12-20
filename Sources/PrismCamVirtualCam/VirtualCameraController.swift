@@ -113,6 +113,10 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         if isBundled && !sinkReady {
             scheduleSinkReconnectTimerIfNeeded()
         }
+        sinkClient.onDisconnected = { [weak self] in
+            guard let self else { return }
+            self.scheduleSinkReconnectTimerIfNeeded()
+        }
     }
 
     deinit {
@@ -408,7 +412,9 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
                 UserDefaults.standard.set(ver, forKey: "PrismCamActivatedExtensionVersion")
             }
             sinkClient.disconnect()
-            _ = sinkClient.connectIfNeeded()
+            if !sinkClient.connectIfNeeded() {
+                scheduleSinkReconnectTimerIfNeeded()
+            }
             updateState(.active, message: "PrismCam Studio Virtual Camera is live. Select it in Zoom, Meet, OBS, or FaceTime.")
         case (.activate, .willCompleteAfterReboot):
             Self.logger.info("Virtual camera extension activation pending reboot")

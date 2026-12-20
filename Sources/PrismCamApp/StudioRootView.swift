@@ -68,37 +68,27 @@ public struct StudioRootView: View {
 
     private var expandedInspectorPanel: some View {
         VStack(spacing: 0) {
-            // Horizontal InspectorTab Icon + Micro-Label Strip + Collapse Toggle
-            HStack(spacing: 2) {
-                ForEach(InspectorTab.allCases) { tab in
-                    let isSelected = engine.selectedTab == tab
-                    Button {
-                        engine.selectedTab = tab
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 12.5, weight: isSelected ? .bold : .medium))
-                            Text(tab.shortLabel)
-                                .font(.system(size: 8.5, weight: isSelected ? .bold : .medium, design: .rounded))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                        }
-                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isSelected ? Color.accentColor : Color.clear)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            // Top Simple / Pro Mode Bar + Collapse Toggle
+            HStack(spacing: 8) {
+                Picker("Interface Mode", selection: $engine.project.interfaceMode) {
+                    ForEach(StudioInterfaceMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
-                    .buttonStyle(.plain)
-                    .help(tab.rawValue)
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .help("Switch between Simple essentials and full Pro broadcast controls")
 
-                Divider()
-                    .frame(height: 24)
-                    .padding(.horizontal, 1)
+                if engine.isCanvasDrawModeActive {
+                    Text("DRAW ON")
+                        .font(.system(size: 8.5, weight: .heavy, design: .rounded))
+                        .tracking(0.5)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor))
+                }
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -108,49 +98,78 @@ public struct StudioRootView: View {
                     Image(systemName: "sidebar.trailing")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 38)
+                        .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Collapse Inspector Sidebar")
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(.ultraThinMaterial)
 
             Divider()
 
-            // Active Tab Header
-            HStack(spacing: 7) {
-                Image(systemName: engine.selectedTab.icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-
-                Text(engine.selectedTab.rawValue)
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                if engine.isCanvasDrawModeActive {
-                    Text("DRAW ON")
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.accentColor))
+            if engine.project.interfaceMode == .simple {
+                SimpleStudioInspectorView(engine: engine)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // Pro Mode: Horizontal InspectorTab Icon + Micro-Label Strip
+                HStack(spacing: 2) {
+                    ForEach(InspectorTab.allCases) { tab in
+                        let isSelected = engine.selectedTab == tab
+                        Button {
+                            engine.selectedTab = tab
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 12.5, weight: isSelected ? .bold : .medium))
+                                Text(tab.shortLabel)
+                                    .font(.system(size: 8.5, weight: isSelected ? .bold : .medium, design: .rounded))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            .foregroundStyle(isSelected ? Color.white : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(tab.rawValue)
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial)
+
+                Divider()
+
+                // Active Pro Tab Header
+                HStack(spacing: 7) {
+                    Image(systemName: engine.selectedTab.icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+
+                    Text(engine.selectedTab.rawValue)
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.03))
+
+                Divider()
+
+                // Active Inspector Content
+                activeInspectorContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.primary.opacity(0.03))
-
-            Divider()
-
-            // Active Inspector Content
-            activeInspectorContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(.ultraThinMaterial)
     }
@@ -201,7 +220,7 @@ public struct StudioRootView: View {
             ForEach(InspectorTab.allCases) { tab in
                 let isSelected = engine.selectedTab == tab
                 Button {
-                    engine.selectedTab = tab
+                    engine.openProTab(tab)
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isInspectorVisible = true
                     }

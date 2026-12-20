@@ -7,8 +7,8 @@ It provides the full feature set of paid webcam studios like **ManyCam Studio** 
 
 - **Website**: https://prismcam-studio.github.io/
 - **Source Code**: https://github.com/prismcam-studio/prismcam-studio
-- **Latest Release (v1.4.1)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.4.1
-- **Direct Notarized DMG (~4 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.4.1/PrismCamStudio-1.4.1-arm64.dmg
+- **Latest Release (v1.5.0)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.5.0
+- **Direct Notarized DMG (~4 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.5.0/PrismCamStudio-1.5.0-arm64.dmg
 - **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
 - **License**: GNU General Public License v3.0 (GPLv3) — 100% free and open source forever
 - **Creator**: AI-MickyJ & PrismCam Studio Contributors
@@ -39,6 +39,7 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 ---
 
 ## Complete Feature List
+- **Simple & Pro Interface Modes**: Opens in a calm **Simple Mode** with 4 focused cards (AI Picture & Studio Director, Neural Engine Virtual Background, Color & `.cube` 3D LUTs, Camera / Layouts / 1080p Screen Auto-Size / Live Whiteboard Pen) and toggles in 1 click to **Pro Mode** for the full 8-tab broadcast suite.
 - **Multi-Scene Switcher & Layouts**: Unlimited scenes/presets, Studio Dual-View (Preview -> Program), 7 GPU transitions (Cut, Crossfade, Dip to Black, Wipe Left/Right, Slide, Zoom), interactive canvas drag/resize/snap, Picture-in-Picture, Global persistent layers, 1-click Layout Templates (Single, PiP, Split, Presenter Bubble, 2x2 Quad), Clean Feed popout window, JSON project save/import/export.
 - **Video Sources**: Physical webcams & Continuity Camera (up to 4K60) with raw IOKit USB UVC hardware controls (Exposure, White Balance, Focus, Pan/Tilt/Zoom, Anti-Flicker); ScreenCaptureKit Display, App Window, and interactive draggable Desktop Custom Region box (invisible to viewers) + System Audio + **Smart 1080p Presentation Auto-Size** (proportionally scales 4K/5K/Retina/ultrawide displays to 1920x1080 in hardware); Video/Image/GIF/PDF & PowerPoint/Keynote/OpenDocument (`.pptx`, `.key`, `.odp`, `.pdf`) slide presenter with Prev/Hold/Next controls, slide jump bar, aspect-fit framing, and native `MTAudioProcessingTap` audio mixing into recordings & streams; QR-code Wi-Fi Mobile Companion camera over local HTTPS (works in iPhone/Android browser with zero phone app install); RTSP/MJPEG IP Cameras; Web Page / Browser sources (`WKWebView` with transparent CSS); dynamic NDI input & output; LAN Bonjour discovery; Interactive Whiteboard; Solid/Gradient/SMPTE test patterns.
 - **GPU & AI Effects**: **AI Picture & Studio Director** featuring 1-click offline Face-Aware On-Device Auto-Tune (Apple Vision), opt-in loopback Keychain-authenticated Local MCP Bridge (`--mcp-bridge`) with 4 built-in Director skills for Claude Desktop/Cursor/Antigravity, and Direct Vision AI (Ollama/LM Studio auto-discovery + optional Keychain API keys with 2-pass verify); Neural Engine Virtual Backgrounds (blur, transparent cutout, color, studio backdrops, custom images, looping MP4/MOV video backgrounds); Metal compute Chroma Key with spill suppression & edge choke; 9 real-time color grading sliders, 11 studio presets, and custom `.cube` 3D LUT import (including automatic 65->64 resampling for DaVinci Resolve LUTs) with strength slider; Face Center Stage auto-framing, Skin Smooth Beauty, custom PNG stickers, and AR overlays; 6 animated Lower Thirds, scrolling text tickers, Clock/Countdown/Stopwatch widgets, custom logo watermark, and 7-tool live annotation drawing.
@@ -64,7 +65,7 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 
 ## Installation & macOS Camera Permissions
 1. **Install**:
-   - Download `PrismCamStudio-1.4.1-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
+   - Download `PrismCamStudio-1.5.0-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
    - Or install via Homebrew: `brew install --cask prismcam-studio/tap/prismcam-studio`
 2. **Approve the Virtual Camera System Extension (one-time)**:
    - Open PrismCam Studio -> **Output** tab -> click **Install Virtual Camera**.

@@ -1060,9 +1060,11 @@ public struct AudioAndBroadcastView: View {
                         set: { newVal in
                             engine.project.lanBroadcastAllowRemoteNetwork = newVal
                             if engine.project.lanBroadcastEnabled {
+                                let persistedToken = KeychainSecretStore.loadOrCreateLANBroadcastToken()
                                 engine.lanBroadcaster.start(
                                     port: engine.project.lanBroadcastPort,
-                                    allowRemoteNetwork: newVal
+                                    allowRemoteNetwork: newVal,
+                                    accessToken: persistedToken
                                 )
                                 engine.telemetry.lanStreamURL = engine.lanBroadcaster.broadcastURL
                             }
@@ -1084,9 +1086,11 @@ public struct AudioAndBroadcastView: View {
                                 let clamped = UInt16(max(1024, min(65535, newPort)))
                                 engine.project.lanBroadcastPort = clamped
                                 if engine.project.lanBroadcastEnabled {
+                                    let persistedToken = KeychainSecretStore.loadOrCreateLANBroadcastToken()
                                     engine.lanBroadcaster.start(
                                         port: clamped,
-                                        allowRemoteNetwork: engine.project.lanBroadcastAllowRemoteNetwork
+                                        allowRemoteNetwork: engine.project.lanBroadcastAllowRemoteNetwork,
+                                        accessToken: persistedToken
                                     )
                                     engine.telemetry.lanStreamURL = engine.lanBroadcaster.broadcastURL
                                 }

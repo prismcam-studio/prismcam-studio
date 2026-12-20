@@ -400,7 +400,7 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         showCursor = try c.decodeIfPresent(Bool.self, forKey: .showCursor) ?? true
         captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? false
         screenCropRect = try c.decodeIfPresent(NormalizedRect.self, forKey: .screenCropRect) ?? .full
-        autoFit1080p = try c.decodeIfPresent(Bool.self, forKey: .autoFit1080p) ?? true
+        autoFit1080p = try c.decodeIfPresent(Bool.self, forKey: .autoFit1080p) ?? false
         requiresConnectionConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requiresConnectionConfirmation) ?? false
         filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
         loopMedia = try c.decodeIfPresent(Bool.self, forKey: .loopMedia) ?? true
@@ -1297,6 +1297,12 @@ public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum StudioInterfaceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case simple = "Simple"
+    case pro = "Pro"
+    public var id: String { rawValue }
+}
+
 public struct StudioProject: Codable, Equatable {
     public var schemaVersion: Int
     public var name: String
@@ -1330,6 +1336,7 @@ public struct StudioProject: Codable, Equatable {
     public var autoMatchOutputResolution: Bool
     public var mcpServerEnabled: Bool
     public var mcpServerPort: UInt16
+    public var interfaceMode: StudioInterfaceMode
 
     public init(
         schemaVersion: Int = 2,
@@ -1363,7 +1370,8 @@ public struct StudioProject: Codable, Equatable {
         virtualCameraEnabled: Bool = true,
         autoMatchOutputResolution: Bool = true,
         mcpServerEnabled: Bool = false,
-        mcpServerPort: UInt16 = 8901
+        mcpServerPort: UInt16 = 8901,
+        interfaceMode: StudioInterfaceMode = .simple
     ) {
         self.schemaVersion = schemaVersion
         self.name = name
@@ -1397,6 +1405,7 @@ public struct StudioProject: Codable, Equatable {
         self.autoMatchOutputResolution = autoMatchOutputResolution
         self.mcpServerEnabled = mcpServerEnabled
         self.mcpServerPort = mcpServerPort
+        self.interfaceMode = interfaceMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -1433,6 +1442,7 @@ public struct StudioProject: Codable, Equatable {
         autoMatchOutputResolution = try c.decodeIfPresent(Bool.self, forKey: .autoMatchOutputResolution) ?? true
         mcpServerEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpServerEnabled) ?? false
         mcpServerPort = try c.decodeIfPresent(UInt16.self, forKey: .mcpServerPort) ?? 8901
+        interfaceMode = try c.decodeIfPresent(StudioInterfaceMode.self, forKey: .interfaceMode) ?? .simple
     }
 
     /// Resolves the optimal Apple Silicon render canvas size: steps down >1080p canvases (e.g. 4K/1440p)

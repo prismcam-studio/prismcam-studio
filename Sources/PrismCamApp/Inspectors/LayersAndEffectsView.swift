@@ -463,10 +463,6 @@ public struct LayersAndEffectsView: View {
 
                 Divider()
 
-                customLUTSection(layer)
-
-                Divider()
-
                 // Zoom, Pan, Rotation
                 compactSlider(
                     title: "Digital Zoom",
@@ -525,10 +521,6 @@ public struct LayersAndEffectsView: View {
 
                 Divider()
 
-                customLUTSection(layer)
-
-                Divider()
-
                 // Crop Insets
                 Text("Edge Crop")
                     .font(.system(size: 11, weight: .semibold))
@@ -563,10 +555,6 @@ public struct LayersAndEffectsView: View {
                         formatted: "\(Int((layer.wrappedValue.transform.crop.right * 100).rounded()))%"
                     )
                 }
-
-                Divider()
-
-                customLUTSection(layer)
 
                 Divider()
 
@@ -776,10 +764,6 @@ public struct LayersAndEffectsView: View {
 
                 Divider()
 
-                customLUTSection(layer)
-
-                Divider()
-
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Face AR & Privacy Effects")
                         .font(.system(size: 11, weight: .semibold))
@@ -819,10 +803,6 @@ public struct LayersAndEffectsView: View {
 
                     if layer.wrappedValue.faceTracking.faceEffect == .studioBeauty {
                         Divider()
-
-                customLUTSection(layer)
-
-                Divider()
                             .padding(.top, 2)
 
                         compactSlider(
@@ -835,10 +815,6 @@ public struct LayersAndEffectsView: View {
 
                     if layer.wrappedValue.faceTracking.faceEffect == .customSticker {
                         Divider()
-
-                customLUTSection(layer)
-
-                Divider()
                             .padding(.top, 2)
 
                         VStack(alignment: .leading, spacing: 6) {

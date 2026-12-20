@@ -234,7 +234,7 @@ public struct AIStudioDirectorSheet: View {
                     .foregroundStyle(engine.mcpServer.isRunning ? .green : .secondary)
             }
 
-            Text("Use your existing Claude Pro, Cursor, or Antigravity subscription with zero API keys. Includes 4 built-in Director skills so your AI can see your camera live, tune color + focus lock, and visually verify the result.")
+            Text("Use your existing Claude Pro, Cursor, or Antigravity subscription with zero API keys. Note: connected AI tools capture your active program output (including shared screens) and notify you on each snapshot.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
 

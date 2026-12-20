@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import Security
 import PrismCamCore
@@ -265,6 +266,23 @@ public final class LocalMCPServer: @unchecked Sendable {
             return
         }
 
+        let expectedToken = stateLock.withLock { _accessToken }
+
+        // Mutual server-identity challenge-response handshake (`GET /prismcam-handshake?nonce=<hex>`):
+        // Lets `--mcp-bridge` verify it is speaking to the real PrismCam Studio process BEFORE ever transmitting the Bearer token.
+        if method == "GET", path.hasPrefix("/prismcam-handshake") {
+            let nonce = Self.extractQueryParam("nonce", from: path)
+            guard nonce.count >= 16, nonce.count <= 128,
+                  nonce.allSatisfy({ $0.isHexDigit }) else {
+                sendHTTP(on: connection, status: "400 Bad Request", body: Data("{\"error\":\"Invalid nonce\"}".utf8))
+                return
+            }
+            let proof = Self.computeHandshakeProof(nonce: nonce, token: expectedToken)
+            let body = Data("{\"server\":\"prismcam-studio\",\"proof\":\"\(proof)\"}".utf8)
+            sendHTTP(on: connection, status: "200 OK", body: body)
+            return
+        }
+
         // Constant-time Bearer token authentication
         let providedToken: String
         if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
@@ -272,7 +290,6 @@ public final class LocalMCPServer: @unchecked Sendable {
         } else {
             providedToken = headers["x-prismcam-mcp-token"] ?? ""
         }
-        let expectedToken = stateLock.withLock { _accessToken }
         guard Self.constantTimeEquals(providedToken, expectedToken) else {
             sendHTTP(on: connection, status: "401 Unauthorized", body: Data("{\"error\":\"Unauthorized\"}".utf8))
             return
@@ -318,7 +335,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "prismcam-studio",
-                    "version": "1.4.1"
+                    "version": "1.5.0"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)
@@ -444,18 +461,82 @@ public final class LocalMCPServer: @unchecked Sendable {
 
     // MARK: - Built-in Zero-Dependency Stdio MCP Bridge (`PrismCam Studio --mcp-bridge`)
 
+    public static func computeHandshakeProof(nonce: String, token: String) -> String {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("prismcam-mcp-server:\(nonce)".utf8), using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func verifyServerIdentity(port: UInt16, token: String, session: URLSession) -> Bool {
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) != errSecSuccess {
+            for i in nonceBytes.indices { nonceBytes[i] = UInt8.random(in: 0...255) }
+        }
+        let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
+        guard let url = URL(string: "http://127.0.0.1:\(port)/prismcam-handshake?nonce=\(nonce)") else {
+            return false
+        }
+        var req = URLRequest(url: url, timeoutInterval: 3)
+        req.httpMethod = "GET"
+        let sem = DispatchSemaphore(value: 0)
+        var verified = false
+        let expectedProof = computeHandshakeProof(nonce: nonce, token: token)
+        let task = session.dataTask(with: req) { data, resp, error in
+            if error == nil,
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let proof = obj["proof"] as? String {
+                verified = constantTimeEquals(proof, expectedProof)
+            }
+            sem.signal()
+        }
+        task.resume()
+        sem.wait()
+        return verified
+    }
+
+    private static func extractQueryParam(_ name: String, from path: String) -> String {
+        guard let qIdx = path.firstIndex(of: "?") else { return "" }
+        let query = path[path.index(after: qIdx)...]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2, String(kv[0]) == name {
+                return String(kv[1])
+            }
+        }
+        return ""
+    }
+
     /// Runs a lightweight newline-delimited JSON-RPC stdio bridge for desktop MCP clients
     /// (Claude Desktop, Cursor, Windsurf, Antigravity). Reads the auth token directly from
-    /// macOS Keychain so zero secrets ever sit inside `claude_desktop_config.json`.
+    /// macOS Keychain so zero secrets ever sit inside `claude_desktop_config.json`, and
+    /// verifies the target listener via HMAC-SHA256 challenge-response before sending the token.
     public static func runStdioBridge(port: UInt16 = LocalMCPServer.defaultPort) -> Never {
         let token = KeychainSecretStore.loadOrCreateMCPBridgeToken()
         let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
         let session = URLSession(configuration: .ephemeral)
+        var serverVerified = false
 
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             guard let body = trimmed.data(using: .utf8) else { continue }
+
+            // Never send the Bearer token until the local listener proves it holds the PrismCam Keychain secret.
+            if !serverVerified {
+                serverVerified = verifyServerIdentity(port: port, token: token, session: session)
+            }
+            if !serverVerified {
+                if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let idVal = parsed["id"], !(idVal is NSNull),
+                   let errData = jsonRPCError(id: idVal, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed identity handshake on 127.0.0.1:\(port)."),
+                   let errText = String(data: errData, encoding: .utf8) {
+                    print(errText.replacingOccurrences(of: "\n", with: ""))
+                    fflush(stdout)
+                }
+                continue
+            }
 
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
@@ -469,8 +550,10 @@ public final class LocalMCPServer: @unchecked Sendable {
 
             let task = session.dataTask(with: req) { data, resp, error in
                 if let error {
+                    serverVerified = false
                     errMsg = error.localizedDescription
                 } else if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    serverVerified = false
                     errMsg = "PrismCam Studio Local AI Bridge returned HTTP \(http.statusCode) (is Local AI Bridge enabled in PrismCam Studio?)"
                 } else {
                     outData = data

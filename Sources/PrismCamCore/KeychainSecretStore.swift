@@ -118,11 +118,46 @@ public enum KeychainSecretStore {
 // MARK: - StudioProject Security Helpers (Redaction, Keychain Persistence & Untrusted Import Guard)
 
 public extension StudioProject {
-    /// Strips any embedded `user:password@` credentials from a URL string.
+    /// Strips any embedded `user:password@` credentials from a URL string (including scheme-less
+    /// `user:pass@host` forms and passwords containing `@`, `#`, or `%`).
     static func strippingURLCredentials(_ rawURL: String?) -> String? {
         guard let rawURL, !rawURL.isEmpty else { return rawURL }
-        guard var comps = URLComponents(string: rawURL) else { return rawURL }
-        if comps.user != nil || comps.password != nil {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Separate scheme prefix if present
+        let schemeRange = trimmed.range(of: "://")
+        let prefix = schemeRange.map { String(trimmed[..<$0.upperBound]) } ?? ""
+        let remainder = schemeRange.map { String(trimmed[$0.upperBound...]) } ?? trimmed
+
+        // Split at the first `/` so path/query/fragment after path stays untouched
+        let slashIndex = remainder.firstIndex(of: "/") ?? remainder.endIndex
+        var authorityCandidate = String(remainder[..<slashIndex])
+        var suffix = String(remainder[slashIndex...])
+
+        // If a `?key=val` query appears without a leading `/`, keep it in suffix
+        if let qIdx = authorityCandidate.firstIndex(of: "?"),
+           authorityCandidate[authorityCandidate.index(after: qIdx)...].contains("=") {
+            suffix = String(authorityCandidate[qIdx...]) + suffix
+            authorityCandidate = String(authorityCandidate[..<qIdx])
+        }
+
+        // If `#` appears before any `:` or `@`, it is a fragment on a credential-less URL (e.g. host#a@b)
+        if let hashIdx = authorityCandidate.firstIndex(of: "#") {
+            let beforeHash = authorityCandidate[..<hashIdx]
+            if !beforeHash.contains("@") && !beforeHash.contains(":") {
+                suffix = String(authorityCandidate[hashIdx...]) + suffix
+                authorityCandidate = String(beforeHash)
+            }
+        }
+
+        // Strip everything up to and including the LAST `@` inside the authority candidate
+        // (safely handles passwords containing `@`, `#`, or `%`).
+        if let lastAt = authorityCandidate.lastIndex(of: "@") {
+            let hostPart = String(authorityCandidate[authorityCandidate.index(after: lastAt)...])
+            return prefix + hostPart + suffix
+        }
+
+        if var comps = URLComponents(string: rawURL), comps.user != nil || comps.password != nil {
             comps.user = nil
             comps.password = nil
             return comps.string ?? rawURL
@@ -130,16 +165,17 @@ public extension StudioProject {
         return rawURL
     }
 
-    /// Redacts embedded `user:pass@` URL credentials and RTMP stream keys from diagnostic/stderr log lines.
+    /// Redacts embedded `user:pass@` URL credentials (even when password contains `@`)
+    /// and RTMP/RTMPS stream keys (both 1-segment `rtmp://host/KEY` and multi-segment paths) from logs.
     static func redactCredentialsInLogLine(_ line: String) -> String {
         var out = line
-        // 1. Redact scheme://user:pass@host -> scheme://***@host
-        if let regex = try? NSRegularExpression(pattern: "([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\\s]+)@", options: []) {
+        // 1. Redact scheme://...@host greedily within the authority segment (stops before `/` or whitespace)
+        if let regex = try? NSRegularExpression(pattern: "([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\\s]+)@", options: []) {
             let range = NSRange(out.startIndex..<out.endIndex, in: out)
             out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1***@")
         }
-        // 2. Redact trailing path segment on rtmp/rtmps URLs (typically the stream key)
-        if let regex = try? NSRegularExpression(pattern: "(rtmps?://[^\\s\"'\\]]+/[^\\s/\"'\\]]+/)([^\\s\"'\\]]+)", options: [.caseInsensitive]) {
+        // 2. Redact final path segment on rtmp/rtmps URLs (handles both rtmp://host/KEY and rtmp://host/app/KEY)
+        if let regex = try? NSRegularExpression(pattern: "(rtmps?://[^\\s\"'\\]]+/)([^\\s/\"'\\]]+)", options: [.caseInsensitive]) {
             let range = NSRange(out.startIndex..<out.endIndex, in: out)
             out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1<redacted>")
         }
@@ -250,17 +286,21 @@ public extension StudioProject {
         sanitized.lanBroadcastAllowRemoteNetwork = false
         sanitized.ndiOutputEnabled = false
         sanitized.mcpServerEnabled = false
+        sanitized.mcpServerPort = 8901
         sanitized.motionDetection.webhookURL = nil
         sanitized.motionDetection.alertEmailAddress = nil
 
+        // Regenerate destination UUIDs and clear keys so imported files can never collide with user Keychain items
         for idx in sanitized.rtmpDestinations.indices {
+            sanitized.rtmpDestinations[idx].id = UUID()
             sanitized.rtmpDestinations[idx].enabled = false
+            sanitized.rtmpDestinations[idx].streamKey = ""
             sanitized.rtmpDestinations[idx].serverURL = Self.strippingURLCredentials(sanitized.rtmpDestinations[idx].serverURL) ?? ""
         }
 
-        // Drop modifier-less hotkeys so an imported file can never hijack single-keystrokes (e.g. 's' -> start streaming)
+        // Require Command or Control for imported hotkeys (blocks bare, Shift-only, and Option-only hijacks)
         sanitized.hotkeys = sanitized.hotkeys.filter { binding in
-            binding.command || binding.shift || binding.option || binding.control
+            binding.command || binding.control
         }
 
         let rawDir = sanitized.recording.outputDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -273,13 +313,40 @@ public extension StudioProject {
             sanitized.recording.outputDirectory = defaultRecordingDirectory
         }
 
+        // Regenerate all imported source UUIDs (remapping layers & whiteboard strokes) and clear passwords
+        // so imported sources can never inherit existing Keychain passwords from matching UUIDs.
+        var sourceIDMap: [UUID: UUID] = [:]
         var networkIDs = Set<UUID>()
         for idx in sanitized.sources.indices {
+            let oldID = sanitized.sources[idx].id
+            let newID = UUID()
+            sourceIDMap[oldID] = newID
+            sanitized.sources[idx].id = newID
+            sanitized.sources[idx].streamPassword = nil
+            sanitized.sources[idx].streamURL = Self.strippingURLCredentials(sanitized.sources[idx].streamURL)
+            sanitized.sources[idx].webURL = Self.strippingURLCredentials(sanitized.sources[idx].webURL)
             if Self.isNetworkActiveSourceKind(sanitized.sources[idx].kind) {
                 sanitized.sources[idx].requiresConnectionConfirmation = true
-                networkIDs.insert(sanitized.sources[idx].id)
+                networkIDs.insert(newID)
             }
         }
+        for pIdx in sanitized.presets.indices {
+            for lIdx in sanitized.presets[pIdx].layers.indices {
+                if let mapped = sourceIDMap[sanitized.presets[pIdx].layers[lIdx].sourceID] {
+                    sanitized.presets[pIdx].layers[lIdx].sourceID = mapped
+                }
+            }
+        }
+        for gIdx in sanitized.globalLayers.indices {
+            if let mapped = sourceIDMap[sanitized.globalLayers[gIdx].sourceID] {
+                sanitized.globalLayers[gIdx].sourceID = mapped
+            }
+        }
+        var remappedStrokes: [UUID: [DrawingStroke]] = [:]
+        for (oldID, strokes) in sanitized.whiteboardStrokes {
+            remappedStrokes[sourceIDMap[oldID] ?? oldID] = strokes
+        }
+        sanitized.whiteboardStrokes = remappedStrokes
         return (sanitized, networkIDs)
     }
 }

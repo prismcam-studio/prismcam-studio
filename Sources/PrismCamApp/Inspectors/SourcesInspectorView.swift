@@ -1387,14 +1387,25 @@ public struct SourcesInspectorView: View {
             }
 
             HStack {
+                if source.requiresConnectionConfirmation {
+                    Text("Paused (imported source)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 Button {
-                    if let provider = engine.sourceManager.provider(for: source.id) {
+                    if source.requiresConnectionConfirmation {
+                        mutate(source) { $0.requiresConnectionConfirmation = false }
+                        engine.approveImportedNetworkSources([source.id])
+                    } else if let provider = engine.sourceManager.provider(for: source.id) {
                         provider.stop()
                         provider.start()
                     }
                 } label: {
-                    Label("Reconnect Stream", systemImage: "arrow.triangle.2.circlepath")
+                    Label(
+                        source.requiresConnectionConfirmation ? "Approve & Connect" : "Reconnect Stream",
+                        systemImage: source.requiresConnectionConfirmation ? "checkmark.shield" : "arrow.triangle.2.circlepath"
+                    )
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -1510,14 +1521,25 @@ public struct SourcesInspectorView: View {
             }
 
             HStack {
+                if source.requiresConnectionConfirmation {
+                    Text("Paused (imported source)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 Button {
-                    if let provider = engine.sourceManager.provider(for: source.id) {
+                    if source.requiresConnectionConfirmation {
+                        mutate(source) { $0.requiresConnectionConfirmation = false }
+                        engine.approveImportedNetworkSources([source.id])
+                    } else if let provider = engine.sourceManager.provider(for: source.id) {
                         provider.stop()
                         provider.start()
                     }
                 } label: {
-                    Label("Reconnect NDI", systemImage: "arrow.triangle.2.circlepath")
+                    Label(
+                        source.requiresConnectionConfirmation ? "Approve & Connect NDI" : "Reconnect NDI",
+                        systemImage: source.requiresConnectionConfirmation ? "checkmark.shield" : "arrow.triangle.2.circlepath"
+                    )
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)

@@ -70,13 +70,13 @@ public final class HotkeyManager {
         for binding in bindings {
             let expected = binding.keyEquivalent.lowercased()
             guard chars == expected else { continue }
+            // Require Command or Control on every shortcut (blocks bare, Shift-only, and Option-only hijacks)
+            guard binding.command || binding.control else { continue }
             var expectedFlags: NSEvent.ModifierFlags = []
             if binding.command { expectedFlags.insert(.command) }
             if binding.shift { expectedFlags.insert(.shift) }
             if binding.option { expectedFlags.insert(.option) }
             if binding.control { expectedFlags.insert(.control) }
-            // Never allow modifier-less single-key global/app hijacks
-            guard !expectedFlags.isEmpty else { continue }
             if flags == expectedFlags {
                 onAction?(binding.action)
                 return true

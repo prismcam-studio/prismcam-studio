@@ -92,6 +92,7 @@ Because PrismCam Studio skips cross-platform wrappers (no Electron, no Qt, no Ro
 ## Features
 
 ### Multi-Scene Video Switcher & Layouts
+- **Simple & Pro Interface Modes (`Simple | Pro`)**: Opens in a calm **Simple Mode** putting AI Auto-Tune, Neural Engine Virtual Background, Color & `.cube` LUTs, Camera Layouts, 1080p Screen Auto-Size, and Live Whiteboard Pen 1 click away — or flip to **Pro Mode** anytime for the full 8-tab broadcast studio
 - Unlimited scenes & presets, Studio Mode (**Preview → Program**), and **7 GPU transitions** (Cut, Crossfade, Dip to Black, Wipe Left/Right, Slide, Zoom)
 - Interactive canvas with drag, resize, snapping, Picture-in-Picture (PiP), persistent **Global Layers**, and 1-click **Layout Templates** (Single, PiP, Side-by-Side Split, Presenter Bubble, 2×2 Quad)
 - Clean Program Feed popout window and portable `.prismcam.json` project save/import/export

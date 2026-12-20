@@ -332,6 +332,8 @@ public extension KeychainSecretStore {
 // MARK: - Instant Face-Aware On-Device Auto-Tuner (100% Offline, Apple Silicon Neural Engine)
 
 public enum OnDeviceFaceAwareAutoTuner {
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+
     public struct AnalysisMetrics: Equatable, Sendable {
         public let faceDetected: Bool
         public let faceMeanLuma: Double
@@ -372,9 +374,8 @@ public enum OnDeviceFaceAwareAutoTuner {
         let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
 
         var rgba = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
-        let ciCtx = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        ciCtx.render(
+        sharedCIContext.render(
             scaled,
             toBitmap: &rgba,
             rowBytes: sampleW * 4,

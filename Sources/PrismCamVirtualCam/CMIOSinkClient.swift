@@ -33,6 +33,7 @@ public final class CMIOSinkClient {
     private var cachedFormatWidth: Int = 0
     private var cachedFormatHeight: Int = 0
     private var cachedFormatType: OSType = 0
+    public var onDisconnected: (() -> Void)?
 
     /// Returns `true` when external apps (Zoom, Chrome, Teams, OBS) are actively pulling frames
     /// from `PrismCam Studio Virtual Camera`, or `true` as a safe fallback on extension v4.
@@ -196,6 +197,9 @@ public final class CMIOSinkClient {
 
         if wasStarted && dev != Self.unknownID && sink != Self.unknownID {
             _ = CMIODeviceStopStream(dev, sink)
+        }
+        if wasStarted {
+            onDisconnected?()
         }
     }
 

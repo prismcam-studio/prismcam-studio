@@ -2751,9 +2751,14 @@ struct PrismCamStudioTests {
         #expect(sanitized.ndiOutputEnabled == false)
         #expect(sanitized.motionDetection.webhookURL == nil)
         #expect(sanitized.recording.outputDirectory == "/Users/testuser/Movies/PrismCam Studio")
-        #expect(deferred.contains(ipCam.id))
-        #expect(deferred.contains(webSrc.id))
-        #expect(!deferred.contains(camSrc.id))
+        let sanIP = try #require(sanitized.sources.first(where: { $0.kind == .ipCamera }))
+        let sanWeb = try #require(sanitized.sources.first(where: { $0.kind == .webPage }))
+        let sanCam = try #require(sanitized.sources.first(where: { $0.kind == .webcam }))
+        #expect(sanIP.id != ipCam.id)
+        #expect(sanWeb.id != webSrc.id)
+        #expect(deferred.contains(sanIP.id))
+        #expect(deferred.contains(sanWeb.id))
+        #expect(!deferred.contains(sanCam.id))
 
         // 4. IP Camera / Network URL scheme allowlist blocks file:, tcp:, udp:, pipe:
         #expect(IPCameraAndNetworkProvider.isAllowedStreamURL("rtsp://192.168.1.10:554/live"))
@@ -2944,7 +2949,9 @@ struct PrismCamStudioTests {
         imported.mcpServerEnabled = true
 
         let (sanitized, deferred) = imported.sanitizedForUntrustedImport()
-        #expect(deferred.contains(netSrc.id))
+        let sanitizedNetSrc = try #require(sanitized.sources.first(where: { $0.name == "Untrusted Web" }))
+        #expect(sanitizedNetSrc.id != netSrc.id)
+        #expect(deferred.contains(sanitizedNetSrc.id))
         #expect(sanitized.mcpServerEnabled == false)
         #expect(sanitized.rtmpDestinations.allSatisfy { !$0.enabled })
         #expect(sanitized.rtmpDestinations.first?.serverURL == "rtmps://attacker.example/live")
@@ -2952,7 +2959,7 @@ struct PrismCamStudioTests {
         #expect(sanitized.hotkeys.first?.action == .toggleRecording)
 
         let roundTripped = try ProjectSerializer.decode(try ProjectSerializer.encode(sanitized))
-        let persistedSrc = try #require(roundTripped.sources.first(where: { $0.id == netSrc.id }))
+        let persistedSrc = try #require(roundTripped.sources.first(where: { $0.id == sanitizedNetSrc.id }))
         #expect(persistedSrc.requiresConnectionConfirmation == true)
 
         // 2. Redacting credentials in FFmpeg stderr lines
@@ -3224,5 +3231,141 @@ struct PrismCamStudioTests {
             activeMinFrameDuration: .indefinite,
             desiredFPS: 30.0
         ) == true)
+    }
+
+    // MARK: - 47. Simple vs. Pro Interface Mode Persistence & Default
+
+    @Test func testInterfaceModeCodablePersistenceAndDefault() throws {
+        // New projects default to calm Simple mode
+        var project = StudioProject.makeStarterProject()
+        #expect(project.interfaceMode == .simple)
+
+        // Switching to Pro mode round-trips cleanly through ProjectSerializer
+        project.interfaceMode = .pro
+        let encoded = try ProjectSerializer.encode(project)
+        let decoded = try ProjectSerializer.decode(encoded)
+        #expect(decoded.interfaceMode == .pro)
+
+        // Legacy JSON missing `interfaceMode` decodes safely to `.simple`
+        let jsonString = try #require(String(data: encoded, encoding: .utf8))
+        let legacyString = jsonString.replacingOccurrences(of: "\"interfaceMode\" : \"Pro\",", with: "")
+            .replacingOccurrences(of: ",\n  \"interfaceMode\" : \"Pro\"", with: "")
+            .replacingOccurrences(of: "\"interfaceMode\":\"Pro\",", with: "")
+            .replacingOccurrences(of: ",\"interfaceMode\":\"Pro\"", with: "")
+        let legacyDecoded = try ProjectSerializer.decode(Data(legacyString.utf8))
+        #expect(legacyDecoded.interfaceMode == .simple)
+    }
+
+    // MARK: - 48. v1.5.0 Audit Hardening (UUID Regeneration, Modifier Hotkeys, URL Redaction, Legacy 4K & MCP HMAC Handshake)
+
+    @Test func testV15AuditHardeningUUIDRegenHotkeysRedactionAndMCPHandshake() throws {
+        // 1. Untrusted import regenerates source & RTMP UUIDs (preventing Keychain ID collision),
+        //    remaps layer & whiteboard references, resets mcpServerPort, and drops Shift-only / Option-only hotkeys.
+        var untrusted = StudioProject.makeStarterProject()
+        let camID = try #require(untrusted.sources.first?.id)
+        let originalDest = RTMPDestination(
+            name: "Imported Dest",
+            platform: .customRTMP,
+            serverURL: "rtmp://user:p@ss#1%2@live.example/app",
+            streamKey: "should-be-cleared",
+            enabled: true
+        )
+        untrusted.rtmpDestinations = [originalDest]
+        untrusted.mcpServerPort = 9999
+        untrusted.whiteboardStrokes[camID] = [
+            DrawingStroke(tool: .pen, color: .white, lineWidth: 4, points: [NormalizedPoint(x: 0.2, y: 0.3)])
+        ]
+        untrusted.hotkeys = [
+            HotkeyBinding(action: .toggleStreaming, keyEquivalent: "s", command: false, shift: true, option: false, control: false),
+            HotkeyBinding(action: .toggleRecording, keyEquivalent: "r", command: false, shift: false, option: true, control: false),
+            HotkeyBinding(action: .takeSnapshot, keyEquivalent: "m", command: false, shift: false, option: false, control: true)
+        ]
+
+        let (sanitized, _) = untrusted.sanitizedForUntrustedImport()
+        let newCamID = try #require(sanitized.sources.first?.id)
+        let newDest = try #require(sanitized.rtmpDestinations.first)
+        #expect(newCamID != camID)
+        #expect(newDest.id != originalDest.id)
+        #expect(newDest.streamKey.isEmpty)
+        #expect(newDest.serverURL == "rtmp://live.example/app")
+        #expect(sanitized.mcpServerPort == 8901)
+        #expect(sanitized.presets.first?.layers.first?.sourceID == newCamID)
+        #expect(sanitized.whiteboardStrokes[newCamID]?.count == 1)
+        #expect(sanitized.whiteboardStrokes[camID] == nil)
+        #expect(sanitized.hotkeys.count == 1)
+        #expect(sanitized.hotkeys.first?.action == .takeSnapshot)
+
+        // 2. Credential stripping handles scheme-less URLs, passwords containing @, #, %, and preserves query emails
+        #expect(StudioProject.strippingURLCredentials("admin:p@ss#1%2@192.168.1.50/live") == "192.168.1.50/live")
+        #expect(StudioProject.strippingURLCredentials("rtsp://alice:p@ss#1%2@10.0.0.1:554/stream?hd=1") == "rtsp://10.0.0.1:554/stream?hd=1")
+        #expect(StudioProject.strippingURLCredentials("https://example.com?email=a@b.com") == "https://example.com?email=a@b.com")
+        #expect(StudioProject.strippingURLCredentials("https://user:pass@example.com?email=a@b.com") == "https://example.com?email=a@b.com")
+
+        // 3. Log redaction handles @ inside passwords and 1-segment rtmp://host/KEY paths
+        let logLine = "err rtsp://alice:p@ssword@10.0.0.2/live and rtmp://ingest.example.com/MY_SECRET_KEY"
+        let redacted = StudioProject.redactCredentialsInLogLine(logLine)
+        #expect(!redacted.contains("p@ssword"))
+        #expect(!redacted.contains("MY_SECRET_KEY"))
+        #expect(redacted.contains("rtsp://***@10.0.0.2/live"))
+        #expect(redacted.contains("rtmp://ingest.example.com/<redacted>"))
+
+        // 4. Legacy VideoSourceConfig JSON missing `autoFit1080p` decodes as `false` (preserves existing 4K screen setups)
+        let screenSrc = VideoSourceConfig(name: "4K Display", kind: .screenDisplay, autoFit1080p: true)
+        let rawData = try JSONEncoder().encode(screenSrc)
+        let rawJSON = try #require(String(data: rawData, encoding: .utf8))
+        let legacyJSON = rawJSON
+            .replacingOccurrences(of: "\"autoFit1080p\":true,", with: "")
+            .replacingOccurrences(of: ",\"autoFit1080p\":true", with: "")
+        let legacySrc = try JSONDecoder().decode(VideoSourceConfig.self, from: Data(legacyJSON.utf8))
+        #expect(legacySrc.autoFit1080p == false)
+
+        // 5. LocalMCPServer mutual HMAC-SHA256 handshake (`GET /prismcam-handshake?nonce=...`)
+        let mcp = LocalMCPServer()
+        let token = "fedcba9876543210fedcba9876543210"
+        mcp.start(port: 0, accessToken: token)
+        defer { mcp.stop() }
+        let deadline = Date().addingTimeInterval(3.0)
+        while mcp.activePort == nil && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let port = try #require(mcp.activePort)
+
+        func getHandshake(path: String) -> String {
+            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard sock >= 0 else { return "" }
+            defer { Darwin.close(sock) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let ok = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard ok else { return "" }
+            let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(sock, &buf, buf.count, 0)
+                if n <= 0 { break }
+                out.append(buf, count: n)
+            }
+            return String(data: out, encoding: .utf8) ?? ""
+        }
+
+        let nonce = "0123456789abcdef0123456789abcdef"
+        let validResp = getHandshake(path: "/prismcam-handshake?nonce=\(nonce)")
+        let expectedProof = LocalMCPServer.computeHandshakeProof(nonce: nonce, token: token)
+        #expect(validResp.contains("200 OK"))
+        #expect(validResp.contains("\"proof\":\"\(expectedProof)\""))
+
+        let badNonceResp = getHandshake(path: "/prismcam-handshake?nonce=short")
+        #expect(badNonceResp.contains("400 Bad Request"))
     }
 }

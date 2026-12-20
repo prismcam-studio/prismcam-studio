@@ -741,7 +741,7 @@ private struct ToolbarVirtualCamMenu: View {
                 Label("Open Camera Extensions Settings…", systemImage: "gearshape")
             }
             Button {
-                engine.selectedTab = .broadcast
+                engine.openProTab(.broadcast)
             } label: {
                 Label("Virtual Camera Settings…", systemImage: "slider.horizontal.3")
             }
