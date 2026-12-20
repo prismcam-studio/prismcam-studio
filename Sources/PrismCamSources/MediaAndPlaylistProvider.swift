@@ -1,0 +1,1929 @@
+import Foundation
+@preconcurrency import AVFoundation
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreText
+import CoreVideo
+import CryptoKit
+import ImageIO
+import QuartzCore
+import MediaToolbox
+import os
+import PrismCamCore
+
+public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Sendable {
+    public let sourceID: UUID
+
+    private let stateLock = NSLock()
+    private let controlQueue = DispatchQueue(label: "com.prismcam.sources.media.control", qos: .userInitiated)
+
+    private var _config: VideoSourceConfig
+    private var _isRunning: Bool = false
+    private var _statusText: String = "Idle"
+    private var _latestImage: CIImage?
+    private var _frameSequence: UInt64 = 0
+    private var _onNewFrame: (() -> Void)?
+    private var _onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+
+    /// Thread-safe callback fired when a slide/image switches or a new video frame arrives.
+    public var onNewFrame: (() -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onNewFrame
+        }
+        set {
+            stateLock.lock()
+            _onNewFrame = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// Thread-safe callback invoked with decoded PCM audio `CMSampleBuffer`s from playing video files.
+    public var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onAudioSampleBuffer
+        }
+        set {
+            stateLock.lock()
+            _onAudioSampleBuffer = newValue
+            stateLock.unlock()
+        }
+    }
+
+    // Playback state (guarded by stateLock)
+    private var _items: [PlaylistItem] = []
+    private var _currentIndex: Int = 0
+    private var _loopMode: PlaylistLoopMode = .loopAll
+    private var _shuffle: Bool = false
+    private var _isPlaying: Bool = false
+    private var _activeItemIsImage: Bool = false
+    private var _activeFilePath: String?
+    private var _configuredMediaFilePath: String?
+    private var _imageDurationSeconds: Double = 6.0
+    private var _imageElapsedSeconds: Double = 0.0
+    private var _imageLastTickHostTime: CFTimeInterval = 0.0
+    private var _stillImage: CIImage?
+    private var _animatedFrames: [(image: CIImage, delay: Double)] = []
+    private var _animatedTotalDuration: Double = 0.0
+    private var _volume: Float = 1.0
+    private var _isMuted: Bool = false
+
+    // Shuffle state (used on controlQueue)
+    private var shuffleOrder: [Int] = []
+    private var shufflePosition: Int = 0
+    private var playbackHistory: [Int] = []
+
+    // AVFoundation playback (mutated on controlQueue; read safely via stateLock for latestImage/progress)
+    private var _player: AVPlayer?
+    private var _playerItem: AVPlayerItem?
+    private var _videoOutput: AVPlayerItemVideoOutput?
+    private var _audioTapContext: MediaAudioTapContext?
+    private var endObserver: NSObjectProtocol?
+    private var slideTimer: DispatchSourceTimer?
+
+    public var config: VideoSourceConfig {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _config
+    }
+
+    public var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    public var statusText: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _statusText
+    }
+
+    public var isPlaying: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isPlaying
+    }
+
+    public var currentIndex: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _currentIndex
+    }
+
+    public var itemCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _items.count
+    }
+
+    public var resolvedItemTitles: [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _items.map { item in
+            let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? URL(fileURLWithPath: item.filePath).lastPathComponent : t
+        }
+    }
+
+    public var isSlideDeck: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _items.count > 1 && _items.allSatisfy(\.isImage)
+    }
+
+    public var latestFrameSequence: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _frameSequence
+    }
+
+    public var volume: Float {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _volume
+        }
+        set {
+            let clamped = max(0.0, min(2.0, newValue))
+            stateLock.lock()
+            _volume = clamped
+            let player = _player
+            stateLock.unlock()
+            player?.volume = clamped
+        }
+    }
+
+    public var isMuted: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isMuted
+        }
+        set {
+            stateLock.lock()
+            _isMuted = newValue
+            let player = _player
+            stateLock.unlock()
+            player?.isMuted = newValue
+        }
+    }
+
+    public var currentItemTitle: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if _currentIndex >= 0 && _currentIndex < _items.count {
+            let title = _items[_currentIndex].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+            return URL(fileURLWithPath: _items[_currentIndex].filePath).lastPathComponent
+        }
+        if let path = _config.filePath, !path.isEmpty {
+            return URL(fileURLWithPath: path).lastPathComponent
+        }
+        return _config.name
+    }
+
+    public var currentProgress: Double {
+        stateLock.lock()
+        let isImage = _activeItemIsImage
+        let imageElapsed = _imageElapsedSeconds
+        let imageDur = max(0.1, _imageDurationSeconds)
+        let playing = _isPlaying
+        let lastTick = _imageLastTickHostTime
+        let player = _player
+        let item = _playerItem
+        stateLock.unlock()
+
+        if isImage {
+            var elapsed = imageElapsed
+            if playing && lastTick > 0 {
+                elapsed += max(0, CACurrentMediaTime() - lastTick)
+            }
+            return max(0.0, min(1.0, elapsed / imageDur))
+        }
+
+        guard let player, let item else { return 0.0 }
+        let duration = CMTimeGetSeconds(item.duration)
+        guard duration.isFinite && duration > 0.0 else { return 0.0 }
+        let current = CMTimeGetSeconds(player.currentTime())
+        guard current.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, current / duration))
+    }
+
+    public init(config: VideoSourceConfig) {
+        self.sourceID = config.id
+        self._config = config
+        applyConfigFieldsToState(config, preserveCurrentIndex: false)
+    }
+
+    deinit {
+        _audioTapContext?.invalidate()
+        _playerItem?.audioMix = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        slideTimer?.cancel()
+        _player?.pause()
+    }
+
+    // MARK: - VideoFrameProvider
+
+    public func start() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.startOnControlQueue()
+        }
+    }
+
+    public func stop() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnControlQueue()
+        }
+    }
+
+    public func updateConfig(_ newConfig: VideoSourceConfig) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.updateConfigOnControlQueue(newConfig)
+        }
+    }
+
+    public func latestImage() -> CIImage? {
+        stateLock.lock()
+        let isImage = _activeItemIsImage
+        let still = _stillImage
+        let animated = _animatedFrames
+        let animTotal = _animatedTotalDuration
+        let playing = _isPlaying
+        let imageElapsed = _imageElapsedSeconds
+        let lastTick = _imageLastTickHostTime
+        let videoOutput = _videoOutput
+        let player = _player
+        let cached = _latestImage
+        stateLock.unlock()
+
+        if isImage {
+            if !animated.isEmpty && animTotal > 0.0 {
+                var elapsed = imageElapsed
+                if playing && lastTick > 0 {
+                    elapsed += max(0, CACurrentMediaTime() - lastTick)
+                }
+                let timeInCycle = elapsed.truncatingRemainder(dividingBy: animTotal)
+                var accum = 0.0
+                for frame in animated {
+                    accum += frame.delay
+                    if timeInCycle <= accum {
+                        return frame.image
+                    }
+                }
+                return animated.last?.image ?? still ?? cached
+            }
+            return still ?? cached
+        }
+
+        guard let videoOutput, let player else {
+            return cached
+        }
+
+        let hostTime = CACurrentMediaTime()
+        let hostItemTime = videoOutput.itemTime(forHostTime: hostTime)
+        let currentItemTime = player.currentTime()
+
+        var candidateTime: CMTime?
+        if hostItemTime.isValid && !hostItemTime.isIndefinite && videoOutput.hasNewPixelBuffer(forItemTime: hostItemTime) {
+            candidateTime = hostItemTime
+        } else if currentItemTime.isValid && !currentItemTime.isIndefinite && videoOutput.hasNewPixelBuffer(forItemTime: currentItemTime) {
+            candidateTime = currentItemTime
+        }
+
+        if let time = candidateTime,
+           let pixelBuffer = videoOutput.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+            let image = CIImage(cvPixelBuffer: pixelBuffer)
+            stateLock.lock()
+            _latestImage = image
+            _frameSequence &+= 1
+            stateLock.unlock()
+            return image
+        }
+
+        return cached
+    }
+
+    // MARK: - Playlist & Transport Controls
+
+    public func play() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.playOnControlQueue()
+        }
+    }
+
+    public func pause() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.pauseOnControlQueue()
+        }
+    }
+
+    public func nextItem() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.advanceItemOnControlQueue(userInitiated: true)
+        }
+    }
+
+    public func previousItem() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.previousItemOnControlQueue()
+        }
+    }
+
+    public func selectItem(at index: Int) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.selectItemOnControlQueue(at: index, recordHistory: true)
+        }
+    }
+
+    public func seek(toNormalized progress: Double) {
+        let clamped = max(0.0, min(1.0, progress))
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.seekOnControlQueue(toNormalized: clamped)
+        }
+    }
+
+    // MARK: - Internal Control Queue Logic
+
+    private func startOnControlQueue() {
+        stateLock.lock()
+        _isRunning = true
+        let items = _items
+        let idx = _currentIndex
+        let isDeck = items.count > 1 && items.allSatisfy(\.isImage)
+        // Pause single-file slide decks on Slide 1 by default so the presenter controls slide changes manually.
+        let shouldPlay = _config.kind == .mediaPlaylist
+            ? _config.playlist.isPlaying
+            : !isDeck
+        stateLock.unlock()
+
+        rebuildShuffleOrder(anchorIndex: idx)
+
+        guard !items.isEmpty else {
+            setStatus("No media file selected")
+            return
+        }
+
+        loadItemOnControlQueue(at: max(0, min(idx, items.count - 1)), autoPlay: shouldPlay)
+        ensureSlideTimerRunning()
+    }
+
+    private func stopOnControlQueue() {
+        slideTimer?.cancel()
+        slideTimer = nil
+        teardownPlayerOnControlQueue()
+
+        stateLock.lock()
+        _isRunning = false
+        _isPlaying = false
+        _statusText = "Stopped"
+        _activeFilePath = nil
+        _latestImage = nil
+        _stillImage = nil
+        _animatedFrames = []
+        _animatedTotalDuration = 0
+        stateLock.unlock()
+    }
+
+    private func updateConfigOnControlQueue(_ newConfig: VideoSourceConfig) {
+        stateLock.lock()
+        let oldConfig = _config
+        let wasRunning = _isRunning
+        let previousActivePath = _activeFilePath
+        let previousIndex = _currentIndex
+        _config = newConfig
+        stateLock.unlock()
+
+        let explicitIndexChanged =
+            newConfig.kind == .mediaPlaylist &&
+            oldConfig.playlist.currentIndex != newConfig.playlist.currentIndex
+
+        applyConfigFieldsToState(newConfig, preserveCurrentIndex: !explicitIndexChanged)
+
+        stateLock.lock()
+        let items = _items
+        let idx = _currentIndex
+        let shuffleChanged = oldConfig.playlist.shuffle != newConfig.playlist.shuffle
+        let playingFlagChanged =
+            newConfig.kind == .mediaPlaylist &&
+            oldConfig.playlist.isPlaying != newConfig.playlist.isPlaying
+        let newDesiredPath: String? = (idx >= 0 && idx < items.count) ? items[idx].filePath : nil
+        let newDuration: Double = (idx >= 0 && idx < items.count) ? max(0.25, items[idx].durationSeconds) : 6.0
+        _imageDurationSeconds = newDuration
+        stateLock.unlock()
+
+        if shuffleChanged {
+            rebuildShuffleOrder(anchorIndex: idx)
+        }
+
+        guard wasRunning else { return }
+
+        if items.isEmpty {
+            teardownPlayerOnControlQueue()
+            stateLock.lock()
+            _activeFilePath = nil
+            _stillImage = nil
+            _animatedFrames = []
+            _latestImage = nil
+            _isPlaying = false
+            _statusText = "No media file selected"
+            stateLock.unlock()
+            return
+        }
+
+        let needsReload =
+            previousActivePath != newDesiredPath ||
+            explicitIndexChanged ||
+            (previousIndex != idx)
+
+        if needsReload {
+            let isDeck = items.count > 1 && items.allSatisfy(\.isImage)
+            let autoPlay = newConfig.kind == .mediaPlaylist
+                ? newConfig.playlist.isPlaying
+                : !isDeck
+            loadItemOnControlQueue(at: idx, autoPlay: autoPlay)
+        } else if playingFlagChanged {
+            if newConfig.playlist.isPlaying {
+                playOnControlQueue()
+            } else {
+                pauseOnControlQueue()
+            }
+        }
+    }
+
+    private func applyConfigFieldsToState(_ cfg: VideoSourceConfig, preserveCurrentIndex: Bool) {
+        // Expand presentation decks (.pptx / .key / .odp) outside stateLock to avoid holding lock during I/O
+        let resolvedItems: [PlaylistItem]
+        let resolvedLoopMode: PlaylistLoopMode
+        let resolvedShuffle: Bool
+        var mediaFilePath: String? = nil
+
+        switch cfg.kind {
+        case .mediaPlaylist:
+            resolvedItems = Self.expandPresentationItems(cfg.playlist.items)
+            resolvedLoopMode = cfg.playlist.loopMode
+            resolvedShuffle = cfg.playlist.shuffle
+
+        case .mediaFile:
+            if let rawPath = cfg.filePath, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                mediaFilePath = path
+                let url = URL(fileURLWithPath: path)
+                let baseItem = PlaylistItem(
+                    title: url.lastPathComponent,
+                    filePath: path,
+                    isImage: Self.isImagePath(path),
+                    durationSeconds: 10.0
+                )
+                resolvedItems = Self.expandPresentationItems([baseItem])
+            } else {
+                resolvedItems = []
+            }
+            if resolvedItems.count > 1 {
+                resolvedLoopMode = cfg.loopMedia ? .loopAll : .off
+            } else {
+                resolvedLoopMode = cfg.loopMedia ? .loopOne : .off
+            }
+            resolvedShuffle = false
+
+        default:
+            resolvedItems = []
+            resolvedLoopMode = .off
+            resolvedShuffle = false
+        }
+
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        let previousMediaPath = _configuredMediaFilePath
+        _configuredMediaFilePath = mediaFilePath
+        _items = resolvedItems
+        _loopMode = resolvedLoopMode
+        _shuffle = resolvedShuffle
+
+        switch cfg.kind {
+        case .mediaPlaylist:
+            if _items.isEmpty {
+                _currentIndex = 0
+            } else if preserveCurrentIndex {
+                _currentIndex = max(0, min(_currentIndex, _items.count - 1))
+            } else {
+                _currentIndex = max(0, min(cfg.playlist.currentIndex, _items.count - 1))
+            }
+
+        case .mediaFile:
+            if _items.isEmpty {
+                _currentIndex = 0
+            } else if preserveCurrentIndex && previousMediaPath == mediaFilePath {
+                _currentIndex = max(0, min(_currentIndex, _items.count - 1))
+            } else {
+                _currentIndex = 0
+            }
+
+        default:
+            _currentIndex = 0
+        }
+    }
+
+    private func playOnControlQueue() {
+        stateLock.lock()
+        if !_isRunning {
+            stateLock.unlock()
+            startOnControlQueue()
+            return
+        }
+        guard !_items.isEmpty else {
+            stateLock.unlock()
+            return
+        }
+        let isImage = _activeItemIsImage
+        let player = _player
+        let item = _playerItem
+        _isPlaying = true
+        if isImage {
+            _imageLastTickHostTime = CACurrentMediaTime()
+            if _imageElapsedSeconds >= max(0.1, _imageDurationSeconds) {
+                _imageElapsedSeconds = 0
+            }
+        }
+        stateLock.unlock()
+
+        if !isImage, let player {
+            if let item {
+                let dur = CMTimeGetSeconds(item.duration)
+                let cur = CMTimeGetSeconds(player.currentTime())
+                if dur.isFinite && cur.isFinite && dur > 0 && cur >= dur - 0.05 {
+                    player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+            }
+            player.play()
+        }
+        updateStatusForCurrentItem()
+    }
+
+    private func pauseOnControlQueue() {
+        stateLock.lock()
+        if _activeItemIsImage && _isPlaying && _imageLastTickHostTime > 0 {
+            _imageElapsedSeconds += max(0, CACurrentMediaTime() - _imageLastTickHostTime)
+        }
+        _imageLastTickHostTime = 0
+        _isPlaying = false
+        let player = _player
+        stateLock.unlock()
+
+        player?.pause()
+        updateStatusForCurrentItem()
+    }
+
+    private func selectItemOnControlQueue(at index: Int, recordHistory: Bool) {
+        stateLock.lock()
+        let count = _items.count
+        let oldIndex = _currentIndex
+        let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
+        let keepPlaying = isDeck ? _isPlaying : (_isPlaying || !_isRunning)
+        stateLock.unlock()
+
+        guard count > 0 else { return }
+        let clamped = max(0, min(index, count - 1))
+        if recordHistory && oldIndex != clamped {
+            playbackHistory.append(oldIndex)
+            if playbackHistory.count > 100 {
+                playbackHistory.removeFirst()
+            }
+        }
+
+        if let pos = shuffleOrder.firstIndex(of: clamped) {
+            shufflePosition = pos
+        }
+
+        loadItemOnControlQueue(at: clamped, autoPlay: keepPlaying)
+    }
+
+    private func advanceItemOnControlQueue(userInitiated: Bool) {
+        stateLock.lock()
+        let count = _items.count
+        let current = _currentIndex
+        let loopMode = _loopMode
+        let shuffle = _shuffle
+        let isImage = _activeItemIsImage
+        stateLock.unlock()
+
+        guard count > 0 else { return }
+
+        if !userInitiated && loopMode == .loopOne {
+            if isImage {
+                stateLock.lock()
+                _imageElapsedSeconds = 0
+                _imageLastTickHostTime = CACurrentMediaTime()
+                stateLock.unlock()
+            } else {
+                stateLock.lock()
+                let player = _player
+                stateLock.unlock()
+                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak player] _ in
+                    player?.play()
+                }
+            }
+            return
+        }
+
+        if count == 1 {
+            if loopMode == .loopAll || loopMode == .loopOne || userInitiated {
+                seekOnControlQueue(toNormalized: 0.0)
+                if userInitiated || loopMode != .off {
+                    playOnControlQueue()
+                }
+            } else {
+                pauseOnControlQueue()
+            }
+            return
+        }
+
+        let nextIndex: Int?
+        if shuffle {
+            if shuffleOrder.count != count {
+                rebuildShuffleOrder(anchorIndex: current)
+            }
+            if shufflePosition + 1 < shuffleOrder.count {
+                shufflePosition += 1
+                nextIndex = shuffleOrder[shufflePosition]
+            } else if loopMode == .loopAll || userInitiated {
+                rebuildShuffleOrder(anchorIndex: nil, avoidFirst: current)
+                shufflePosition = 0
+                nextIndex = shuffleOrder.first
+            } else {
+                nextIndex = nil
+            }
+        } else {
+            if current + 1 < count {
+                nextIndex = current + 1
+            } else if loopMode == .loopAll || userInitiated {
+                nextIndex = 0
+            } else {
+                nextIndex = nil
+            }
+        }
+
+        if let target = nextIndex {
+            playbackHistory.append(current)
+            if playbackHistory.count > 100 {
+                playbackHistory.removeFirst()
+            }
+            stateLock.lock()
+            let wasPlaying = _isPlaying
+            let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
+            stateLock.unlock()
+            let nextAutoPlay = (userInitiated && isDeck) ? wasPlaying : true
+            loadItemOnControlQueue(at: target, autoPlay: nextAutoPlay)
+        } else {
+            pauseOnControlQueue()
+            setStatus("Finished · \(currentItemTitle)")
+        }
+    }
+
+    private func previousItemOnControlQueue() {
+        stateLock.lock()
+        let count = _items.count
+        let current = _currentIndex
+        let wasPlaying = _isPlaying
+        let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
+        stateLock.unlock()
+
+        guard count > 0 else { return }
+        let prevAutoPlay = isDeck ? wasPlaying : true
+
+        if let prev = playbackHistory.popLast(), prev >= 0 && prev < count {
+            if let pos = shuffleOrder.firstIndex(of: prev) {
+                shufflePosition = pos
+            }
+            loadItemOnControlQueue(at: prev, autoPlay: prevAutoPlay)
+            return
+        }
+
+        let target = (current - 1 + count) % count
+        if let pos = shuffleOrder.firstIndex(of: target) {
+            shufflePosition = pos
+        }
+        loadItemOnControlQueue(at: target, autoPlay: prevAutoPlay)
+    }
+
+    private func seekOnControlQueue(toNormalized progress: Double) {
+        stateLock.lock()
+        let isImage = _activeItemIsImage
+        let duration = max(0.1, _imageDurationSeconds)
+        let player = _player
+        let item = _playerItem
+        if isImage {
+            _imageElapsedSeconds = progress * duration
+            if _isPlaying {
+                _imageLastTickHostTime = CACurrentMediaTime()
+            }
+        }
+        stateLock.unlock()
+
+        if !isImage, let player, let item {
+            let durSeconds = CMTimeGetSeconds(item.duration)
+            guard durSeconds.isFinite && durSeconds > 0 else { return }
+            let target = CMTime(seconds: progress * durSeconds, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    private func loadItemOnControlQueue(at index: Int, autoPlay: Bool) {
+        teardownPlayerOnControlQueue()
+
+        stateLock.lock()
+        guard index >= 0 && index < _items.count else {
+            stateLock.unlock()
+            return
+        }
+        let item = _items[index]
+        _currentIndex = index
+        _activeFilePath = item.filePath
+        _imageDurationSeconds = max(0.25, item.durationSeconds)
+        _imageElapsedSeconds = 0.0
+        _imageLastTickHostTime = autoPlay ? CACurrentMediaTime() : 0.0
+        _isPlaying = autoPlay
+        _stillImage = nil
+        _animatedFrames = []
+        _animatedTotalDuration = 0
+        _latestImage = nil
+        _frameSequence &+= 1
+        let currentVol = _volume
+        let currentMuted = _isMuted
+        stateLock.unlock()
+
+        let fileURL = URL(fileURLWithPath: item.filePath)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            stateLock.lock()
+            _activeItemIsImage = true
+            _stillImage = nil
+            _animatedFrames = []
+            _latestImage = nil
+            _statusText = "File not found: \(fileURL.lastPathComponent)"
+            stateLock.unlock()
+            return
+        }
+
+        if Self.isPresentationPath(item.filePath) {
+            stateLock.lock()
+            _activeItemIsImage = true
+            _stillImage = nil
+            _animatedFrames = []
+            _animatedTotalDuration = 0
+            _latestImage = nil
+            _statusText = "No slides extracted from \(fileURL.lastPathComponent)"
+            stateLock.unlock()
+            return
+        }
+
+        let treatAsImage = item.isImage || Self.isImagePath(item.filePath)
+
+        if treatAsImage {
+            let loaded = Self.loadImageOrPDF(from: fileURL)
+            stateLock.lock()
+            _activeItemIsImage = true
+            _stillImage = loaded.still
+            _animatedFrames = loaded.animatedFrames
+            _animatedTotalDuration = loaded.totalDuration
+            _latestImage = loaded.animatedFrames.first?.image ?? loaded.still
+            _frameSequence &+= 1
+            let decodedOK = loaded.still != nil || !loaded.animatedFrames.isEmpty
+            let runningNow = _isRunning
+            if !decodedOK {
+                _statusText = "Could not decode image: \(fileURL.lastPathComponent)"
+            }
+            stateLock.unlock()
+            if decodedOK {
+                updateStatusForCurrentItem()
+                onNewFrame?()
+            }
+            if runningNow {
+                ensureSlideTimerRunning()
+            }
+        } else {
+            let asset = AVURLAsset(url: fileURL)
+            let playerItem = AVPlayerItem(asset: asset)
+            let outputAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            ]
+            let videoOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: outputAttrs)
+            playerItem.add(videoOutput)
+
+            let player = AVPlayer(playerItem: playerItem)
+            player.actionAtItemEnd = .none
+            player.volume = currentVol
+            player.isMuted = currentMuted
+
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: playerItem,
+                queue: nil
+            ) { [weak self] _ in
+                self?.controlQueue.async {
+                    self?.advanceItemOnControlQueue(userInitiated: false)
+                }
+            }
+
+            stateLock.lock()
+            _activeItemIsImage = false
+            _stillImage = nil
+            _animatedFrames = []
+            _animatedTotalDuration = 0
+            _player = player
+            _playerItem = playerItem
+            _videoOutput = videoOutput
+            stateLock.unlock()
+
+            // Attach non-destructive MTAudioProcessingTap on the first audio track (if any)
+            // so video file audio mixes into recordings and RTMP streams.
+            Task { [weak self, weak playerItem] in
+                guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
+                      let audioTrack = tracks.first else {
+                    return
+                }
+                self?.controlQueue.async { [weak self, weak playerItem] in
+                    guard let self, let playerItem else { return }
+                    let isStillActive: Bool = self.stateLock.withLock { self._playerItem === playerItem }
+                    guard isStillActive else { return }
+                    self.attachAudioTapOnControlQueue(to: playerItem, audioTrack: audioTrack)
+                }
+            }
+
+            if autoPlay {
+                player.play()
+            }
+            updateStatusForCurrentItem()
+        }
+    }
+
+    private func teardownPlayerOnControlQueue() {
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        stateLock.lock()
+        let oldPlayer = _player
+        let oldItem = _playerItem
+        let oldOutput = _videoOutput
+        let oldTapContext = _audioTapContext
+        _player = nil
+        _playerItem = nil
+        _videoOutput = nil
+        _audioTapContext = nil
+        stateLock.unlock()
+
+        oldTapContext?.invalidate()
+        oldItem?.audioMix = nil
+        oldPlayer?.pause()
+        if let oldItem, let oldOutput {
+            oldItem.remove(oldOutput)
+        }
+    }
+
+    // MARK: - Non-Destructive Audio Tap (Media Audio -> AudioMixerEngine)
+
+    private final class MediaAudioTapContext: @unchecked Sendable {
+        private struct State {
+            weak var provider: MediaAndPlaylistProvider?
+            var processingFormat: AudioStreamBasicDescription?
+            var invalidated: Bool = false
+        }
+        private let state: OSAllocatedUnfairLock<State>
+
+        init(provider: MediaAndPlaylistProvider) {
+            self.state = OSAllocatedUnfairLock(initialState: State(provider: provider))
+        }
+
+        func invalidate() {
+            state.withLock {
+                $0.invalidated = true
+                $0.provider = nil
+            }
+        }
+
+        func setProcessingFormat(_ format: AudioStreamBasicDescription?) {
+            state.withLock {
+                $0.processingFormat = format
+            }
+        }
+
+        func snapshot() -> (provider: MediaAndPlaylistProvider?, format: AudioStreamBasicDescription?) {
+            state.withLock {
+                $0.invalidated ? (nil, nil) : ($0.provider, $0.processingFormat)
+            }
+        }
+    }
+
+    private func attachAudioTapOnControlQueue(to playerItem: AVPlayerItem, audioTrack: AVAssetTrack) {
+        let context = MediaAudioTapContext(provider: self)
+        let unmanagedContext = Unmanaged.passRetained(context)
+
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: unmanagedContext.toOpaque(),
+            init: { _, clientInfo, tapStorageOut in
+                tapStorageOut.pointee = clientInfo
+            },
+            finalize: { tap in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                Unmanaged<MediaAudioTapContext>.fromOpaque(storage).release()
+            },
+            prepare: { tap, _, processingFormat in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                let ctx = Unmanaged<MediaAudioTapContext>.fromOpaque(storage).takeUnretainedValue()
+                ctx.setProcessingFormat(processingFormat.pointee)
+            },
+            unprepare: { tap in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                let ctx = Unmanaged<MediaAudioTapContext>.fromOpaque(storage).takeUnretainedValue()
+                ctx.setProcessingFormat(nil)
+            },
+            process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+                let status = MTAudioProcessingTapGetSourceAudio(
+                    tap,
+                    numberFrames,
+                    bufferListInOut,
+                    flagsOut,
+                    nil,
+                    numberFramesOut
+                )
+                guard status == noErr else { return }
+
+                let actualFrames = Int(numberFramesOut.pointee)
+                guard actualFrames > 0 else { return }
+
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                let ctx = Unmanaged<MediaAudioTapContext>.fromOpaque(storage).takeUnretainedValue()
+                let (provider, asbdOpt) = ctx.snapshot()
+                guard let provider,
+                      let callback = provider.onAudioSampleBuffer,
+                      let asbd = asbdOpt else {
+                    return
+                }
+
+                if let sampleBuffer = MediaAndPlaylistProvider.makeAudioSampleBuffer(
+                    from: bufferListInOut,
+                    frameCount: actualFrames,
+                    asbd: asbd
+                ) {
+                    callback(sampleBuffer)
+                }
+            }
+        )
+
+        let (status, tapOut) = Self.invokeAudioTapCreate(
+            MTAudioProcessingTapCreate,
+            callbacks: &callbacks,
+            flags: kMTAudioProcessingTapCreationFlag_PostEffects
+        )
+        guard status == noErr, let tap = tapOut else {
+            unmanagedContext.release()
+            return
+        }
+
+        let inputParams = AVMutableAudioMixInputParameters(track: audioTrack)
+        inputParams.audioTapProcessor = tap
+        let audioMix = AVMutableAudioMix()
+        audioMix.inputParameters = [inputParams]
+
+        stateLock.lock()
+        let stillSameItem = (_playerItem === playerItem)
+        if stillSameItem {
+            _audioTapContext = context
+        }
+        stateLock.unlock()
+
+        if stillSameItem {
+            playerItem.audioMix = audioMix
+        } else {
+            context.invalidate()
+        }
+    }
+
+    /// SDK-portable overload for `MTAudioProcessingTapCreate` on macOS 14/15 SDKs (Xcode 16)
+    /// where the out-parameter is `Unmanaged<MTAudioProcessingTap>?`.
+    private static func invokeAudioTapCreate(
+        _ createFn: (
+            CFAllocator?,
+            UnsafePointer<MTAudioProcessingTapCallbacks>,
+            MTAudioProcessingTapCreationFlags,
+            UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>
+        ) -> OSStatus,
+        callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>,
+        flags: MTAudioProcessingTapCreationFlags
+    ) -> (OSStatus, MTAudioProcessingTap?) {
+        var unmanagedTap: Unmanaged<MTAudioProcessingTap>?
+        let status = createFn(kCFAllocatorDefault, callbacks, flags, &unmanagedTap)
+        return (status, unmanagedTap?.takeRetainedValue())
+    }
+
+    /// SDK-portable overload for `MTAudioProcessingTapCreate` on macOS 26+ SDKs (Xcode 26)
+    /// where Apple's CF overlay imports the out-parameter as ARC-managed `MTAudioProcessingTap?`.
+    private static func invokeAudioTapCreate(
+        _ createFn: (
+            CFAllocator?,
+            UnsafePointer<MTAudioProcessingTapCallbacks>,
+            MTAudioProcessingTapCreationFlags,
+            UnsafeMutablePointer<MTAudioProcessingTap?>
+        ) -> OSStatus,
+        callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>,
+        flags: MTAudioProcessingTapCreationFlags
+    ) -> (OSStatus, MTAudioProcessingTap?) {
+        var tap: MTAudioProcessingTap?
+        let status = createFn(kCFAllocatorDefault, callbacks, flags, &tap)
+        return (status, tap)
+    }
+
+    private static func makeAudioSampleBuffer(
+        from bufferList: UnsafeMutablePointer<AudioBufferList>,
+        frameCount: Int,
+        asbd: AudioStreamBasicDescription
+    ) -> CMSampleBuffer? {
+        var mutableASBD = asbd
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &mutableASBD,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(asbd.mSampleRate)))),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let createStatus = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: nil,
+            dataReady: false,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDesc,
+            sampleCount: CMItemCount(frameCount),
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard createStatus == noErr, let sampleBuffer else { return nil }
+
+        let setStatus = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sampleBuffer,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            bufferList: bufferList
+        )
+        guard setStatus == noErr else { return nil }
+        return sampleBuffer
+    }
+
+    private func ensureSlideTimerRunning() {
+        if slideTimer != nil { return }
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.handleSlideTickOnControlQueue()
+        }
+        timer.resume()
+        slideTimer = timer
+    }
+
+    private func handleSlideTickOnControlQueue() {
+        stateLock.lock()
+        guard _isRunning && _isPlaying && _activeItemIsImage && !_items.isEmpty else {
+            stateLock.unlock()
+            return
+        }
+        let now = CACurrentMediaTime()
+        if _imageLastTickHostTime > 0 {
+            _imageElapsedSeconds += max(0, now - _imageLastTickHostTime)
+        }
+        _imageLastTickHostTime = now
+        let elapsed = _imageElapsedSeconds
+        let duration = max(0.25, _imageDurationSeconds)
+        stateLock.unlock()
+
+        if elapsed >= duration {
+            advanceItemOnControlQueue(userInitiated: false)
+        }
+    }
+
+    private func rebuildShuffleOrder(anchorIndex: Int?, avoidFirst: Int? = nil) {
+        stateLock.lock()
+        let count = _items.count
+        stateLock.unlock()
+
+        guard count > 0 else {
+            shuffleOrder = []
+            shufflePosition = 0
+            return
+        }
+
+        var indices = Array(0..<count)
+        indices.shuffle()
+
+        if let anchorIndex, anchorIndex >= 0 && anchorIndex < count {
+            if let existingPos = indices.firstIndex(of: anchorIndex) {
+                indices.swapAt(0, existingPos)
+            }
+            shufflePosition = 0
+        } else {
+            if let avoidFirst, count > 1, indices.first == avoidFirst {
+                indices.swapAt(0, 1)
+            }
+            shufflePosition = 0
+        }
+        shuffleOrder = indices
+    }
+
+    private func updateStatusForCurrentItem() {
+        stateLock.lock()
+        let playing = _isPlaying
+        let isImage = _activeItemIsImage
+        let idx = _currentIndex
+        let count = _items.count
+        stateLock.unlock()
+
+        let title = currentItemTitle
+        let prefix = playing ? (isImage ? "Slide" : "Playing") : "Paused"
+        let counter = count > 1 ? " (\(idx + 1)/\(count))" : ""
+        setStatus("\(prefix)\(counter) · \(title)")
+    }
+
+    private func setStatus(_ status: String) {
+        stateLock.lock()
+        _statusText = status
+        stateLock.unlock()
+    }
+
+    // MARK: - Image / Animated / PDF / Presentation Slide Deck Helpers
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "tiff", "tif", "bmp", "gif", "webp", "pdf", "icns"
+    ]
+
+    private static let rasterSlideExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "tiff", "tif", "bmp", "gif", "webp"
+    ]
+
+    private static let presentationExtensions: Set<String> = [
+        "pptx", "key", "odp"
+    ]
+
+    private static let presentationCacheLock = NSLock()
+    private static var presentationSlidesCache: [String: [String]] = [:]
+
+    public static func isImagePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
+    }
+
+    public static func isPresentationPath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return presentationExtensions.contains(ext)
+    }
+
+    /// Private per-user slide extraction cache directory (`0700` inside `FileManager.default.temporaryDirectory`).
+    public static var slidesCacheRootDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("prismcam_slides", isDirectory: true)
+    }
+
+    /// Extracts slide preview images from `.pptx`, `.key`, or `.odp` presentation decks
+    /// into a deterministic per-user cache directory and returns sorted image paths.
+    public static func extractPresentationSlides(from path: String) -> [String] {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isPresentationPath(trimmed) else { return [] }
+
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: trimmed, isDirectory: &isDirectory) else { return [] }
+
+        let cacheHash = presentationCacheKey(forPath: trimmed)
+        presentationCacheLock.lock()
+        if let cached = presentationSlidesCache[cacheHash],
+           !cached.isEmpty,
+           cached.allSatisfy({ fm.fileExists(atPath: $0) }) {
+            presentationCacheLock.unlock()
+            return cached
+        }
+        presentationCacheLock.unlock()
+
+        let rootCacheDir = slidesCacheRootDirectory
+        let cacheDir = rootCacheDir.appendingPathComponent(cacheHash, isDirectory: true)
+
+        // Reuse existing deterministic disk cache if already populated
+        let existingSlides = sortedSlideImagePaths(in: cacheDir)
+        if !existingSlides.isEmpty {
+            presentationCacheLock.lock()
+            presentationSlidesCache[cacheHash] = existingSlides
+            presentationCacheLock.unlock()
+            return existingSlides
+        }
+
+        do {
+            try fm.createDirectory(at: rootCacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return []
+        }
+
+        let stagingDir = cacheDir.appendingPathComponent("_staging_\(UUID().uuidString)", isDirectory: true)
+        let qlDir = cacheDir.appendingPathComponent("_ql_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: stagingDir)
+            try? fm.removeItem(at: qlDir)
+        }
+
+        let sourceURL = URL(fileURLWithPath: trimmed)
+        let ext = sourceURL.pathExtension.lowercased()
+
+        // Inspect either bundle directory directly (e.g. Keynote package) or unzipped archive contents
+        let inspectRoot: URL?
+        if isDirectory.boolValue {
+            inspectRoot = sourceURL
+        } else {
+            try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let unzipStatus = runProcessWithTimeout(
+                executablePath: "/usr/bin/unzip",
+                arguments: ["-qq", "-o", trimmed, "-d", stagingDir.path],
+                timeoutSeconds: 10.0
+            )
+            inspectRoot = (unzipStatus == 0) ? stagingDir : nil
+        }
+
+        var producedPaths: [String] = []
+
+        if let root = inspectRoot {
+            switch ext {
+            case "pptx":
+                producedPaths = extractPPTXSlides(fromUnzippedRoot: root, into: cacheDir)
+            case "key":
+                producedPaths = extractKeynoteSlides(fromRoot: root, into: cacheDir)
+            case "odp":
+                producedPaths = extractODPSlides(fromUnzippedRoot: root, into: cacheDir)
+            default:
+                break
+            }
+        }
+
+        // QuickLook fallback via `/usr/bin/qlmanage -t -s 1920 -o <tempDir>` if archive yielded no slide images
+        if producedPaths.isEmpty {
+            try? fm.createDirectory(at: qlDir, withIntermediateDirectories: true)
+            let qlStatus = runProcessWithTimeout(
+                executablePath: "/usr/bin/qlmanage",
+                arguments: ["-t", "-s", "1920", "-o", qlDir.path, trimmed],
+                timeoutSeconds: 8.0
+            )
+            if qlStatus == 0 {
+                let qlImages = findRasterImages(in: qlDir)
+                producedPaths = copySlideImages(qlImages, into: cacheDir)
+            }
+        }
+
+        let finalSorted = producedPaths.isEmpty ? sortedSlideImagePaths(in: cacheDir) : producedPaths.sorted()
+        if !finalSorted.isEmpty {
+            presentationCacheLock.lock()
+            presentationSlidesCache[cacheHash] = finalSorted
+            presentationCacheLock.unlock()
+        }
+        return finalSorted
+    }
+
+    private static func expandPresentationItems(_ items: [PlaylistItem]) -> [PlaylistItem] {
+        var expanded: [PlaylistItem] = []
+        expanded.reserveCapacity(items.count)
+
+        for item in items {
+            let ext = URL(fileURLWithPath: item.filePath).pathExtension.lowercased()
+            if isPresentationPath(item.filePath) || ext == "pdf" {
+                let slidePaths = ext == "pdf"
+                    ? extractPDFSlidePages(from: item.filePath)
+                    : extractPresentationSlides(from: item.filePath)
+                if slidePaths.count > 1 || (isPresentationPath(item.filePath) && !slidePaths.isEmpty) {
+                    let baseTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? URL(fileURLWithPath: item.filePath).deletingPathExtension().lastPathComponent
+                        : URL(fileURLWithPath: item.title).deletingPathExtension().lastPathComponent
+                    let displayBase = baseTitle.isEmpty ? item.title : baseTitle
+                    for (slideIdx, slidePath) in slidePaths.enumerated() {
+                        expanded.append(
+                            PlaylistItem(
+                                title: "\(displayBase) · Slide \(slideIdx + 1)/\(slidePaths.count)",
+                                filePath: slidePath,
+                                isImage: true,
+                                durationSeconds: max(0.5, item.durationSeconds)
+                            )
+                        )
+                    }
+                    continue
+                }
+            }
+            expanded.append(item)
+        }
+
+        return expanded
+    }
+
+    private static func extractPDFSlidePages(from path: String) -> [String] {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else { return [] }
+        let url = URL(fileURLWithPath: trimmed)
+        guard let doc = CGPDFDocument(url as CFURL), doc.numberOfPages > 1 else { return [] }
+
+        let cacheHash = presentationCacheKey(forPath: trimmed)
+        presentationCacheLock.lock()
+        if let cached = presentationSlidesCache[cacheHash],
+           !cached.isEmpty,
+           cached.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
+            presentationCacheLock.unlock()
+            return cached
+        }
+        presentationCacheLock.unlock()
+
+        let rootCacheDir = slidesCacheRootDirectory
+        let cacheDir = rootCacheDir.appendingPathComponent(cacheHash, isDirectory: true)
+        try? FileManager.default.createDirectory(at: rootCacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let pages = renderAllPDFPages(from: url, into: cacheDir)
+        if !pages.isEmpty {
+            presentationCacheLock.lock()
+            presentationSlidesCache[cacheHash] = pages
+            presentationCacheLock.unlock()
+        }
+        return pages
+    }
+
+    private static func presentationCacheKey(forPath path: String) -> String {
+        let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
+        var size: UInt64 = 0
+        var modTimeMicros: Int64 = 0
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: canonical) {
+            if let fileSize = attrs[.size] as? NSNumber {
+                size = fileSize.uint64Value
+            }
+            if let modDate = attrs[.modificationDate] as? Date {
+                modTimeMicros = Int64((modDate.timeIntervalSince1970 * 1_000_000.0).rounded())
+            }
+        }
+        let seed = "\(canonical)|\(size)|\(modTimeMicros)"
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sortedSlideImagePaths(in directory: URL) -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return entries
+            .filter { url in
+                let isRegular = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+                return isRegular && rasterSlideExtensions.contains(url.pathExtension.lowercased())
+            }
+            .map { $0.path }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private static func extractPPTXSlides(fromUnzippedRoot root: URL, into cacheDir: URL) -> [String] {
+        let fm = FileManager.default
+
+        let slidesDir = root.appendingPathComponent("ppt/slides", isDirectory: true)
+        let orderedXML: [URL] = (try? fm.contentsOfDirectory(
+            at: slidesDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ))?
+            .filter { $0.pathExtension.lowercased() == "xml" && $0.lastPathComponent.lowercased().hasPrefix("slide") }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending } ?? []
+
+        // 1. Embedded media images inside `ppt/media/*`, when the deck is primarily full-slide raster images
+        let mediaDir = root.appendingPathComponent("ppt/media", isDirectory: true)
+        let allMediaImages = findRasterImages(in: mediaDir)
+        if !allMediaImages.isEmpty && (orderedXML.isEmpty || allMediaImages.count >= orderedXML.count) {
+            let ordered = orderPPTXMediaImages(allMediaImages, root: root)
+            return copySlideImages(ordered, into: cacheDir)
+        }
+
+        // 2. Text / vector `.pptx` slides (`ppt/slides/slide*.xml`) rendered to crisp 1920x1080 PNGs
+        if !orderedXML.isEmpty {
+            var renderedPaths: [String] = []
+            for (idx, xmlURL) in orderedXML.enumerated() {
+                let textLines = extractTextRunsFromSlideXML(at: xmlURL)
+                let outURL = cacheDir.appendingPathComponent(String(format: "slide_%03d.png", idx + 1))
+                if renderSlideTextCard(
+                    slideNumber: idx + 1,
+                    totalSlides: orderedXML.count,
+                    lines: textLines,
+                    to: outURL
+                ) {
+                    renderedPaths.append(outURL.path)
+                }
+            }
+            if !renderedPaths.isEmpty {
+                return renderedPaths
+            }
+        }
+
+        if !allMediaImages.isEmpty {
+            let ordered = orderPPTXMediaImages(allMediaImages, root: root)
+            return copySlideImages(ordered, into: cacheDir)
+        }
+
+        // 3. Embedded OOXML thumbnail (`docProps/thumbnail.jpeg` or `docProps/thumbnail.png`)
+        let thumbnailCandidates = [
+            root.appendingPathComponent("docProps/thumbnail.jpeg"),
+            root.appendingPathComponent("docProps/thumbnail.jpg"),
+            root.appendingPathComponent("docProps/thumbnail.png")
+        ].filter { fm.fileExists(atPath: $0.path) }
+
+        if !thumbnailCandidates.isEmpty {
+            return copySlideImages([thumbnailCandidates[0]], into: cacheDir)
+        }
+
+        return []
+    }
+
+    private static func orderPPTXMediaImages(_ mediaImages: [URL], root: URL) -> [URL] {
+        let fm = FileManager.default
+        let relsDir = root.appendingPathComponent("ppt/slides/_rels", isDirectory: true)
+        let mediaByName = Dictionary(uniqueKeysWithValues: mediaImages.map { ($0.lastPathComponent.lowercased(), $0) })
+
+        var ordered: [URL] = []
+        var seen = Set<String>()
+
+        if let relFiles = try? fm.contentsOfDirectory(
+            at: relsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            let sortedRels = relFiles
+                .filter { $0.lastPathComponent.lowercased().hasSuffix(".rels") }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+            let regex = try? NSRegularExpression(pattern: #"Target="([^"]*media/[^"]+)""#, options: [.caseInsensitive])
+            for relURL in sortedRels {
+                guard let xmlText = try? String(contentsOf: relURL, encoding: .utf8),
+                      let regex else { continue }
+                let nsRange = NSRange(xmlText.startIndex..<xmlText.endIndex, in: xmlText)
+                for match in regex.matches(in: xmlText, options: [], range: nsRange) {
+                    guard match.numberOfRanges >= 2,
+                          let targetRange = Range(match.range(at: 1), in: xmlText) else { continue }
+                    let target = String(xmlText[targetRange])
+                    let fileName = URL(fileURLWithPath: target).lastPathComponent.lowercased()
+                    if let resolved = mediaByName[fileName], !seen.contains(fileName) {
+                        seen.insert(fileName)
+                        ordered.append(resolved)
+                    }
+                }
+            }
+        }
+
+        for url in mediaImages {
+            let key = url.lastPathComponent.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                ordered.append(url)
+            }
+        }
+
+        return ordered
+    }
+
+    private static func extractKeynoteSlides(fromRoot root: URL, into cacheDir: URL) -> [String] {
+        let fm = FileManager.default
+
+        // 1. Multi-page `QuickLook/Preview.pdf` embedded in Apple Keynote files
+        let previewPDF = root.appendingPathComponent("QuickLook/Preview.pdf")
+        if fm.fileExists(atPath: previewPDF.path) {
+            let pdfSlides = renderAllPDFPages(from: previewPDF, into: cacheDir)
+            if !pdfSlides.isEmpty {
+                return pdfSlides
+            }
+        }
+
+        // 2. Embedded slide/media assets in `Data/`
+        let dataDir = root.appendingPathComponent("Data", isDirectory: true)
+        let dataImages = findRasterImages(in: dataDir)
+        if !dataImages.isEmpty {
+            return copySlideImages(dataImages, into: cacheDir)
+        }
+
+        // 3. Embedded preview thumbnails (`preview.jpg`, `preview-web.jpg`, `QuickLook/Thumbnail.jpg`)
+        let previewCandidates = [
+            root.appendingPathComponent("preview.jpg"),
+            root.appendingPathComponent("preview.png"),
+            root.appendingPathComponent("preview-web.jpg"),
+            root.appendingPathComponent("QuickLook/Thumbnail.jpg"),
+            root.appendingPathComponent("QuickLook/Thumbnail.png")
+        ].filter { fm.fileExists(atPath: $0.path) }
+
+        if !previewCandidates.isEmpty {
+            return copySlideImages([previewCandidates[0]], into: cacheDir)
+        }
+
+        return []
+    }
+
+    private static func extractODPSlides(fromUnzippedRoot root: URL, into cacheDir: URL) -> [String] {
+        let fm = FileManager.default
+
+        let picturesDir = root.appendingPathComponent("Pictures", isDirectory: true)
+        let pictureImages = findRasterImages(in: picturesDir)
+        if !pictureImages.isEmpty {
+            return copySlideImages(pictureImages, into: cacheDir)
+        }
+
+        let thumbCandidates = [
+            root.appendingPathComponent("Thumbnails/thumbnail.png"),
+            root.appendingPathComponent("Thumbnails/thumbnail.jpg")
+        ].filter { fm.fileExists(atPath: $0.path) }
+
+        if !thumbCandidates.isEmpty {
+            return copySlideImages([thumbCandidates[0]], into: cacheDir)
+        }
+
+        return []
+    }
+
+    private static func findRasterImages(in directory: URL) -> [URL] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path),
+              let entries = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+
+        return entries
+            .filter { url in
+                let isRegular = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+                return isRegular && rasterSlideExtensions.contains(url.pathExtension.lowercased())
+            }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private static func copySlideImages(_ sources: [URL], into cacheDir: URL) -> [String] {
+        let fm = FileManager.default
+        var copied: [String] = []
+        var slideIndex = 1
+
+        for src in sources {
+            // Verify image is actually decodable by ImageIO before including in slide deck
+            guard let imgSource = CGImageSourceCreateWithURL(src as CFURL, nil),
+                  CGImageSourceGetCount(imgSource) > 0 else {
+                continue
+            }
+            let ext = src.pathExtension.lowercased().isEmpty ? "png" : src.pathExtension.lowercased()
+            let destURL = cacheDir.appendingPathComponent(String(format: "slide_%03d.%@", slideIndex, ext))
+            try? fm.removeItem(at: destURL)
+            do {
+                try fm.copyItem(at: src, to: destURL)
+                copied.append(destURL.path)
+                slideIndex += 1
+            } catch {
+                continue
+            }
+        }
+
+        return copied
+    }
+
+    private static func renderAllPDFPages(from pdfURL: URL, into cacheDir: URL) -> [String] {
+        guard let doc = CGPDFDocument(pdfURL as CFURL), doc.numberOfPages > 0 else {
+            return []
+        }
+
+        var outputPaths: [String] = []
+        let maxPages = min(doc.numberOfPages, 250)
+        for pageNum in 1...maxPages {
+            guard let cgImage = renderPDFPageCGImage(doc: doc, pageNumber: pageNum) else { continue }
+            let outURL = cacheDir.appendingPathComponent(String(format: "slide_%03d.png", pageNum))
+            if writePNG(cgImage: cgImage, to: outURL) {
+                outputPaths.append(outURL.path)
+            }
+        }
+        return outputPaths
+    }
+
+    private static func extractTextRunsFromSlideXML(at xmlURL: URL) -> [String] {
+        guard let xml = try? String(contentsOf: xmlURL, encoding: .utf8) else { return [] }
+
+        // Group DrawingML paragraphs (<a:p>...</a:p>) and concatenate <a:t> text runs within each paragraph
+        guard let paraRegex = try? NSRegularExpression(pattern: #"<a:p\b[^>]*>(.*?)</a:p>"#, options: [.dotMatchesLineSeparators]),
+              let textRegex = try? NSRegularExpression(pattern: #"<a:t\b[^>]*>(.*?)</a:t>"#, options: [.dotMatchesLineSeparators]) else {
+            return []
+        }
+
+        let fullRange = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+        var paragraphs: [String] = []
+
+        for pMatch in paraRegex.matches(in: xml, options: [], range: fullRange) {
+            guard pMatch.numberOfRanges >= 2,
+                  let pRange = Range(pMatch.range(at: 1), in: xml) else { continue }
+            let pBody = String(xml[pRange])
+            let tMatches = textRegex.matches(in: pBody, options: [], range: NSRange(pBody.startIndex..<pBody.endIndex, in: pBody))
+            let pieces: [String] = tMatches.compactMap { m in
+                guard m.numberOfRanges >= 2, let r = Range(m.range(at: 1), in: pBody) else { return nil }
+                return decodeXMLEntities(String(pBody[r]))
+            }
+            let joined = pieces.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                paragraphs.append(joined)
+            }
+        }
+
+        return paragraphs
+    }
+
+    private static func decodeXMLEntities(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+    }
+
+    private static func renderSlideTextCard(
+        slideNumber: Int,
+        totalSlides: Int,
+        lines: [String],
+        to destinationURL: URL
+    ) -> Bool {
+        let width = 1920
+        let height = 1080
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return false
+        }
+
+        // Dark studio slide backdrop
+        ctx.setFillColor(CGColor(red: 0.08, green: 0.10, blue: 0.15, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Subtle accent header bar
+        ctx.setFillColor(CGColor(red: 0.25, green: 0.56, blue: 0.98, alpha: 1.0))
+        ctx.fill(CGRect(x: 96, y: height - 124, width: 140, height: 8))
+
+        let title = lines.first ?? "Slide \(slideNumber)"
+        let bodyLines = lines.count > 1 ? Array(lines.dropFirst()) : []
+
+        drawCoreText(
+            title,
+            in: CGRect(x: 96, y: height - 290, width: width - 192, height: 150),
+            fontName: "HelveticaNeue-Bold",
+            fontSize: 64,
+            color: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+            context: ctx
+        )
+
+        if !bodyLines.isEmpty {
+            let formattedBody = bodyLines.map { "• \($0)" }.joined(separator: "\n\n")
+            drawCoreText(
+                formattedBody,
+                in: CGRect(x: 112, y: 120, width: width - 224, height: height - 440),
+                fontName: "HelveticaNeue",
+                fontSize: 38,
+                color: CGColor(red: 0.88, green: 0.91, blue: 0.96, alpha: 1),
+                context: ctx
+            )
+        }
+
+        drawCoreText(
+            "Slide \(slideNumber) / \(totalSlides)",
+            in: CGRect(x: width - 340, y: 36, width: 244, height: 48),
+            fontName: "HelveticaNeue-Medium",
+            fontSize: 26,
+            color: CGColor(red: 0.62, green: 0.68, blue: 0.78, alpha: 1),
+            context: ctx
+        )
+
+        guard let cgImage = ctx.makeImage() else { return false }
+        return writePNG(cgImage: cgImage, to: destinationURL)
+    }
+
+    private static func drawCoreText(
+        _ text: String,
+        in rect: CGRect,
+        fontName: String,
+        fontSize: CGFloat,
+        color: CGColor,
+        context: CGContext
+    ) {
+        let font = CTFontCreateWithName(fontName as CFString, fontSize, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+        ]
+        let attrString = NSAttributedString(string: text, attributes: attrs)
+        let framesetter = CTFramesetterCreateWithAttributedString(attrString as CFAttributedString)
+        let path = CGPath(rect: rect, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        context.saveGState()
+        context.textMatrix = .identity
+        CTFrameDraw(frame, context)
+        context.restoreGState()
+    }
+
+    private static func writePNG(cgImage: CGImage, to url: URL) -> Bool {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+            return false
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        return CGImageDestinationFinalize(dest)
+    }
+
+    private static func runProcessWithTimeout(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) -> Int32? {
+        guard FileManager.default.isExecutableFile(atPath: executablePath) else {
+            return nil
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let result = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+        if result == .timedOut {
+            process.terminate()
+            _ = exitSemaphore.wait(timeout: .now() + 1.0)
+            return nil
+        }
+        return process.terminationStatus
+    }
+
+    private static func loadImageOrPDF(from url: URL) -> (still: CIImage?, animatedFrames: [(image: CIImage, delay: Double)], totalDuration: Double) {
+        let ext = url.pathExtension.lowercased()
+
+        if ext == "pdf" {
+            if let pdfImage = renderFirstPDFPage(from: url) {
+                return (pdfImage, [], 0.0)
+            }
+            return (nil, [], 0.0)
+        }
+
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let count = CGImageSourceGetCount(source)
+            if count > 1 {
+                var frames: [(image: CIImage, delay: Double)] = []
+                var total = 0.0
+                let maxFrames = min(count, 240)
+                for idx in 0..<maxFrames {
+                    if let cgImage = CGImageSourceCreateImageAtIndex(source, idx, nil) {
+                        let delay = frameDelaySeconds(source: source, index: idx)
+                        frames.append((CIImage(cgImage: cgImage), delay))
+                        total += delay
+                    }
+                }
+                if !frames.isEmpty {
+                    return (frames[0].image, frames, total)
+                }
+            }
+        }
+
+        if let ciImage = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+            return (ciImage, [], 0.0)
+        }
+
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return (CIImage(cgImage: cgImage), [], 0.0)
+        }
+
+        return (nil, [], 0.0)
+    }
+
+    private static func frameDelaySeconds(source: CGImageSource, index: Int) -> Double {
+        let fallback = 0.1
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+            return fallback
+        }
+        if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+            if let unclamped = gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double, unclamped >= 0.02 {
+                return unclamped
+            }
+            if let delay = gif[kCGImagePropertyGIFDelayTime] as? Double, delay >= 0.02 {
+                return delay
+            }
+        }
+        if let png = props[kCGImagePropertyPNGDictionary] as? [CFString: Any] {
+            if let delay = png[kCGImagePropertyAPNGDelayTime] as? Double, delay >= 0.02 {
+                return delay
+            }
+        }
+        if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
+            if let delay = webp[kCGImagePropertyWebPDelayTime] as? Double, delay >= 0.02 {
+                return delay
+            }
+        }
+        return fallback
+    }
+
+    private static func renderFirstPDFPage(from url: URL) -> CIImage? {
+        guard let doc = CGPDFDocument(url as CFURL),
+              let cgImage = renderPDFPageCGImage(doc: doc, pageNumber: 1) else {
+            return nil
+        }
+        return CIImage(cgImage: cgImage)
+    }
+
+    private static func renderPDFPageCGImage(doc: CGPDFDocument, pageNumber: Int) -> CGImage? {
+        guard let page = doc.page(at: pageNumber) else {
+            return nil
+        }
+        let cropBox = page.getBoxRect(.cropBox)
+        let baseBox = (cropBox.width > 0 && cropBox.height > 0) ? cropBox : page.getBoxRect(.mediaBox)
+        guard baseBox.width > 0, baseBox.height > 0 else { return nil }
+
+        let rotation = ((page.rotationAngle % 360) + 360) % 360
+        let rotatedSize = (rotation == 90 || rotation == 270)
+            ? CGSize(width: baseBox.height, height: baseBox.width)
+            : baseBox.size
+
+        let targetMaxDimension: CGFloat = 1920.0
+        let scale = min(targetMaxDimension / rotatedSize.width, targetMaxDimension / rotatedSize.height)
+        let pixelWidth = max(64, Int((rotatedSize.width * scale).rounded()))
+        let pixelHeight = max(64, Int((rotatedSize.height * scale).rounded()))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelWidth * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        let targetRect = CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(targetRect)
+        ctx.interpolationQuality = .high
+        let drawTransform = page.getDrawingTransform(.cropBox, rect: targetRect, rotate: 0, preserveAspectRatio: true)
+        ctx.concatenate(drawTransform)
+        ctx.drawPDFPage(page)
+
+        return ctx.makeImage()
+    }
+}

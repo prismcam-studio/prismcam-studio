@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PrismCam Studio — Virtual Camera Verification</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #080b12;
+        --surface: #111624;
+        --surface-2: #171e30;
+        --border: rgba(148, 163, 184, 0.16);
+        --border-accent: rgba(99, 102, 241, 0.55);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --subtle: #64748b;
+        --accent: #6366f1;
+        --green: #22c55e;
+        --red: #ef4444;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at 18% 0%, rgba(99, 102, 241, 0.16), transparent 40%),
+          radial-gradient(circle at 88% 12%, rgba(56, 189, 248, 0.1), transparent 36%),
+          var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .page {
+        max-width: 1040px;
+        margin: 0 auto;
+        padding: 28px 20px 44px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .brand img {
+        width: 38px;
+        height: 38px;
+        border-radius: 9px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      }
+
+      .brand h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+      }
+
+      .brand p {
+        margin: 2px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 13px;
+        border-radius: 999px;
+        font-size: 12.5px;
+        font-weight: 560;
+        border: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .status-badge .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #f59e0b;
+      }
+
+      .status-badge.online {
+        color: #86efac;
+        border-color: rgba(34, 197, 94, 0.4);
+        background: rgba(34, 197, 94, 0.12);
+      }
+
+      .status-badge.online .dot {
+        background: var(--green);
+        box-shadow: 0 0 10px rgba(34, 197, 94, 0.85);
+      }
+
+      .status-badge.offline {
+        color: #fca5a5;
+        border-color: rgba(239, 68, 68, 0.4);
+        background: rgba(239, 68, 68, 0.12);
+      }
+
+      .status-badge.offline .dot {
+        background: var(--red);
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.6fr) minmax(290px, 1fr);
+        gap: 18px;
+        align-items: start;
+      }
+
+      @media (max-width: 840px) {
+        .grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      }
+
+      .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .video-shell {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        border-radius: 10px;
+        overflow: hidden;
+        background: #05070c;
+        border: 1px solid var(--border);
+      }
+
+      video#previewVideo {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        display: block;
+        background: #05070c;
+      }
+
+      .video-placeholder {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        color: var(--muted);
+        text-align: center;
+        padding: 20px;
+        background: linear-gradient(145deg, #0b0f1b, #070a12);
+        pointer-events: none;
+      }
+
+      .video-placeholder.hidden {
+        display: none;
+      }
+
+      .video-placeholder strong {
+        color: var(--text);
+        font-size: 15px;
+      }
+
+      .video-placeholder span {
+        font-size: 12.5px;
+        color: var(--muted);
+      }
+
+      .controls-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 14px;
+      }
+
+      .button-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      button {
+        font-family: inherit;
+        cursor: pointer;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        padding: 9px 14px;
+        transition: filter 140ms ease, background 140ms ease, border-color 140ms ease;
+      }
+
+      button:disabled {
+        opacity: 0.48;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        border: 1px solid rgba(165, 180, 252, 0.35);
+        background: linear-gradient(135deg, #6366f1, #4f46e5);
+        color: #ffffff;
+        box-shadow: 0 4px 14px rgba(79, 70, 229, 0.35);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        filter: brightness(1.08);
+      }
+
+      .btn-danger {
+        border: 1px solid rgba(239, 68, 68, 0.4);
+        background: rgba(239, 68, 68, 0.16);
+        color: #fca5a5;
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        background: rgba(239, 68, 68, 0.25);
+      }
+
+      .btn-secondary {
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        padding: 7px 11px;
+        font-size: 12px;
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: #212a42;
+      }
+
+      select.res-select {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #0b0f19;
+        color: var(--text);
+        font-size: 12.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      .telemetry-grid {
+        margin-top: 14px;
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      @media (max-width: 600px) {
+        .telemetry-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      .metric {
+        background: #0c101b;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        padding: 9px 10px;
+      }
+
+      .metric-label {
+        display: block;
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--subtle);
+        margin-bottom: 3px;
+      }
+
+      .metric-value {
+        display: block;
+        font-size: 13.5px;
+        font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .device-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .device-item {
+        padding: 10px 11px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: #0c101b;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .device-item.virtual-highlight {
+        border-color: var(--border-accent);
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.18), rgba(56, 189, 248, 0.08));
+        box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.15);
+      }
+
+      .device-name-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .device-name {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+        word-break: break-word;
+      }
+
+      .pill-virtual {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: rgba(99, 102, 241, 0.28);
+        color: #c7d2fe;
+        border: 1px solid rgba(129, 140, 248, 0.5);
+        flex-shrink: 0;
+      }
+
+      .device-id {
+        font-size: 11px;
+        color: var(--muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        word-break: break-all;
+      }
+
+      .empty-state {
+        padding: 14px;
+        border-radius: 10px;
+        border: 1px dashed var(--border);
+        color: var(--muted);
+        font-size: 12.5px;
+        text-align: center;
+      }
+
+      .error-banner {
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 9px;
+        border: 1px solid rgba(239, 68, 68, 0.4);
+        background: rgba(239, 68, 68, 0.14);
+        color: #fecaca;
+        font-size: 12.5px;
+      }
+
+      .error-banner.hidden {
+        display: none;
+      }
+
+      .hint-box {
+        margin-top: 14px;
+        padding: 11px 12px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.7);
+        border: 1px solid var(--border);
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .hint-box code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: #cbd5e1;
+        background: rgba(148, 163, 184, 0.12);
+        padding: 1px 5px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icon128.png" alt="PrismCam Studio" width="38" height="38" />
+          <div>
+            <h1>PrismCam Studio Virtual Camera Test</h1>
+            <p>End-to-end WebRTC <code>enumerateDevices()</code> &amp; <code>getUserMedia()</code> verification</p>
+          </div>
+        </div>
+        <div id="serverBadge" class="status-badge">
+          <span class="dot"></span>
+          <span id="serverBadgeText">Checking PrismCam Studio…</span>
+        </div>
+      </header>
+
+      <div class="grid">
+        <section class="card" aria-label="Live WebRTC video feed">
+          <div class="card-header">
+            <h2 class="card-title">Live Virtual Camera Output</h2>
+            <select id="resolutionSelect" class="res-select" aria-label="Requested resolution">
+              <option value="1280x720" selected>1280 × 720 (720p)</option>
+              <option value="1920x1080">1920 × 1080 (1080p)</option>
+              <option value="640x360">640 × 360 (360p)</option>
+            </select>
+          </div>
+
+          <div class="video-shell">
+            <video id="previewVideo" autoplay playsinline muted></video>
+            <div id="videoPlaceholder" class="video-placeholder">
+              <strong>Virtual Camera Ready</strong>
+              <span>Click &ldquo;Start PrismCam Feed&rdquo; to call real <code>getUserMedia()</code></span>
+            </div>
+          </div>
+
+          <div class="controls-bar">
+            <div class="button-group">
+              <button id="startBtn" class="btn-primary" type="button">Start PrismCam Feed</button>
+              <button id="stopBtn" class="btn-danger" type="button" disabled>Stop Feed</button>
+            </div>
+          </div>
+
+          <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+
+          <div class="telemetry-grid">
+            <div class="metric">
+              <span class="metric-label">Resolution</span>
+              <span id="metricResolution" class="metric-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Live FPS</span>
+              <span id="metricFps" class="metric-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Track Label</span>
+              <span id="metricLabel" class="metric-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">State</span>
+              <span id="metricState" class="metric-value">Idle</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="card" aria-label="Detected cameras">
+          <div class="card-header">
+            <h2 class="card-title">Detected Cameras (<span id="cameraCount">0</span>)</h2>
+            <button id="refreshDevicesBtn" class="btn-secondary" type="button">Refresh</button>
+          </div>
+
+          <ul id="deviceList" class="device-list">
+            <li class="empty-state">Enumerating video input devices…</li>
+          </ul>
+
+          <div class="hint-box">
+            <strong>How this test works:</strong><br />
+            1. Calls <code>navigator.mediaDevices.enumerateDevices()</code> to verify
+            <code>PrismCam Studio Virtual Camera</code> is visible.<br />
+            2. Calls <code>getUserMedia({ video: { deviceId: { exact: "prismcam-studio-virtual-camera" } } })</code>.<br />
+            3. Streams live frames via <code>background.js</code> → <code>bridge.js</code> → <code>inject.js</code> with zero CORS or CSP errors.
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Load the exact same bridge & main-world virtual camera injector on this extension test page -->
+    <script src="bridge.js"></script>
+    <script src="inject.js"></script>
+    <script src="test.js"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+# Build & packaging artifacts
+.build/
+.swiftpm/
+/dist/
+Extension/build/
+Extension/Local.xcconfig
+Extension/*.xcodeproj/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# macOS & editor clutter
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Runtime scratch / temp outputs
+*.shm
+*.fifo

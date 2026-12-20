@@ -1,0 +1,434 @@
+import Foundation
+import AppKit
+import AVFoundation
+import CoreVideo
+import SystemExtensions
+import os.log
+
+#if canImport(PrismCamCore)
+import PrismCamCore
+#endif
+
+/// Host-app controller that manages the zero-copy `SharedFrameBridge` writer and
+/// submits `OSSystemExtensionRequest` activation/deactivation requests for the
+/// PrismCam Studio CoreMediaIO Virtual Camera Extension.
+public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDelegate {
+    private enum PendingExtensionAction {
+        case activate
+        case deactivate
+    }
+
+    private static let logger = Logger(subsystem: "com.prismcam.studio", category: "VirtualCameraController")
+
+    public let bridge: SharedFrameBridge
+    public let sinkClient: CMIOSinkClient
+    public let extensionIdentifier: String
+
+    /// Expected location of the embedded `.systemextension` inside a signed `.app` bundle.
+    public let embeddedExtensionURL: URL
+
+    /// Cached once at startup so per-frame hot paths never hit the filesystem.
+    public let isExtensionBundled: Bool
+
+    public var isSinkConnected: Bool {
+        sinkClient.isConnected
+    }
+
+    /// True when the active CoreMediaIO virtual camera sink accepts native NV12 (`420v`) frames zero-copy.
+    public var supportsNV12Output: Bool {
+        isExtensionBundled && sinkClient.isConnected && sinkClient.supportsNV12Sink
+    }
+
+    /// Active negotiated output dimensions on the virtual camera source stream (e.g. 1920x1080 or 3840x2160).
+    public var activeConsumerDimensions: (width: Int, height: Int)? {
+        guard isExtensionBundled && sinkClient.isConnected else { return nil }
+        return sinkClient.activeConsumerDimensions
+    }
+
+    /// Returns `true` when frames should be rendered/pushed to the virtual camera sink:
+    /// always `false` when virtual camera is disabled, `false` when the bundled extension's
+    /// CMIO sink is disconnected (avoiding idle GPU burn), and `false` on extension v5+ when
+    /// zero external video apps (Zoom/Chrome/Teams/OBS) are currently pulling frames.
+    public var shouldPublishFrames: Bool {
+        guard isEnabled else { return false }
+        if isExtensionBundled {
+            guard sinkClient.isConnected else { return false }
+            return sinkClient.hasActiveExternalClients
+        }
+        return bridge.isOpen
+    }
+
+    private let stateLock = NSLock()
+    private let requestQueue = DispatchQueue(label: "com.prismcam.studio.virtualcam.sysext", qos: .userInitiated)
+
+    private var _state: VirtualCameraState = .inactive
+    private var _statusMessage: String = ""
+    private var _publishedFrameCount: UInt64 = 0
+    private var _isEnabled: Bool = true
+    private var pendingAction: PendingExtensionAction?
+
+    /// Invoked whenever `state` or `statusMessage` changes.
+    public var onStateChanged: ((VirtualCameraState, String) -> Void)?
+
+    public init(
+        bridgeFileURL: URL = SharedFrameBridge.defaultSharedFileURL,
+        extensionIdentifier: String = PrismCamVirtualCameraConstants.extensionBundleIdentifier
+    ) {
+        self.bridge = SharedFrameBridge(fileURL: bridgeFileURL)
+        self.sinkClient = CMIOSinkClient()
+        self.extensionIdentifier = extensionIdentifier
+        let extURL = Bundle.main.bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("SystemExtensions", isDirectory: true)
+            .appendingPathComponent("\(extensionIdentifier).systemextension", isDirectory: true)
+        self.embeddedExtensionURL = extURL
+        let isBundled = FileManager.default.fileExists(atPath: extURL.path)
+        self.isExtensionBundled = isBundled
+        super.init()
+
+        // Try zero-copy CoreMediaIO sink connection first; only open legacy SharedFrameBridge
+        // when running as an unsigned dev build without an embedded .systemextension.
+        let sinkReady = self.sinkClient.connectIfNeeded()
+        let opened = (sinkReady || isBundled) ? true : self.bridge.openForWriting()
+
+        if sinkReady || Self.isVirtualCameraRegisteredInSystem() {
+            self._state = .active
+            self._statusMessage = sinkReady
+                ? "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected)."
+                : "PrismCam Studio Virtual Camera is live and ready."
+        } else if opened {
+            self._state = .bridgeReady
+            if self.isExtensionBundled {
+                self._statusMessage = "Virtual Camera ready to install. Click Activate System Extension below."
+            } else {
+                self._statusMessage = Self.unsignedBuildGuidance(bridgePath: bridgeFileURL.path)
+            }
+        } else {
+            self._state = .error
+            self._statusMessage = "Unable to initialize shared-memory frame bridge at \(bridgeFileURL.path)."
+        }
+    }
+
+    deinit {
+        sinkClient.disconnect()
+        bridge.close()
+    }
+
+    // MARK: - Public State Properties
+
+    public var state: VirtualCameraState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _state
+    }
+
+    public var statusMessage: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _statusMessage
+    }
+
+    public var publishedFrameCount: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _publishedFrameCount
+    }
+
+    public var isEnabled: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isEnabled
+        }
+        set {
+            stateLock.lock()
+            _isEnabled = newValue
+            stateLock.unlock()
+            if newValue && !isExtensionBundled && !bridge.isOpen {
+                _ = bridge.openForWriting()
+            }
+        }
+    }
+
+    // MARK: - Frame Publishing
+
+    /// Sends a rendered BGRA `CVPixelBuffer` directly into the live CoreMediaIO Sink Stream
+    /// (zero-copy IOSurface transfer), falling back to `SharedFrameBridge` if not connected yet.
+    public func publishFrame(_ pixelBuffer: CVPixelBuffer, fps: Int = 30) {
+        stateLock.lock()
+        let enabled = _isEnabled
+        stateLock.unlock()
+        guard enabled else { return }
+
+        if sinkClient.enqueue(pixelBuffer: pixelBuffer, fps: fps) {
+            stateLock.lock()
+            _publishedFrameCount &+= 1
+            let shouldPromoteToActive = (_state != .active)
+            stateLock.unlock()
+            if shouldPromoteToActive {
+                updateState(.active, message: "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected).")
+            }
+            return
+        }
+
+        // Skip legacy mmap SharedFrameBridge writes when running the signed system extension bundle
+        // (avoids 250 MB/s CPU memcpy + ~130 MB mmap RAM when no sink is connected yet).
+        guard !isExtensionBundled else { return }
+
+        if !bridge.isOpen {
+            guard bridge.openForWriting() else { return }
+        }
+
+        if bridge.writeFrame(pixelBuffer, fps: fps) {
+            stateLock.lock()
+            _publishedFrameCount &+= 1
+            stateLock.unlock()
+        }
+    }
+
+    /// Opens macOS System Settings directly to Login Items & Extensions where Camera Extensions live.
+    public static func openCameraExtensionsSettings() {
+        let urls = [
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        ]
+        for raw in urls {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+    }
+
+    /// Reads `CFBundleVersion` from the embedded `.systemextension`'s `Info.plist`, if present.
+    public var embeddedExtensionBundleVersion: String? {
+        let plistURL = embeddedExtensionURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = dict["CFBundleVersion"] as? String else {
+            return nil
+        }
+        return version
+    }
+
+    /// Automatically upgrades an already-approved system extension when a newer embedded build is bundled.
+    public func upgradeExtensionIfNeeded() {
+        guard isExtensionBundled,
+              Self.isVirtualCameraRegisteredInSystem(),
+              let embeddedVer = embeddedExtensionBundleVersion else {
+            return
+        }
+        let defaultsKey = "PrismCamActivatedExtensionVersion"
+        let lastActivated = UserDefaults.standard.string(forKey: defaultsKey)
+        if lastActivated != embeddedVer {
+            Self.logger.info("Upgrading PrismCam Virtual Camera extension to build \(embeddedVer)")
+            installExtension()
+        }
+    }
+    /// Re-checks whether macOS currently exposes "PrismCam Studio Virtual Camera" as a capture device.
+    public func refreshRegistrationState() {
+        if !bridge.isOpen {
+            _ = bridge.openForWriting()
+        }
+
+        if Self.isVirtualCameraRegisteredInSystem() {
+            updateState(.active, message: "PrismCam Studio Virtual Camera is live and visible to video apps.")
+        } else if bridge.isOpen {
+            if isExtensionBundled {
+                updateState(.bridgeReady, message: "Shared frame bridge ready. Click Install Virtual Camera to register the CoreMediaIO extension.")
+            } else {
+                updateState(.bridgeReady, message: Self.unsignedBuildGuidance(bridgePath: bridge.fileURL.path))
+            }
+        } else {
+            updateState(.error, message: "Unable to open shared-memory frame bridge at \(bridge.fileURL.path).")
+        }
+    }
+
+    // MARK: - System Extension Lifecycle
+
+    /// Submits an `OSSystemExtensionRequest.activationRequest` for `com.prismcam.studio.cameraextension`.
+    /// When running as an unsigned SwiftPM binary without an embedded `.systemextension`, updates
+    /// state to `.bridgeReady` with clear Xcode / Team-ID signing instructions.
+    public func installExtension() {
+        if !bridge.isOpen {
+            _ = bridge.openForWriting()
+        }
+
+        guard isExtensionBundled else {
+            Self.logger.info("Skipping OSSystemExtension activation: no embedded .systemextension at \(self.embeddedExtensionURL.path)")
+            updateState(.bridgeReady, message: Self.unsignedBuildGuidance(bridgePath: bridge.fileURL.path))
+            return
+        }
+
+        stateLock.lock()
+        pendingAction = .activate
+        stateLock.unlock()
+
+        updateState(.activating, message: "Requesting macOS to activate PrismCam Studio Virtual Camera extension...")
+
+        let request = OSSystemExtensionRequest.activationRequest(
+            forExtensionWithIdentifier: extensionIdentifier,
+            queue: requestQueue
+        )
+        request.delegate = self
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    /// Submits an `OSSystemExtensionRequest.deactivationRequest` for `com.prismcam.studio.cameraextension`.
+    public func uninstallExtension() {
+        guard isExtensionBundled else {
+            Self.logger.info("Skipping OSSystemExtension deactivation: no embedded .systemextension at \(self.embeddedExtensionURL.path)")
+            updateState(.bridgeReady, message: Self.unsignedBuildGuidance(bridgePath: bridge.fileURL.path))
+            return
+        }
+
+        stateLock.lock()
+        pendingAction = .deactivate
+        stateLock.unlock()
+
+        updateState(.activating, message: "Requesting macOS to uninstall PrismCam Studio Virtual Camera extension...")
+
+        let request = OSSystemExtensionRequest.deactivationRequest(
+            forExtensionWithIdentifier: extensionIdentifier,
+            queue: requestQueue
+        )
+        request.delegate = self
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    // MARK: - System Camera Discovery
+
+    /// Scans macOS `AVCaptureDevice.DiscoverySession` for "PrismCam Studio Virtual Camera".
+    public static func isVirtualCameraRegisteredInSystem() -> Bool {
+        let deviceTypes: [AVCaptureDevice.DeviceType] = [
+            .external,
+            .builtInWideAngleCamera,
+            .continuityCamera
+        ]
+        let discoverySession = AVCaptureDevice.DiscoverySession(
+            deviceTypes: deviceTypes,
+            mediaType: .video,
+            position: .unspecified
+        )
+        return discoverySession.devices.contains { device in
+            device.localizedName == PrismCamVirtualCameraConstants.localizedDeviceName ||
+            device.modelID == PrismCamVirtualCameraConstants.modelID
+        }
+    }
+
+    // MARK: - OSSystemExtensionRequestDelegate
+
+    public func request(
+        _ request: OSSystemExtensionRequest,
+        actionForReplacingExtension existing: OSSystemExtensionProperties,
+        withExtension ext: OSSystemExtensionProperties
+    ) -> OSSystemExtensionRequest.ReplacementAction {
+        Self.logger.info("Replacing virtual camera extension \(existing.bundleShortVersion) with \(ext.bundleShortVersion)")
+        return .replace
+    }
+
+    public func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+        Self.logger.info("Virtual camera extension awaiting user approval in System Settings")
+        updateState(
+            .needsApproval,
+            message: "In System Settings → General → Login Items & Extensions, click (i) next to Camera Extensions and switch PrismCam Studio Virtual Camera ON."
+        )
+        DispatchQueue.main.async {
+            Self.openCameraExtensionsSettings()
+        }
+    }
+
+    public func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
+        stateLock.lock()
+        let action = pendingAction ?? .activate
+        pendingAction = nil
+        stateLock.unlock()
+
+        switch (action, result) {
+        case (.activate, .completed):
+            Self.logger.info("Virtual camera extension activated")
+            if let ver = embeddedExtensionBundleVersion {
+                UserDefaults.standard.set(ver, forKey: "PrismCamActivatedExtensionVersion")
+            }
+            sinkClient.disconnect()
+            _ = sinkClient.connectIfNeeded()
+            updateState(.active, message: "PrismCam Studio Virtual Camera is live. Select it in Zoom, Meet, OBS, or FaceTime.")
+        case (.activate, .willCompleteAfterReboot):
+            Self.logger.info("Virtual camera extension activation pending reboot")
+            updateState(.needsApproval, message: "Virtual Camera extension installed. Restart macOS to finish activation.")
+        case (.deactivate, .completed):
+            Self.logger.info("Virtual camera extension deactivated")
+            updateState(.inactive, message: "PrismCam Studio Virtual Camera extension has been uninstalled.")
+        case (.deactivate, .willCompleteAfterReboot):
+            Self.logger.info("Virtual camera extension deactivation pending reboot")
+            updateState(.inactive, message: "Virtual Camera extension removal will complete after restarting macOS.")
+        @unknown default:
+            updateState(.bridgeReady, message: "System extension request finished with status \(result.rawValue).")
+        }
+    }
+
+    public func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+        stateLock.lock()
+        pendingAction = nil
+        stateLock.unlock()
+
+        let nsError = error as NSError
+        let friendlyMessage = Self.describeSystemExtensionError(error)
+        let diagnostic = "[\(Date())] domain=\(nsError.domain) code=\(nsError.code) desc=\(nsError.localizedDescription) userInfo=\(nsError.userInfo) | friendly=\(friendlyMessage)\n"
+        let diagURL = FileManager.default.temporaryDirectory.appendingPathComponent("prismcam_sysext_last_error.txt")
+        try? diagnostic.write(to: diagURL, atomically: true, encoding: .utf8)
+        Self.logger.error("System extension request failed: \(friendlyMessage) [domain=\(nsError.domain) code=\(nsError.code)]")
+        updateState(.error, message: "\(friendlyMessage) [code \(nsError.code)]")
+    }
+
+    // MARK: - Helpers
+
+    private func updateState(_ newState: VirtualCameraState, message: String) {
+        stateLock.lock()
+        _state = newState
+        _statusMessage = message
+        let callback = onStateChanged
+        stateLock.unlock()
+
+        guard let callback else { return }
+        if Thread.isMainThread {
+            callback(newState, message)
+        } else {
+            DispatchQueue.main.async {
+                callback(newState, message)
+            }
+        }
+    }
+
+    private static func unsignedBuildGuidance(bridgePath: String) -> String {
+        "Shared-memory frame bridge is active (\(bridgePath)). Running an unsigned SwiftPM build without an embedded .systemextension. To activate the macOS CoreMediaIO Virtual Camera, open Extension/project.yml in Xcode, assign your Apple Developer Team ID, and build & run the signed PrismCamStudio.app from /Applications."
+    }
+
+    private static func describeSystemExtensionError(_ error: Error) -> String {
+        let nsError = error as NSError
+        if nsError.domain == OSSystemExtensionErrorDomain,
+           let code = OSSystemExtensionError.Code(rawValue: nsError.code) {
+            switch code {
+            case .unsupportedParentBundleLocation:
+                return "Move PrismCamStudio.app into /Applications before installing the Virtual Camera extension."
+            case .missingEntitlement:
+                return "Missing System Extension entitlement. Sign PrismCamStudio.app in Xcode with an Apple Developer Team ID."
+            case .extensionNotFound:
+                return "Embedded extension com.prismcam.studio.cameraextension.systemextension was not found inside the app bundle."
+            case .authorizationRequired:
+                return "Administrator authorization is required to install or remove the Virtual Camera extension."
+            case .requestCanceled:
+                return "Virtual Camera extension request was canceled."
+            case .requestSuperseded:
+                return "Virtual Camera extension request was superseded by a newer request."
+            case .validationFailed:
+                return "Extension signature validation failed. Ensure app and camera extension share the same Developer Team ID and App Group."
+            default:
+                return "System Extension error (\(code.rawValue)): \(error.localizedDescription)"
+            }
+        }
+        return "System Extension error: \(error.localizedDescription)"
+    }
+}

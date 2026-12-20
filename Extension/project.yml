@@ -1,0 +1,147 @@
+name: PrismCamStudio
+options:
+  bundleIdPrefix: dev.aimickyj
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+    DEAD_CODE_STRIPPING: YES
+  configs:
+    Release:
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      LLVM_LTO: YES_THIN
+
+targets:
+  PrismCamCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamCore
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: PrismCamCore
+        SKIP_INSTALL: YES
+
+  PrismCamSources:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamSources
+    dependencies:
+      - target: PrismCamCore
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: PrismCamSources
+        SKIP_INSTALL: YES
+
+  PrismCamRender:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamRender
+        excludes:
+          - PrismCamShaders.metal
+    dependencies:
+      - target: PrismCamCore
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: PrismCamRender
+        SKIP_INSTALL: YES
+
+  PrismCamMedia:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamMedia
+    dependencies:
+      - target: PrismCamCore
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: PrismCamMedia
+        SKIP_INSTALL: YES
+
+  PrismCamVirtualCam:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamVirtualCam
+    dependencies:
+      - target: PrismCamCore
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: PrismCamVirtualCam
+        SKIP_INSTALL: YES
+
+  PrismCamStudio:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamApp
+      - path: ../Packaging/AppIcon.icns
+        buildPhase: resources
+    postCompileScripts:
+      - name: Compile Precompiled Metal Shader Library (default.metallib)
+        basedOnDependencyAnalysis: false
+        script: |
+          METAL_SRC="${PROJECT_DIR}/../Sources/PrismCamRender/PrismCamShaders.metal"
+          OUT_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          AIR_OUT="${DERIVED_FILE_DIR}/PrismCamShaders.air"
+          if xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            mkdir -p "${OUT_DIR}"
+            xcrun -sdk macosx metal -O2 -mmacosx-version-min=14.0 -c "${METAL_SRC}" -o "${AIR_OUT}"
+            xcrun -sdk macosx metallib "${AIR_OUT}" -o "${OUT_DIR}/default.metallib"
+            echo "Compiled precompiled Metal shader library: ${OUT_DIR}/default.metallib"
+          else
+            echo "note: Metal CLI toolchain not installed; PrismCam Studio will fall back to runtime shader compilation."
+          fi
+    settings:
+      base:
+        PRODUCT_NAME: "PrismCam Studio"
+        PRODUCT_MODULE_NAME: PrismCamStudio
+        PRODUCT_BUNDLE_IDENTIFIER: dev.aimickyj.prismcam
+        INFOPLIST_FILE: PrismCamStudio-Info.plist
+        CODE_SIGN_ENTITLEMENTS: PrismCamStudio.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        REGISTER_APP_GROUPS: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+    dependencies:
+      - target: PrismCamCore
+      - target: PrismCamSources
+      - target: PrismCamRender
+      - target: PrismCamMedia
+      - target: PrismCamVirtualCam
+      - target: PrismCamExtension
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/SystemExtensions
+
+  PrismCamExtension:
+    type: system-extension
+    platform: macOS
+    sources:
+      - path: ../Sources/PrismCamCore/SharedFrameBridge.swift
+      - path: ../Sources/PrismCamVirtualCam/CMIOCameraProvider.swift
+      - path: PrismCamExtension/main.swift
+    settings:
+      base:
+        PRODUCT_NAME: dev.aimickyj.prismcam.cameraextension
+        PRODUCT_MODULE_NAME: PrismCamExtension
+        PRODUCT_BUNDLE_IDENTIFIER: dev.aimickyj.prismcam.cameraextension
+        INFOPLIST_FILE: PrismCamExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PrismCamExtension/PrismCamExtension.entitlements
+        SKIP_INSTALL: YES
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        REGISTER_APP_GROUPS: YES
+        WRAPPER_EXTENSION: systemextension

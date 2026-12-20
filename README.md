@@ -1,0 +1,193 @@
+<div align="center">
+  <img src="docs/assets/social-banner.png" alt="PrismCam Studio — Free, Open-Source Virtual Camera for Apple Silicon" width="100%" />
+  <br /><br />
+  <p><strong>Free, Open-Source, Apple Silicon–Native Virtual Camera &amp; Live Production Studio for macOS</strong></p>
+  <p>
+    <a href="https://prismcam-studio.github.io"><strong>Website &amp; Download</strong></a> ·
+    <a href="#why-prismcam-studio-exists">Why It Exists</a> ·
+    <a href="#optimized-for-apple-silicon">Apple Silicon Performance</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#installation">Installation</a> ·
+    <a href="#building-from-source">Build From Source</a> ·
+    <a href="LICENSE">GPLv3 License</a>
+  </p>
+  <p>
+    <a href="https://github.com/prismcam-studio/prismcam-studio/actions/workflows/ci.yml"><img src="https://github.com/prismcam-studio/prismcam-studio/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+    <img src="https://img.shields.io/badge/License-GPLv3%20(Free%20Forever)-16a34a?style=flat-square" alt="GPLv3 Free Forever" />
+    <img src="https://img.shields.io/badge/Platform-macOS%2014%2B%20Apple%20Silicon%20(arm64)-111827?style=flat-square&logo=apple" alt="Apple Silicon Native" />
+    <img src="https://img.shields.io/badge/Engine-Native%20Metal%20%26%20Neural%20Engine-2563eb?style=flat-square" alt="Native Metal and Neural Engine" />
+    <img src="https://img.shields.io/badge/Price-%240%20Forever-0ea5e9?style=flat-square" alt="Free Forever" />
+  </p>
+</div>
+
+---
+
+## What Is PrismCam Studio?
+
+**PrismCam Studio** is a clean-room, 100% native macOS virtual webcam controller, scene switcher, and live video production studio built from the ground up exclusively for **Apple Silicon (`arm64`)**.
+
+Plug in your webcam, screen, slides, mobile phone, or browser source, polish your look with Neural Engine virtual backgrounds, green screen chroma key, custom `.cube` 3D LUTs, lower thirds, and live drawing—and send a crisp, watermark-free virtual camera directly into **Zoom, Microsoft Teams, Google Meet, Slack, FaceTime, Discord, Safari, Chrome, and Firefox**, while recording locally in up to **4K60** or multistreaming to **YouTube, Twitch, Kick, and custom RTMP**.
+
+---
+
+## Why PrismCam Studio Exists
+
+Most Mac users trying to upgrade their webcam setup hit the same frustrating choice:
+
+1. **Paid subscription webcam apps (like ManyCam Studio & Camo Pro)** charge recurring annual subscriptions, stamp watermarks on free tiers, lock basic capabilities behind "Studio" paywalls, or carry legacy cross-platform code that runs hot and drains MacBook batteries.
+2. **Heavyweight broadcast tools (like OBS Studio)** are extraordinary for complex multi-PC Twitch production, but rely on non-native cross-platform UI toolkits and require stitching together multiple third-party plugins just to get native AI virtual backgrounds, UVC webcam controls, mobile companion cameras, slide controllers, or whiteboard annotations.
+
+**PrismCam Studio was built to solve both problems at once:**
+- **100% Free & Open Source — Forever.** Licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. There are **no subscriptions, no "Pro" unlock tiers, no watermarks, no accounts, and no telemetry**. Because GPLv3 is a strong copyleft license, PrismCam Studio—and any derivative built from it—can **never** be closed-sourced or locked behind a paywall.
+- **Purpose-Built for Apple Silicon.** Not an Electron app. Not a Qt port. Not an Intel Rosetta translation. Every stage of PrismCam Studio is written natively in **Swift, SwiftUI, Metal, CoreImage, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO**.
+
+---
+
+## Optimized for Apple Silicon
+
+PrismCam Studio's compositor was engineered specifically around the **Apple Silicon Unified Memory Architecture (UMA)** and **Tile-Based Deferred Rendering (TBDR)** GPU pipeline:
+
+| Stage | How PrismCam Studio Runs on M-Series Macs |
+| :--- | :--- |
+| **Zero-Copy Capture** | Native `AVCaptureSession` (`videoSettings = nil`) and `ScreenCaptureKit` deliver hardware-backed `IOSurface` / `CVPixelBuffer` frames directly to the GPU without CPU pixel format conversions. |
+| **Single-Pass Precompiled Metal Uber-Shader** | [MetalFastCompositor.swift](Sources/PrismCamRender/MetalFastCompositor.swift) loads a precompiled `default.metallib` shader library and fuses YUV→RGB conversion, zoom/pan/flip/crop, color grading, `.cube` 3D LUTs, AI virtual backgrounds, rounded corners, and borders into **one single TBDR Metal fragment pass**—with size-keyed private textures and zero-copy pooled `IOSurface` overlays. |
+| **Apple Neural Engine AI** | Person segmentation (`VNGeneratePersonSegmentationRequest`) and Vision face landmarks (`VNDetectFaceLandmarksRequest`) run asynchronously off the render thread with temporal EMA smoothing, keeping video smooth even with AI virtual backgrounds and face effects enabled. |
+| **Hardware Media Engine** | Recording (`AVAssetWriter` H.264, HEVC, ProRes 422) and RTMP streaming (`VTCompressionSession` → native FLV AVCC muxer with FFmpeg `-c:v copy`) run directly on Apple's dedicated Media Engine. |
+| **Idle-Aware Virtual Camera & Render Loop** | Our `CoreMediaIO` Camera System Extension (`CMIOExtensionProvider`) streams over zero-copy XPC/IOSurface buffers and stops frame publishing when no meeting app is watching; when the window is hidden with no active outputs, the render timer drops to a 1 Hz standby poll. |
+| **Occlusion-Aware UI** | When PrismCam Studio is minimized or hidden behind Zoom/Teams, SwiftUI preview work pauses automatically while the virtual camera continues feeding active video calls. |
+
+### Built to Stay Cool, Quiet & Lightweight
+Because PrismCam Studio skips cross-platform wrappers (no Electron, no Qt, no Rosetta) and keeps every frame inside Apple's native hardware blocks, it is **noticeably lighter and less resource-intensive** than legacy cross-platform and paid competitors like ManyCam Studio—with a compact **~4 MB notarized DMG**, dynamic consumer-matched canvas sizing, and minimal idle overhead when no meeting app is active.
+
+---
+
+## Security, Privacy & Verifiable Builds
+
+- **Zero Telemetry & Zero Third-Party Dependencies**: Pure native Apple frameworks (`Swift`, `SwiftUI`, `Metal`, `Vision`, `ScreenCaptureKit`, `VideoToolbox`, `AVAudioEngine`, `CoreMediaIO`). No analytics, no accounts, no tracking, and no third-party Swift/npm packages. The only automatic network check is an optional read-only GitHub Releases version check.
+- **No Open Ports by Default**: The Local/LAN HTTP feed is **off by default**, binds strictly to loopback (`127.0.0.1`) unless you explicitly opt into LAN sharing, enforces a random per-session access token and strict `Host` header validation, and sends zero `Access-Control-Allow-Origin: *` headers.
+- **Authenticated Wi-Fi Mobile Camera & Ephemeral TLS**: Mobile companion pairing requires a random per-session token embedded in the QR code, validates incoming image formats, enforces connection/body/idle limits, and loads its self-signed TLS identity into memory with zero private keys left on disk.
+- **macOS Keychain & Safe Project Sharing**: RTMP stream keys and IP camera passwords are stored in your **macOS Keychain** rather than plaintext JSON, and `Export Project` automatically redacts all secrets, URL credentials, webhooks, and broadcast flags. Importing external projects pauses network sources until you explicitly approve them.
+- **Hardened Runtime & CI-Built Signed Releases**: Built with macOS Hardened Runtime and full library validation, signed and Apple-notarized, with a public [GitHub Actions release workflow](.github/workflows/release.yml) and `SHA256SUMS.txt` checksums so every binary can be verified against this source tree.
+
+---
+
+## How PrismCam Studio Compares
+
+| Feature | PrismCam Studio | ManyCam Studio | OBS Studio |
+| :--- | :---: | :---: | :---: |
+| **Price** | **$0 Forever (GPLv3)** | Paid annual subscription | Free (GPLv2) |
+| **Watermarks on Free Version** | **None, ever** | Yes (watermark + limits) | None |
+| **Native Apple Silicon Metal & SwiftUI** | **Yes (100% Native)** | Cross-platform | Cross-platform (Qt) |
+| **Native macOS CoreMediaIO Virtual Camera** | **Yes** | Yes | Yes |
+| **Built-In Neural Engine Virtual Background** | **Yes (Zero plugins)** | Paid tier | Requires 3rd-party plugin |
+| **Built-In UVC Hardware Camera Controls** | **Yes** | Paid tier | Requires 3rd-party plugin |
+| **Built-In Wi-Fi Phone Camera (QR Code, No App)** | **Yes (Local HTTPS)** | Requires mobile app | Requires 3rd-party plugin/app |
+| **Built-In Slide Presenter (`.pptx`/`.key`/`.pdf`)** | **Yes** | Paid tier | Requires workaround |
+| **Built-In Whiteboard & Live On-Screen Drawing** | **Yes** | Yes | Requires 3rd-party plugin |
+| **Custom `.cube` 3D LUTs & Crash-Safe Recording** | **Yes** | Partial | Yes |
+
+---
+
+## Features
+
+### Multi-Scene Video Switcher & Layouts
+- Unlimited scenes & presets, Studio Mode (**Preview → Program**), and **7 GPU transitions** (Cut, Crossfade, Dip to Black, Wipe Left/Right, Slide, Zoom)
+- Interactive canvas with drag, resize, snapping, Picture-in-Picture (PiP), persistent **Global Layers**, and 1-click **Layout Templates** (Single, PiP, Side-by-Side Split, Presenter Bubble, 2×2 Quad)
+- Clean Program Feed popout window and portable `.prismcam.json` project save/import/export
+
+### Video & Audio Input Sources
+- **Webcams & Continuity Camera**: Up to 4K60 plus raw `IOKit` USB **UVC hardware controls** (Exposure, White Balance, Focus, Pan/Tilt/Zoom, Anti-Flicker)
+- **Screen, Window & Interactive Region Capture**: Native `ScreenCaptureKit` with System Audio capture and an **interactive draggable desktop capture frame** (invisible to viewers)
+- **Media, Playlists & Slide Decks**: Videos, images, animated GIFs, `.pdf`, `.pptx`, `.key`, and `.odp` decks with Fit/Fill/Stretch framing, Prev/Hold/Next slide controls, clickable slide jump bar, and **native media audio mixed directly into recordings & streams**
+- **Wireless Mobile Companion**: Scan a QR code on iPhone or Android to stream your phone's camera over local HTTPS Wi-Fi with zero mobile app install
+- **Network & Creative Sources**: RTSP/MJPEG IP Cameras, Web Page / Browser Source (`WKWebView` with transparent CSS), dynamic **NDI®** input & output, LAN Bonjour discovery, Interactive Whiteboard, and Solid/Gradient/SMPTE patterns
+
+### GPU & Apple Neural Engine Effects
+- **AI Virtual Backgrounds**: Background Blur, Transparent Cutout, Color, Studio Backdrops, Custom Images, and Looping Video Backgrounds with temporal smoothing
+- **Metal Compute Chroma Key**: Green/Blue/Custom screen with spill suppression and edge choke
+- **Color Grading & Custom `.cube` 3D LUTs**: 9 real-time color sliders, 11 studio presets, and full support for importing custom **`.cube` 3D LUTs** (including 65-point DaVinci Resolve LUTs) with adjustable intensity
+- **Face Tracking & Polish**: Center Stage Auto-Framing, Skin Smooth Beauty, custom PNG stickers, and AR overlays
+- **Overlays & Live Drawing**: 6 animated Lower Thirds, scrolling text tickers, Clock/Countdown/Stopwatch widgets, custom logo watermark, and a 7-tool live annotation pen/arrow/shape toolbar
+
+### Audio Mixer, Recording & Multistreaming
+- **Pro `AVAudioEngine` Mixer**: Microphones, System Audio, Media/Playlist audio, and Polyphonic Soundboard with VU meters, Gain (0–200%), Pan, Mute/Solo, Noise Gate, 3-band Voice Clarity EQ, Lip-Sync Delay (0–500ms), Master Limiter, and Virtual Audio output routing
+- **Crash-Safe 4K60 Recording**: Hardware VideoToolbox **H.264, HEVC, and Apple ProRes 422** with Pause/Resume and **5-second Fragmented MP4/MOV** protection so a crash or power loss never corrupts your footage
+- **Hardware RTMP/RTMPS Multistreaming**: Simultaneous multi-destination streaming (YouTube & Twitch default to encrypted `rtmps://`, plus Facebook, Kick, LinkedIn, Custom) using hardware `VTCompressionSession` + live 48 kHz mixed audio, macOS Keychain stream key storage, and **automatic exponential-backoff reconnect** on network drops
+- **Motion Detection & Hotkeys**: Real-time motion detection with auto-snapshot, auto-preset switching, macOS notifications, and webhook triggers
+
+---
+
+## Installation
+
+### Requirements
+- **Apple Silicon Mac** (M1, M2, M3, M4, M5 or newer)
+- **macOS 14.0 (Sonoma)** or later
+- *(Optional, only for RTMP/RTSP streaming)* `brew install ffmpeg`
+
+### Install via Homebrew (1 Command)
+```bash
+brew install --cask prismcam-studio/tap/prismcam-studio
+```
+
+### Or Manual 3-Step Setup (Notarized DMG)
+1. **Download** the latest notarized `PrismCamStudio-*-arm64.dmg` (~4 MB) from the **[Releases](../../releases)** page (see [`CHANGELOG.md`](CHANGELOG.md) for full release notes).
+2. **Drag `PrismCam Studio.app` into `/Applications`** and launch it. *(macOS requires apps hosting a Camera System Extension to live inside `/Applications`, not Downloads or a mounted DMG.)*
+3. **Approve the Virtual Camera Extension (one-time)**:
+   - Open the **Output** tab in PrismCam Studio and click **Install / Activate Virtual Camera**.
+   - **macOS 15 Sequoia & newer**: Open **System Settings → General → Login Items & Extensions → Camera Extensions (`ⓘ`)** and toggle **PrismCam Studio** **ON**.
+   - **macOS 14 Sonoma**: Open **System Settings → Privacy & Security**, scroll to Security, and click **Allow**.
+   - Quit (`⌘Q`) and reopen **Zoom, Chrome, Teams, Safari, or FaceTime** once—**`PrismCam Studio Virtual Camera`** will now appear alongside your built-in Mac webcam everywhere!
+
+### macOS Privacy Permissions (`System Settings → Privacy & Security`)
+| Permission | Needed? | What It Enables |
+| :--- | :---: | :--- |
+| **Camera** | Required | Capture your built-in Mac webcam, Continuity Camera, or USB webcams. |
+| **Microphone** | Required for audio | Live audio mixer, noise gate, voice EQ, local recordings, and RTMP audio. |
+| **Screen & System Audio Recording** | Optional | Desktop, Window, Custom Region, and System Audio capture. |
+| **Local Network** | Optional | Wi-Fi Mobile Companion phone camera, NDI®, and LAN discovery. |
+
+> **Troubleshooting tip**: If a browser or Zoom shows `READY` instead of live video, keep PrismCam Studio open with a source selected. If it doesn't appear in the camera dropdown yet, confirm PrismCam Studio is running from `/Applications` and quit (`⌘Q`) + reopen the meeting app once after enabling the Camera Extension.
+
+> **Optional Browser-Only Mode**: If you build an unsigned dev copy without an Apple Developer ID, a ready-to-load Chrome/Brave/Edge/Firefox companion extension is also included in [`BrowserExtension/`](BrowserExtension/README.md).
+
+---
+
+## Building From Source
+
+PrismCam Studio builds cleanly with Swift Package Manager and XcodeGen:
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/prismcam-studio/prismcam-studio.git
+cd prismcam-studio
+
+# 2. Run the full automated test suite
+./Packaging/run_tests.sh
+
+# 3. Build a local app bundle (no Apple Developer account needed for local testing)
+./Packaging/build_app_bundle.sh release
+open "dist/PrismCam Studio.app"
+```
+
+### Building With the Signed CoreMediaIO Camera System Extension
+To sign the system-wide macOS Camera System Extension yourself, copy `Extension/Local.xcconfig.example` to `Extension/Local.xcconfig`, enter your Apple Developer Team ID, and build with XcodeGen + Xcode:
+
+```bash
+cp Extension/Local.xcconfig.example Extension/Local.xcconfig
+# Edit Extension/Local.xcconfig with your DEVELOPMENT_TEAM
+cd Extension && xcodegen generate
+open PrismCamStudio.xcodeproj
+```
+
+For signed & notarized `.dmg` distribution releases, see [`Packaging/build_release_dmg.sh`](Packaging/build_release_dmg.sh).
+
+---
+
+## Contributing & License
+
+Contributions, bug reports, and feature PRs are warmly welcomed!
+
+PrismCam Studio is licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**.
+**It is free today, and it will remain free and open source forever.**
+
+*Created by [AI-MickyJ](https://github.com/AI-MickyJ) and the PrismCam Studio community.*

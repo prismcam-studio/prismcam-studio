@@ -1,0 +1,2924 @@
+import Foundation
+import Testing
+import AVFoundation
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreMediaIO
+import CoreVideo
+import ImageIO
+import Metal
+import VideoToolbox
+import PrismCamCore
+import PrismCamSources
+import PrismCamRender
+import PrismCamMedia
+import PrismCamVirtualCam
+
+@Suite("PrismCam Studio Suite", .serialized)
+struct PrismCamStudioTests {
+
+    private let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let isMetalRenderingAvailable: Bool = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return false }
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let probeCtx: CIContext? = CIContext(mtlDevice: device, options: [
+            .workingColorSpace: sRGB,
+            .outputColorSpace: sRGB,
+            .cacheIntermediates: false
+        ])
+        guard let ctx = probeCtx else { return false }
+        let probeImg = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4))
+        return ctx.createCGImage(probeImg, from: probeImg.extent) != nil
+    }()
+
+    private func makeTestCIContext() -> CIContext {
+        if Self.isMetalRenderingAvailable, let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: [
+                .workingColorSpace: sRGB,
+                .outputColorSpace: sRGB,
+                .cacheIntermediates: false
+            ])
+        }
+        return CIContext(options: [
+            .workingColorSpace: sRGB,
+            .outputColorSpace: sRGB,
+            .useSoftwareRenderer: true
+        ])
+    }
+
+    // MARK: - 1. Starter Project & JSON Round-Trip
+
+    @Test func testProjectStarterAndJSONRoundTrip() throws {
+        var project = StudioProject.makeStarterProject(
+            defaultCameraID: "com.test.camera.0",
+            defaultCameraName: "Studio Test Cam"
+        )
+
+        #expect(project.sources.count == 4)
+        #expect(project.presets.count == 4)
+        #expect(project.audioChannels.count == 3)
+        #expect(project.soundboardPads.count == 4)
+        #expect(!project.hotkeys.isEmpty)
+        #expect(project.activePresetID == project.presets.first?.id)
+        #expect(project.previewPresetID == project.presets[1].id)
+
+        // Customize rich nested state before serializing
+        project.name = "Live Keynote 4K"
+        project.resolution = .uhd4K
+        project.frameRate = .fps60
+        project.transitionKind = .wipeLeft
+        project.transitionDuration = 0.65
+        project.studioModeEnabled = true
+        project.appearance = .light
+        project.lanBroadcastEnabled = true
+        project.lanBroadcastPort = 9100
+        project.overlays.lowerThird = LowerThirdConfig(
+            enabled: true,
+            title: "Jordan Blake",
+            subtitle: "Principal Engineer",
+            style: .neonEdge,
+            accentColor: .amber
+        )
+        project.overlays.clock.enabled = true
+        project.overlays.clock.mode = .countdown
+        project.overlays.watermark = WatermarkConfig(enabled: true, textFallback: "PRISM", opacity: 0.75)
+        project.rtmpDestinations = [
+            RTMPDestination(name: "YouTube 4K", platform: .youtube, streamKey: "yt-secret-key", videoBitrateKbps: 14000),
+            RTMPDestination(name: "Twitch Mirror", platform: .twitch, streamKey: "tw-secret-key", enabled: false)
+        ]
+        project.motionDetection = MotionDetectionConfig(
+            enabled: true,
+            sensitivity: 0.75,
+            thresholdPercent: 6.5,
+            cooldownSeconds: 8.0,
+            playSoundAlert: false,
+            saveSnapshot: true,
+            switchToPresetID: project.presets[2].id,
+            webhookURL: "https://example.com/hook"
+        )
+        if let wbID = project.sources.first(where: { $0.kind == .whiteboard })?.id {
+            project.whiteboardStrokes[wbID] = [
+                DrawingStroke(
+                    tool: .arrow,
+                    color: .blue,
+                    lineWidth: 8,
+                    points: [NormalizedPoint(x: 0.1, y: 0.2), NormalizedPoint(x: 0.8, y: 0.7)]
+                )
+            ]
+        }
+
+        let data = try ProjectSerializer.encode(project)
+        #expect(data.count > 100)
+
+        let decoded = try ProjectSerializer.decode(data)
+        #expect(decoded == project)
+    }
+
+    // MARK: - 2. Layout Templates (All 6)
+
+    @Test func testLayoutTemplatesApplyCorrectly() {
+        func makeFourLayers() -> [SceneLayer] {
+            (0..<4).map { idx in
+                SceneLayer(name: "Layer \(idx)", sourceID: UUID(), isVisible: true)
+            }
+        }
+
+        // 1. Single Full
+        var single = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .singleFull, to: &single)
+        #expect(single[0].transform.rect == .full)
+        #expect(single[0].isVisible)
+        #expect(!single[1].isVisible)
+        #expect(!single[2].isVisible)
+        #expect(!single[3].isVisible)
+
+        // 2. PiP Bottom Right
+        var pipBR = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .pipBottomRight, to: &pipBR)
+        #expect(pipBR[0].transform.rect == .full)
+        #expect(pipBR[1].isVisible)
+        #expect(pipBR[1].transform.rect == .pipBottomRight)
+        #expect(pipBR[1].transform.cornerRadius == 24)
+        #expect(pipBR[1].transform.borderWidth == 4)
+        #expect(pipBR[1].transform.dropShadow)
+
+        // 3. PiP Top Right
+        var pipTR = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .pipTopRight, to: &pipTR)
+        #expect(pipTR[0].transform.rect == .full)
+        #expect(pipTR[1].isVisible)
+        #expect(pipTR[1].transform.rect == .pipTopRight)
+        #expect(pipTR[1].transform.cornerRadius == 24)
+        #expect(pipTR[1].transform.dropShadow)
+
+        // 4. Split Horizontal
+        var split = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .splitHorizontal, to: &split)
+        #expect(split[0].transform.rect == .splitLeft)
+        #expect(split[1].transform.rect == .splitRight)
+        #expect(split[0].isVisible && split[1].isVisible)
+
+        // 5. Presenter Bubble
+        var bubble = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .presenterBubble, to: &bubble)
+        #expect(bubble[0].transform.rect == .full)
+        #expect(bubble[1].isVisible)
+        #expect(bubble[1].transform.cornerRadius == 180)
+        #expect(bubble[1].transform.borderWidth == 5)
+        #expect(bubble[1].transform.borderColor == .accent)
+        #expect(bubble[1].transform.dropShadow)
+
+        // 6. Quad Grid
+        var quad = makeFourLayers()
+        LayoutTemplateEngine.apply(template: .quadGrid, to: &quad)
+        #expect(quad[0].transform.rect == NormalizedRect(x: 0.0, y: 0.0, width: 0.5, height: 0.5))
+        #expect(quad[1].transform.rect == NormalizedRect(x: 0.5, y: 0.0, width: 0.5, height: 0.5))
+        #expect(quad[2].transform.rect == NormalizedRect(x: 0.0, y: 0.5, width: 0.5, height: 0.5))
+        #expect(quad[3].transform.rect == NormalizedRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5))
+        let allQuadVisible = quad.allSatisfy(\.isVisible)
+        #expect(allQuadVisible)
+
+        #expect(LayoutTemplate.allCases.count == 6)
+    }
+
+    // MARK: - 3. SharedFrameBridge Read/Write Pixel-for-Pixel Round-Trip
+
+    @Test func testSharedFrameBridgeReadWriteRoundTrip() throws {
+        let bridgeURL = URL(fileURLWithPath: "/tmp/prismcam_test_bridge_\(UUID().uuidString).shm")
+        defer { try? FileManager.default.removeItem(at: bridgeURL) }
+
+        let writer = SharedFrameBridge(fileURL: bridgeURL)
+        let reader = SharedFrameBridge(fileURL: bridgeURL)
+        defer {
+            reader.close()
+            writer.close()
+        }
+
+        #expect(writer.openForWriting())
+        #expect(reader.openForReading())
+
+        let width = 64
+        let height = 48
+        let frame1 = try makeBGRAPixelBuffer(width: width, height: height) { x, y in
+            let b = UInt8((x * 3 + y) & 0xFF)
+            let g = UInt8((y * 5 + 17) & 0xFF)
+            let r = UInt8((x * 7 + y * 2) & 0xFF)
+            return (b, g, r, 0xFF)
+        }
+
+        #expect(writer.writeFrame(frame1, fps: 60))
+
+        var lastSeq: UInt64 = 0
+        let read1 = try #require(reader.readLatestFrame(lastSequence: &lastSeq))
+        #expect(lastSeq == 1)
+        #expect(CVPixelBufferGetWidth(read1) == width)
+        #expect(CVPixelBufferGetHeight(read1) == height)
+        assertBGRAPixelBuffersEqual(frame1, read1)
+
+        // Reading again without a new frame should return nil and leave sequence unchanged
+        #expect(reader.readLatestFrame(lastSequence: &lastSeq) == nil)
+        #expect(lastSeq == 1)
+
+        // Write a second frame (exercises double-buffered ping-pong slot switch)
+        let frame2 = try makeBGRAPixelBuffer(width: width, height: height) { x, y in
+            (UInt8(0xEE ^ (x & 0xFF)), UInt8(0x44), UInt8(0xAA ^ (y & 0xFF)), 0xFF)
+        }
+        #expect(writer.writeFrame(frame2, fps: 30))
+
+        let read2 = try #require(reader.readLatestFrame(lastSequence: &lastSeq))
+        #expect(lastSeq == 2)
+        assertBGRAPixelBuffersEqual(frame2, read2)
+    }
+
+    // MARK: - 4. Chroma Key (Metal + 3D ColorCube Fallback)
+
+    @Test func testChromaKeyRemovesGreenPreservesForeground() throws {
+        let ciContext = makeTestCIContext()
+        let width = 128
+        let height = 64
+        let inputImage = try makeSplitGreenMagentaCIImage(width: width, height: height)
+
+        let config = ChromaKeyConfig(
+            enabled: true,
+            keyColor: RGBA(r: 0.0, g: 0.82, b: 0.18, a: 1.0),
+            similarity: 0.30,
+            smoothness: 0.10,
+            spillSuppression: 0.60,
+            edgeChoke: 0.0
+        )
+
+        let processor = ChromaKeyProcessor(device: Self.isMetalRenderingAvailable ? MTLCreateSystemDefaultDevice() : nil)
+        if Self.isMetalRenderingAvailable {
+            #expect(processor.isMetalComputeAvailable)
+        }
+
+        // 1. Primary path (Apple Silicon Metal compute shader when available)
+        let metalOut = processor.apply(to: inputImage, config: config)
+        let metalRGBA = renderToRGBA8(metalOut, width: width, height: height, context: ciContext)
+        let metalGreenAlpha = sampleNormalizedAlpha(from: metalRGBA, width: width, x: 32, y: 32)
+        let metalMagentaAlpha = sampleNormalizedAlpha(from: metalRGBA, width: width, x: 96, y: 32)
+        #expect(metalGreenAlpha < 0.1)
+        #expect(metalMagentaAlpha > 0.9)
+
+        // 2. Pure CoreImage 64x64x64 CIColorCubeWithColorSpace fallback path
+        let cubeOut = processor.applyColorCubeFallback(to: inputImage, config: config)
+        let cubeRGBA = renderToRGBA8(cubeOut, width: width, height: height, context: ciContext)
+        let cubeGreenAlpha = sampleNormalizedAlpha(from: cubeRGBA, width: width, x: 32, y: 32)
+        let cubeMagentaAlpha = sampleNormalizedAlpha(from: cubeRGBA, width: width, x: 96, y: 32)
+        #expect(cubeGreenAlpha < 0.1)
+        #expect(cubeMagentaAlpha > 0.9)
+
+        // 3. Disabled config preserves green background unchanged
+        var disabled = config
+        disabled.enabled = false
+        let passthrough = processor.apply(to: inputImage, config: disabled)
+        let passthroughRGBA = renderToRGBA8(passthrough, width: width, height: height, context: ciContext)
+        #expect(sampleNormalizedAlpha(from: passthroughRGBA, width: width, x: 32, y: 32) > 0.95)
+    }
+
+    // MARK: - 5. Color Presets (All 11) & Manual Adjustments Preserve Extent
+
+    @Test func testColorPresetsAndAdjustmentsPreserveExtent() {
+        let ciContext = makeTestCIContext()
+        let size = CGSize(width: 160, height: 90)
+        let rect = CGRect(origin: .zero, size: size)
+        let base = CIImage(color: CIColor(red: 0.45, green: 0.55, blue: 0.65, alpha: 1.0)).cropped(to: rect)
+        let processor = ColorAndEffectsProcessor()
+
+        #expect(VideoFilterPreset.allCases.count == 11)
+        #expect(ColorAdjustment().isIdentity)
+
+        for preset in VideoFilterPreset.allCases {
+            let cfg = ColorAdjustment(filterPreset: preset)
+            let out = processor.apply(to: base, config: cfg)
+            #expect(out.extent == rect)
+            let cg = ciContext.createCGImage(out, from: rect)
+            #expect(cg != nil)
+        }
+
+        // Combined manual sliders + preset
+        let gradedConfig = ColorAdjustment(
+            brightness: 0.15,
+            contrast: 1.25,
+            saturation: 1.35,
+            gamma: 1.2,
+            exposure: 0.4,
+            temperature: 0.4,
+            tint: -0.25,
+            sharpness: 0.9,
+            vignette: 0.8,
+            filterPreset: .warmCinema
+        )
+        #expect(!gradedConfig.isIdentity)
+
+        let graded = processor.apply(to: base, config: gradedConfig)
+        #expect(graded.extent == rect)
+
+        let originalPixels = renderToRGBA8(base, width: 160, height: 90, context: ciContext)
+        let gradedPixels = renderToRGBA8(graded, width: 160, height: 90, context: ciContext)
+        #expect(originalPixels != gradedPixels)
+    }
+
+    // MARK: - 6. Virtual Background (.off, .solidColor & All 5 Studio Backdrops)
+
+    @Test func testVirtualBackgroundOffAndStudioBackdrops() {
+        let ciContext = makeTestCIContext()
+        let size = CGSize(width: 160, height: 90)
+        let rect = CGRect(origin: .zero, size: size)
+        let input = CIImage(color: CIColor(red: 0.3, green: 0.4, blue: 0.5, alpha: 1.0)).cropped(to: rect)
+        let processor = VirtualBackgroundProcessor(ciContext: ciContext)
+
+        // .off returns unchanged image
+        let offOut = processor.apply(to: input, config: VirtualBackgroundConfig(mode: .off))
+        #expect(offOut.extent == rect)
+
+        // All 5 procedural built-in studio backdrops render cleanly & hit cache
+        #expect(BuiltInBackdropStyle.allCases.count == 5)
+        for style in BuiltInBackdropStyle.allCases {
+            let backdrop = processor.studioBackdrop(style: style, size: size)
+            #expect(backdrop.extent == rect)
+            #expect(ciContext.createCGImage(backdrop, from: rect) != nil)
+            let cached = processor.studioBackdrop(style: style, size: size)
+            #expect(cached.extent == rect)
+        }
+
+        // .solidColor mode executes gracefully (even without a human subject) and preserves extent
+        let solidCfg = VirtualBackgroundConfig(
+            mode: .solidColor,
+            quality: .fast,
+            edgeFeather: 1.0,
+            temporalSmoothing: 0.25,
+            replacementColor: .blue
+        )
+        let solidOut = processor.apply(to: input, config: solidCfg)
+        #expect(solidOut.extent == rect)
+        #expect(ciContext.createCGImage(solidOut, from: rect) != nil)
+
+        processor.resetState()
+    }
+
+    // MARK: - 7. StudioCompositor Multi-Layer & All 7 Transitions
+
+    @Test func testStudioCompositorMultiLayerAndAllTransitions() throws {
+        let compositor = StudioCompositor(device: Self.isMetalRenderingAvailable ? MTLCreateSystemDefaultDevice() : nil)
+        let canvasSize = CGSize(width: 320, height: 180)
+        let canvasRect = CGRect(origin: .zero, size: canvasSize)
+
+        let redSrc = VideoSourceConfig(name: "Red Feed", kind: .solidColor, primaryColor: .red, useGradient: false)
+        let blueSrc = VideoSourceConfig(name: "Blue Feed", kind: .solidColor, primaryColor: .blue, useGradient: false)
+        let greenSrc = VideoSourceConfig(name: "Global PiP", kind: .solidColor, primaryColor: .green, useGradient: false)
+
+        let redCI = CIImage(color: RGBA.red.ciColor).cropped(to: canvasRect)
+        let blueCI = CIImage(color: RGBA.blue.ciColor).cropped(to: canvasRect)
+        let greenCI = CIImage(color: RGBA.green.ciColor).cropped(to: canvasRect)
+
+        let sources: [UUID: (VideoSourceConfig, CIImage)] = [
+            redSrc.id: (redSrc, redCI),
+            blueSrc.id: (blueSrc, blueCI),
+            greenSrc.id: (greenSrc, greenCI)
+        ]
+        let lookup: (UUID) -> (VideoSourceConfig?, CIImage?) = { id in
+            guard let pair = sources[id] else { return (nil, nil) }
+            return (pair.0, pair.1)
+        }
+
+        let presetA = ScenePreset(
+            name: "Preset A",
+            layers: [SceneLayer(name: "Main Red", sourceID: redSrc.id)]
+        )
+        let presetB = ScenePreset(
+            name: "Preset B",
+            layers: [SceneLayer(name: "Main Blue", sourceID: blueSrc.id)]
+        )
+        let globalLayer = SceneLayer(
+            name: "Global Green PiP",
+            sourceID: greenSrc.id,
+            isGlobal: true,
+            transform: LayerTransform(rect: .pipTopRight, cornerRadius: 8, borderWidth: 2, dropShadow: true)
+        )
+
+        let composedA = compositor.composePreset(
+            presetA,
+            globalLayers: [globalLayer],
+            sourceLookup: lookup,
+            whiteboardStrokes: [:],
+            canvasSize: canvasSize,
+            elapsedTime: 0.5
+        )
+        #expect(composedA.extent == canvasRect)
+
+        let pbA = try #require(compositor.renderToPixelBuffer(composedA, size: canvasSize))
+        #expect(CVPixelBufferGetWidth(pbA) == 320)
+        #expect(CVPixelBufferGetHeight(pbA) == 180)
+        #expect(CVPixelBufferGetPixelFormatType(pbA) == kCVPixelFormatType_32BGRA)
+
+        // Verify main left pixel is red-dominant and top-right global PiP pixel is green-dominant
+        let mainPixel = sampleBGRAPixel(from: pbA, x: 40, y: 90)
+        #expect(Int(mainPixel.r) > Int(mainPixel.g) + 80)
+
+        let pipPixel = sampleBGRAPixel(from: pbA, x: 265, y: 35)
+        #expect(Int(pipPixel.g) > Int(pipPixel.r) + 80)
+
+        // Compose preset B without global layer for clean transition verification
+        let frameFrom = compositor.composePreset(presetA, globalLayers: [], sourceLookup: lookup, whiteboardStrokes: [:], canvasSize: canvasSize, elapsedTime: 0)
+        let frameTo = compositor.composePreset(presetB, globalLayers: [], sourceLookup: lookup, whiteboardStrokes: [:], canvasSize: canvasSize, elapsedTime: 0)
+
+        #expect(TransitionKind.allCases.count == 7)
+        for kind in TransitionKind.allCases {
+            for progress in [0.0, 0.5, 1.0] {
+                let blended = compositor.applyTransition(
+                    from: frameFrom,
+                    to: frameTo,
+                    kind: kind,
+                    progress: progress,
+                    canvasSize: canvasSize
+                )
+                #expect(blended.extent == canvasRect)
+                if progress == 0.5 {
+                    let pb = try #require(compositor.renderToPixelBuffer(blended, size: canvasSize))
+                    if kind == .dipToBlack {
+                        let mid = sampleBGRAPixel(from: pb, x: 160, y: 90)
+                        #expect(Int(mid.r) + Int(mid.g) + Int(mid.b) < 30)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 8. Overlays (Lower Thirds, Marquee Ticker, Clocks, Watermark) & Whiteboard
+
+    @Test func testOverlaysLowerThirdsTickersClockWatermarkAndWhiteboard() throws {
+        let ciContext = makeTestCIContext()
+        let renderer = OverlayAndWhiteboardRenderer()
+        let size = CGSize(width: 640, height: 360)
+        let rect = CGRect(origin: .zero, size: size)
+
+        // Disabled overlay stack (including disabled watermark with fallback text) stays clean (nil)
+        var emptyStack = OverlayStack()
+        emptyStack.watermark = WatermarkConfig(enabled: false, textFallback: "SHOULD NOT RENDER")
+        #expect(renderer.renderOverlays(emptyStack, size: size, elapsedTime: 0.0) == nil)
+
+        // 1. All 6 Lower Third styles
+        #expect(LowerThirdStyle.allCases.count == 6)
+        for style in LowerThirdStyle.allCases {
+            renderer.resetState()
+            var stack = OverlayStack()
+            stack.lowerThird = LowerThirdConfig(
+                enabled: true,
+                title: "Alex Rivera",
+                subtitle: "PrismCam Studio Live",
+                style: style
+            )
+            let img = try #require(renderer.renderOverlays(stack, size: size, elapsedTime: 1.0))
+            #expect(img.extent == rect)
+            let bytes = renderToRGBA8(img, width: 640, height: 360, context: ciContext)
+            #expect(countNonTransparentPixels(in: bytes) > 200)
+        }
+
+        // 2. Scrolling marquee ticker moves over time
+        renderer.resetState()
+        var tickerStack = OverlayStack()
+        tickerStack.textItems = [
+            TextOverlayItem(
+                enabled: true,
+                text: "BREAKING STUDIO NEWS TICKER",
+                fontSize: 32,
+                position: NormalizedPoint(x: 0.0, y: 0.5),
+                isScrollingTicker: true,
+                scrollSpeed: 180
+            )
+        ]
+        let tickerT0 = try #require(renderer.renderOverlays(tickerStack, size: size, elapsedTime: 0.0))
+        let tickerT1 = try #require(renderer.renderOverlays(tickerStack, size: size, elapsedTime: 1.5))
+        let bytesT0 = renderToRGBA8(tickerT0, width: 640, height: 360, context: ciContext)
+        let bytesT1 = renderToRGBA8(tickerT1, width: 640, height: 360, context: ciContext)
+        #expect(countNonTransparentPixels(in: bytesT0) > 100)
+        #expect(bytesT0 != bytesT1)
+
+        // 3. All 4 Clock modes
+        #expect(ClockOverlayMode.allCases.count == 4)
+        for mode in ClockOverlayMode.allCases {
+            renderer.resetState()
+            var clockStack = OverlayStack()
+            clockStack.clock = ClockOverlayConfig(
+                enabled: true,
+                mode: mode,
+                countdownRemainingSeconds: 125,
+                stopwatchElapsedSeconds: 42
+            )
+            let img = try #require(renderer.renderOverlays(clockStack, size: size, elapsedTime: 0.0))
+            #expect(countNonTransparentPixels(in: renderToRGBA8(img, width: 640, height: 360, context: ciContext)) > 50)
+        }
+
+        // 4. Watermark enabled vs disabled
+        renderer.resetState()
+        var wmEnabled = OverlayStack()
+        wmEnabled.watermark = WatermarkConfig(enabled: true, textFallback: "PRISMCAM", opacity: 0.9)
+        #expect(renderer.renderOverlays(wmEnabled, size: size, elapsedTime: 0) != nil)
+
+        renderer.resetState()
+        var wmDisabled = OverlayStack()
+        wmDisabled.watermark = WatermarkConfig(enabled: false, textFallback: "PRISMCAM", opacity: 0.9)
+        #expect(renderer.renderOverlays(wmDisabled, size: size, elapsedTime: 0) == nil)
+
+        // 5. All 5 Whiteboard styles + all 7 Drawing tools
+        #expect(WhiteboardBackgroundStyle.allCases.count == 5)
+        #expect(DrawingToolKind.allCases.count == 7)
+
+        let allToolStrokes: [DrawingStroke] = DrawingToolKind.allCases.enumerated().map { idx, tool in
+            let yOffset = 0.12 + Double(idx) * 0.11
+            return DrawingStroke(
+                tool: tool,
+                color: tool == .highlighter ? .amber : .blue,
+                lineWidth: 10,
+                points: [
+                    NormalizedPoint(x: 0.15, y: yOffset),
+                    NormalizedPoint(x: 0.45, y: yOffset + 0.04),
+                    NormalizedPoint(x: 0.75, y: yOffset)
+                ]
+            )
+        }
+
+        for style in WhiteboardBackgroundStyle.allCases {
+            let wb = renderer.renderWhiteboard(style: style, strokes: allToolStrokes, size: size)
+            #expect(wb.extent == rect)
+            #expect(ciContext.createCGImage(wb, from: rect) != nil)
+        }
+
+        // Transparent whiteboard starts clear, pen draws ink, eraser clears it
+        let emptyTransparent = renderer.renderWhiteboard(style: .transparent, strokes: [], size: size)
+        #expect(countNonTransparentPixels(in: renderToRGBA8(emptyTransparent, width: 640, height: 360, context: ciContext)) == 0)
+
+        let penStroke = DrawingStroke(
+            tool: .pen,
+            color: .red,
+            lineWidth: 20,
+            points: [NormalizedPoint(x: 0.3, y: 0.5), NormalizedPoint(x: 0.7, y: 0.5)]
+        )
+        let withPen = renderer.renderWhiteboard(style: .transparent, strokes: [penStroke], size: size)
+        let penPixels = countNonTransparentPixels(in: renderToRGBA8(withPen, width: 640, height: 360, context: ciContext))
+        #expect(penPixels > 200)
+
+        let eraserStroke = DrawingStroke(
+            tool: .eraser,
+            color: .black,
+            lineWidth: 30,
+            points: [NormalizedPoint(x: 0.3, y: 0.5), NormalizedPoint(x: 0.7, y: 0.5)]
+        )
+        let afterErase = renderer.renderWhiteboard(style: .transparent, strokes: [penStroke, eraserStroke], size: size)
+        let erasedPixels = countNonTransparentPixels(in: renderToRGBA8(afterErase, width: 640, height: 360, context: ciContext))
+        #expect(erasedPixels < penPixels / 4)
+    }
+
+    // MARK: - 9. Motion Detector (Static vs Moving & Cooldown)
+
+    @Test func testMotionDetectorStaticVsMovingAndCooldown() {
+        let detector = MotionDetector(ciContext: makeTestCIContext())
+        let rect = CGRect(x: 0, y: 0, width: 128, height: 72)
+        let darkFrame = CIImage(color: CIColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1.0)).cropped(to: rect)
+        let brightFrame = CIImage(color: CIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1.0)).cropped(to: rect)
+
+        let config = MotionDetectionConfig(
+            enabled: true,
+            sensitivity: 0.75,
+            thresholdPercent: 10.0,
+            cooldownSeconds: 5.0
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // Frame 0: initial baseline
+        let r0 = detector.analyze(image: darkFrame, config: config, now: t0)
+        #expect(abs(r0.intensityPercent - 0.0) < 0.001)
+        #expect(!r0.shouldTrigger)
+
+        // Frame 1: static (identical frame)
+        let r1 = detector.analyze(image: darkFrame, config: config, now: t0.addingTimeInterval(1.0))
+        #expect(r1.intensityPercent < 0.5)
+        #expect(!r1.shouldTrigger)
+
+        // Frame 2: full-frame brightness jump -> triggers
+        let r2 = detector.analyze(image: brightFrame, config: config, now: t0.addingTimeInterval(2.0))
+        #expect(r2.intensityPercent > 90.0)
+        #expect(r2.shouldTrigger)
+
+        // Frame 3: huge motion only 2s later (< 5s cooldown) -> suppressed
+        let r3 = detector.analyze(image: darkFrame, config: config, now: t0.addingTimeInterval(4.0))
+        #expect(r3.intensityPercent > 90.0)
+        #expect(!r3.shouldTrigger)
+
+        // Frame 4: huge motion 6s after last trigger (>= 5s cooldown) -> triggers again
+        let r4 = detector.analyze(image: brightFrame, config: config, now: t0.addingTimeInterval(8.0))
+        #expect(r4.intensityPercent > 90.0)
+        #expect(r4.shouldTrigger)
+
+        #expect(detector.history.count == 5)
+
+        // Disabled config returns 0 / false
+        var disabled = config
+        disabled.enabled = false
+        let rDisabled = detector.analyze(image: darkFrame, config: disabled, now: t0.addingTimeInterval(20.0))
+        #expect(rDisabled.intensityPercent == 0.0)
+        #expect(!rDisabled.shouldTrigger)
+    }
+
+    // MARK: - 10. Audio Mixer Gain, Solo, Mute, Noise Gate & Chime Synthesis
+
+    @Test func testAudioMixerGainSoloMuteNoiseGateAndChimeSynthesis() throws {
+        let ch1 = AudioChannelConfig(name: "Mic 1", kind: .microphone, volume: 1.25, isMuted: false, isSolo: false)
+        let ch2 = AudioChannelConfig(name: "Desktop", kind: .systemAudio, volume: 0.75, isMuted: false, isSolo: false)
+        let chMuted = AudioChannelConfig(name: "Muted", kind: .mediaAudio, volume: 1.0, isMuted: true, isSolo: false)
+
+        // Basic volume & mute
+        let allNormal = [ch1, ch2, chMuted]
+        #expect(abs(AudioMixerEngine.effectiveGain(for: ch1, in: allNormal) - 1.25) < 0.001)
+        #expect(abs(AudioMixerEngine.effectiveGain(for: ch2, in: allNormal) - 0.75) < 0.001)
+        #expect(abs(AudioMixerEngine.effectiveGain(for: chMuted, in: allNormal) - 0.0) < 0.001)
+
+        // Solo isolates soloed channel
+        var soloedCh1 = ch1
+        soloedCh1.isSolo = true
+        let withSolo = [soloedCh1, ch2]
+        #expect(abs(AudioMixerEngine.effectiveGain(for: soloedCh1, in: withSolo) - 1.25) < 0.001)
+        #expect(abs(AudioMixerEngine.effectiveGain(for: ch2, in: withSolo) - 0.0) < 0.001)
+
+        // Master volume & master mute
+        #expect(abs(AudioMixerEngine.effectiveGain(for: ch1, in: allNormal, masterVolume: 0.5, masterMuted: false) - 0.625) < 0.001)
+        #expect(abs(AudioMixerEngine.effectiveGain(for: ch1, in: allNormal, masterVolume: 1.0, masterMuted: true) - 0.0) < 0.001)
+
+        // Noise gate: quiet signal (-60 dB) gated at -30 dB, loud signal (-6 dB) preserved, -80 dB bypassed
+        let quietBuffer = try makeSinePCMBuffer(amplitude: 0.001, frames: 1024)
+        AudioMixerEngine.applyNoiseGate(quietBuffer, thresholdDB: -30.0)
+        let gatedQuietMeter = AudioMixerEngine.computeMeters(channelID: ch1.id, buffer: quietBuffer)
+        #expect(gatedQuietMeter.peakDB <= -59.0)
+
+        let bypassedQuiet = try makeSinePCMBuffer(amplitude: 0.001, frames: 1024)
+        AudioMixerEngine.applyNoiseGate(bypassedQuiet, thresholdDB: -80.0)
+        #expect(abs(bypassedQuiet.floatChannelData![0][10]) > 0.0001)
+
+        let loudBuffer = try makeSinePCMBuffer(amplitude: 0.5, frames: 1024)
+        AudioMixerEngine.applyNoiseGate(loudBuffer, thresholdDB: -30.0)
+        let loudMeter = AudioMixerEngine.computeMeters(channelID: ch1.id, buffer: loudBuffer)
+        #expect(loudMeter.peakDB > -10.0)
+
+        // Peak limiter keeps overdriven buffer under ceiling
+        let hotBuffer = try makeSinePCMBuffer(amplitude: 2.0, frames: 1024)
+        AudioMixerEngine.applyPeakLimiter(hotBuffer, ceiling: 0.98)
+        let limitedMeter = AudioMixerEngine.computeMeters(channelID: AudioMixerEngine.masterChannelID, buffer: hotBuffer)
+        #expect(limitedMeter.peakDB <= 0.0)
+        for i in 0..<Int(hotBuffer.frameLength) {
+            #expect(abs(hotBuffer.floatChannelData![0][i]) <= 0.981)
+        }
+
+        // Chime synthesis
+        let chime = try #require(AudioMixerEngine.synthesizeChimeBuffer(frequency: 523.25, duration: 0.5, sampleRate: 48_000))
+        #expect(chime.format.channelCount == 2)
+        #expect(chime.format.sampleRate == 48_000)
+        #expect(chime.frameLength == 24_000)
+        #expect(abs(chime.floatChannelData![0][0]) < 0.01)
+        let chimeMeter = AudioMixerEngine.computeMeters(channelID: UUID(), buffer: chime)
+        #expect(chimeMeter.normalized > 0.35)
+    }
+
+    // MARK: - 11. RTMPMultiStreamer Single & Tee Arguments + Stats Parser
+
+    @Test func testRTMPMultiStreamerSingleAndTeeArgumentsAndStatsParser() {
+        let yt = RTMPDestination(
+            name: "YouTube",
+            platform: .youtube,
+            serverURL: "rtmp://a.rtmp.youtube.com/live2",
+            streamKey: "yt-key-123",
+            enabled: true,
+            videoBitrateKbps: 6000,
+            audioBitrateKbps: 160
+        )
+        let twitch = RTMPDestination(
+            name: "Twitch",
+            platform: .twitch,
+            serverURL: "rtmp://live.twitch.tv/app",
+            streamKey: "tw-key-456",
+            enabled: true,
+            videoBitrateKbps: 8000,
+            audioBitrateKbps: 192
+        )
+        let disabledKick = RTMPDestination(
+            name: "Kick",
+            platform: .kick,
+            streamKey: "kick-disabled",
+            enabled: false
+        )
+
+        // Single destination -> -f flv (no tee)
+        let singleArgs = RTMPMultiStreamer.buildFFmpegArguments(width: 1920, height: 1080, fps: 30, destinations: [yt])
+        #expect(singleArgs.contains("h264_videotoolbox"))
+        #expect(singleArgs.contains("1920x1080"))
+        #expect(singleArgs.contains("flv"))
+        #expect(!singleArgs.contains("tee"))
+        #expect(singleArgs.last == "rtmp://a.rtmp.youtube.com/live2/yt-key-123")
+
+        // Multiple destinations -> -f tee with onfail=ignore & excludes disabled destination
+        let teeArgs = RTMPMultiStreamer.buildFFmpegArguments(width: 1920, height: 1080, fps: 60, destinations: [yt, twitch, disabledKick])
+        #expect(teeArgs.contains("tee"))
+        #expect(teeArgs.contains("+global_header"))
+        #expect(teeArgs.contains("8000k"))
+        let teeSpec = teeArgs.last ?? ""
+        #expect(teeSpec.contains("[f=flv:onfail=ignore:flvflags=no_duration_filesize]rtmp://a.rtmp.youtube.com/live2/yt-key-123"))
+        #expect(teeSpec.contains("[f=flv:onfail=ignore:flvflags=no_duration_filesize]rtmp://live.twitch.tv/app/tw-key-456"))
+        #expect(teeSpec.contains("|"))
+        #expect(!teeSpec.contains("kick-disabled"))
+
+        // Empty when no enabled destinations
+        #expect(RTMPMultiStreamer.buildFFmpegArguments(width: 1280, height: 720, fps: 30, destinations: [disabledKick]).isEmpty)
+
+        // Stats parser: bitrate & uptime
+        let progressLine = "frame=  180 fps= 30 q=-0.0 size= 2560KiB time=00:01:06.50 bitrate=3495.3kbits/s speed=1.00x"
+        let parsed = RTMPMultiStreamer.parseFFmpegStatsLine(progressLine)
+        #expect(abs((parsed.bitrateKbps ?? -1) - 3495.3) < 0.05)
+        #expect(abs((parsed.uptimeSeconds ?? -1) - 66.5) < 0.05)
+        #expect(parsed.errorMessage == nil)
+
+        // Stats parser: connection error
+        let errLine = "rtmp://a.rtmp.youtube.com/live2/key: Connection refused"
+        let parsedErr = RTMPMultiStreamer.parseFFmpegStatsLine(errLine)
+        #expect(parsedErr.errorMessage != nil)
+        #expect(parsedErr.errorMessage?.contains("Connection refused") == true)
+    }
+
+    // MARK: - 12. Mobile Companion QR Code & IPv4 Resolution
+
+    @Test func testMobileCompanionQRCodeAndIPv4() throws {
+        let ip = MobileCompanionServer.resolveLocalIPv4Address()
+        let octets = ip.split(separator: ".")
+        #expect(octets.count == 4)
+        for octet in octets {
+            let val = try #require(Int(octet))
+            #expect((0...255).contains(val))
+        }
+
+        let server = MobileCompanionServer(config: VideoSourceConfig(name: "iPhone", kind: .mobileCompanion, mobilePort: 8765))
+        #expect(server.companionURL == "http://\(ip):8765/?token=\(server.pairingToken)")
+
+        let qrImage = try #require(MobileCompanionServer.generateQRCode(for: server.companionURL))
+        #expect(qrImage.width >= 100)
+        #expect(qrImage.height >= 100)
+
+        #expect(MobileCompanionServer.generateQRCode(for: "") == nil)
+    }
+
+    // MARK: - 13. IP Camera Credential Injection
+
+    @Test func testIPCameraCredentialInjection() {
+        let injected = IPCameraAndNetworkProvider.injectCredentials(
+            into: "rtsp://192.168.1.100:554/stream1",
+            username: "admin",
+            password: "secret"
+        )
+        #expect(injected == "rtsp://admin:secret@192.168.1.100:554/stream1")
+
+        let existing = IPCameraAndNetworkProvider.injectCredentials(
+            into: "rtsp://camuser:campass@192.168.1.100:554/stream1",
+            username: "other",
+            password: "ignored"
+        )
+        #expect(existing == "rtsp://camuser:campass@192.168.1.100:554/stream1")
+
+        let untouched = IPCameraAndNetworkProvider.injectCredentials(
+            into: "http://10.0.0.5/live.mjpg",
+            username: nil,
+            password: "ignored"
+        )
+        #expect(untouched == "http://10.0.0.5/live.mjpg")
+
+        let userOnly = IPCameraAndNetworkProvider.injectCredentials(
+            into: "rtsp://192.168.1.100:554/h264",
+            username: "viewer",
+            password: nil
+        )
+        #expect(userOnly == "rtsp://viewer@192.168.1.100:554/h264")
+    }
+
+    // MARK: - 14. Solid Color, Gradient & SMPTE Pattern Providers
+
+    @Test func testSolidAndSMPTEPatternProviders() throws {
+        let ciContext = makeTestCIContext()
+        let expectedExtent = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        // Solid color
+        var solidCfg = VideoSourceConfig(
+            name: "Solid Red",
+            kind: .solidColor,
+            primaryColor: .red,
+            secondaryColor: .blue,
+            useGradient: false
+        )
+        let solidProvider = SolidAndTestPatternProvider(config: solidCfg)
+        solidProvider.start()
+        #expect(solidProvider.isRunning)
+        let solidImg = try #require(solidProvider.latestImage())
+        #expect(solidImg.extent == expectedExtent)
+
+        // Gradient update
+        solidCfg.useGradient = true
+        solidProvider.updateConfig(solidCfg)
+        let gradImg = try #require(solidProvider.latestImage())
+        #expect(gradImg.extent == expectedExtent)
+        let gradSmall = renderToRGBA8(
+            gradImg.transformed(by: CGAffineTransform(scaleX: 64.0 / 1920.0, y: 36.0 / 1080.0)),
+            width: 64,
+            height: 36,
+            context: ciContext
+        )
+        let topLeftOffset = 0
+        let bottomRightOffset = ((35 * 64) + 63) * 4
+        #expect(Array(gradSmall[topLeftOffset..<(topLeftOffset + 3)]) != Array(gradSmall[bottomRightOffset..<(bottomRightOffset + 3)]))
+        solidProvider.stop()
+        #expect(!solidProvider.isRunning)
+
+        // SMPTE color bars pattern
+        let smpteCfg = VideoSourceConfig(name: "SMPTE", kind: .testPattern)
+        let smpteProvider = SolidAndTestPatternProvider(config: smpteCfg)
+        smpteProvider.start()
+        #expect(smpteProvider.isRunning)
+        let smpteImg = try #require(smpteProvider.latestImage())
+        #expect(smpteImg.extent == expectedExtent)
+        #expect(ciContext.createCGImage(smpteImg, from: expectedExtent) != nil)
+        smpteProvider.stop()
+        #expect(!smpteProvider.isRunning)
+    }
+
+    // MARK: - 15. SnapshotManager Writes Valid PNG & JPEG
+
+    @Test func testSnapshotManagerWritesPNGAndJPEG() throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_test_snaps_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cgImage = try makeTestCGImage(width: 128, height: 72)
+
+        // PNG
+        let pngURL = try SnapshotManager.saveSnapshot(cgImage: cgImage, directory: tempDir, format: "png")
+        #expect(pngURL.pathExtension.lowercased() == "png")
+        let pngData = try Data(contentsOf: pngURL)
+        #expect(pngData.count > 100)
+        #expect(Array(pngData.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
+        let pngSource = CGImageSourceCreateWithURL(pngURL as CFURL, nil)
+        let pngDecoded = pngSource.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(pngDecoded?.width == 128)
+        #expect(pngDecoded?.height == 72)
+
+        // JPEG
+        let jpgURL = try SnapshotManager.saveSnapshot(cgImage: cgImage, directory: tempDir, format: "jpg")
+        #expect(jpgURL.pathExtension.lowercased() == "jpg")
+        let jpgData = try Data(contentsOf: jpgURL)
+        #expect(jpgData.count > 100)
+        #expect(Array(jpgData.prefix(2)) == [0xFF, 0xD8])
+        let jpgSource = CGImageSourceCreateWithURL(jpgURL as CFURL, nil)
+        let jpgDecoded = jpgSource.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(jpgDecoded?.width == 128)
+        #expect(jpgDecoded?.height == 72)
+
+        // Invalid format throws
+        #expect(throws: (any Error).self) {
+            try SnapshotManager.saveSnapshot(cgImage: cgImage, directory: tempDir, format: "bmp")
+        }
+    }
+
+    // MARK: - 16. VideoRecorder Writes Real Finalized MP4 File
+
+    @Test func testVideoRecorderWritesRealMP4File() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_test_rec_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let config = RecordingConfig(
+            outputDirectory: tempDir.path,
+            codec: .h264,
+            videoBitrateKbps: 4000,
+            audioBitrateKbps: 128,
+            fileFormat: "mp4"
+        )
+
+        let recorder = VideoRecorder()
+        let expectedURL = try recorder.startRecording(config: config, resolution: .hd720, fps: 30)
+        #expect(recorder.isRecording)
+        #expect(expectedURL.pathExtension.lowercased() == "mp4")
+
+        for i in 0..<10 {
+            let pb = try makeBGRAPixelBuffer(width: 1280, height: 720) { x, y in
+                let b = UInt8((i * 25 + x / 8) & 0xFF)
+                let g = UInt8((y / 4) & 0xFF)
+                let r = UInt8((255 - i * 20) & 0xFF)
+                return (b, g, r, 0xFF)
+            }
+            let pts = CMTime(value: CMTimeValue(i), timescale: 30)
+            recorder.appendVideoFrame(pb, presentationTime: pts)
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let finalizedURL = await recorder.stopRecording()
+        #expect(!recorder.isRecording)
+        let outputURL = try #require(finalizedURL)
+
+        #expect(FileManager.default.fileExists(atPath: outputURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        #expect(fileSize > 1024)
+
+        let asset = AVURLAsset(url: outputURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(videoTracks.count == 1)
+    }
+
+    // MARK: - 17. CoreMediaIO Standby Pixel Buffer & Formats
+
+    @Test func testCoreMediaIOStandbyPixelBufferGeneration() throws {
+        let pb = try #require(PrismCamProviderSource.makeStandbyPixelBuffer(width: 640, height: 360, fps: 30))
+        #expect(CVPixelBufferGetWidth(pb) == 640)
+        #expect(CVPixelBufferGetHeight(pb) == 360)
+        #expect(CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA)
+
+        // Confirm buffer has rendered non-zero graphic content
+        let center = sampleBGRAPixel(from: pb, x: 320, y: 180)
+        #expect(Int(center.r) + Int(center.g) + Int(center.b) > 0)
+        #expect(center.a == 255)
+
+        // Invalid dimensions safely return nil
+        #expect(PrismCamProviderSource.makeStandbyPixelBuffer(width: 0, height: 360, fps: 30) == nil)
+        #expect(PrismCamProviderSource.makeStandbyPixelBuffer(width: 640, height: 0, fps: 30) == nil)
+
+        // Verify stream source exposes 1080p, 720p, and 4K BGRA formats
+        let streamSource = PrismCamStreamSource()
+        #expect(streamSource.formats.count == 3)
+        #expect(streamSource.activeDimensions.width == 1920)
+        #expect(streamSource.activeDimensions.height == 1080)
+    }
+
+    // MARK: - 18. LAN Broadcaster Lifecycle
+
+    @Test func testLANBroadcasterLifecycle() throws {
+        let ciContext = makeTestCIContext()
+        let broadcaster = LANBroadcaster(serviceName: "PrismCam Test LAN")
+        #expect(!broadcaster.isRunning)
+        #expect(broadcaster.broadcastURL == nil)
+        #expect(broadcaster.connectedClientCount == 0)
+
+        // Request an ephemeral OS-assigned port (0)
+        broadcaster.start(port: 0)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && broadcaster.activePort == nil && broadcaster.lastError == nil {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+
+        let boundPort = try #require(broadcaster.activePort)
+        #expect(boundPort > 0)
+        #expect(broadcaster.isRunning)
+        #expect(!broadcaster.isRemoteNetworkAllowed)
+        #expect(broadcaster.broadcastURL != nil)
+        #expect(broadcaster.broadcastURL?.contains("127.0.0.1:\(boundPort)/live.mjpg?token=\(broadcaster.accessToken)") == true)
+
+        let ci = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 36))
+        if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+            broadcaster.pushFrame(cgImage: cg)
+        }
+
+        broadcaster.stop()
+        #expect(!broadcaster.isRunning)
+        #expect(broadcaster.activePort == nil)
+        #expect(broadcaster.broadcastURL == nil)
+        #expect(broadcaster.connectedClientCount == 0)
+    }
+
+    // MARK: - 19. RTMP Live Audio FIFO Pipe Arguments
+
+    @Test func testRTMPLiveAudioPipeArguments() {
+        let yt = RTMPDestination(
+            name: "YouTube Live",
+            platform: .youtube,
+            serverURL: "rtmp://a.rtmp.youtube.com/live2",
+            streamKey: "live-audio-key",
+            enabled: true,
+            videoBitrateKbps: 6500,
+            audioBitrateKbps: 192
+        )
+        let twitch = RTMPDestination(
+            name: "Twitch Live",
+            platform: .twitch,
+            serverURL: "rtmp://live.twitch.tv/app",
+            streamKey: "tw-audio-key",
+            enabled: true,
+            videoBitrateKbps: 6000,
+            audioBitrateKbps: 160
+        )
+
+        let expectedAudioSlice = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "/tmp/test.fifo"]
+
+        func containsSubsequence(_ haystack: [String], _ needle: [String]) -> Bool {
+            guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+            for i in 0...(haystack.count - needle.count) {
+                if Array(haystack[i..<(i + needle.count)]) == needle {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Single destination with live FIFO audio pipe
+        let singleArgs = RTMPMultiStreamer.buildFFmpegArguments(
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            destinations: [yt],
+            audioInputPath: "/tmp/test.fifo"
+        )
+        #expect(containsSubsequence(singleArgs, expectedAudioSlice))
+        #expect(!singleArgs.contains(where: { $0.contains("anullsrc") }))
+        #expect(!singleArgs.contains("lavfi"))
+
+        // Multi-destination tee with live FIFO audio pipe
+        let teeArgs = RTMPMultiStreamer.buildFFmpegArguments(
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            destinations: [yt, twitch],
+            audioInputPath: "/tmp/test.fifo"
+        )
+        #expect(containsSubsequence(teeArgs, expectedAudioSlice))
+        #expect(!teeArgs.contains(where: { $0.contains("anullsrc") }))
+        #expect(teeArgs.contains("tee"))
+        #expect(teeArgs.contains("1:a"))
+
+        // Sanity contrast: nil audioInputPath falls back to anullsrc
+        let fallbackArgs = RTMPMultiStreamer.buildFFmpegArguments(
+            width: 1280,
+            height: 720,
+            fps: 30,
+            destinations: [yt],
+            audioInputPath: nil
+        )
+        #expect(fallbackArgs.contains(where: { $0.contains("anullsrc") }))
+    }
+
+    // MARK: - 20. Audio Output Device Discovery & Virtual Routing Safety
+
+    @Test func testAudioOutputDeviceDiscoveryAndVirtualRoutingSafety() {
+        let outputDevices = AudioMixerEngine.discoverOutputDevices()
+        for device in outputDevices {
+            #expect(!device.uid.isEmpty)
+            #expect(!device.name.isEmpty)
+            #expect(device.coreAudioDeviceID != 0)
+        }
+
+        let mixer = AudioMixerEngine()
+        defer { mixer.stop() }
+
+        // Configuring a nonexistent output UID must fail safely without throwing or crashing
+        mixer.configureVirtualAudioOutput(uid: "nonexistent-uid", enabled: true)
+        #expect(!mixer.isVirtualAudioRoutingEnabled)
+        #expect(mixer.virtualOutputDeviceUID == "nonexistent-uid")
+        #expect(mixer.lastError != nil)
+
+        // Clean disable resets routing state safely
+        mixer.configureVirtualAudioOutput(uid: nil, enabled: false)
+        #expect(!mixer.isVirtualAudioRoutingEnabled)
+        #expect(mixer.virtualOutputDeviceUID == nil)
+    }
+
+    // MARK: - 21. UVC Selector Metadata & USB Descriptor Parser
+
+    @Test func testUVCSelectorMetadataAndDescriptorParser() throws {
+        #expect(UVCControlID.allCases.count == 13)
+
+        for control in UVCControlID.allCases {
+            let meta = UVCController.uvcSelectorMetadata(for: control)
+            #expect(meta.unitID == 0x01 || meta.unitID == 0x02)
+            #expect(meta.selector > 0)
+            #expect([1, 2, 4, 8].contains(meta.byteLength))
+        }
+
+        // Verify key canonical Processing Unit (0x02) & Camera Terminal (0x01) selectors
+        let brightness = UVCController.uvcSelectorMetadata(for: .brightness)
+        #expect(brightness.unitID == 0x02 && brightness.selector == 0x02 && brightness.byteLength == 2 && brightness.isSigned)
+
+        let contrast = UVCController.uvcSelectorMetadata(for: .contrast)
+        #expect(contrast.unitID == 0x02 && contrast.selector == 0x03 && contrast.byteLength == 2 && !contrast.isSigned)
+
+        let antiFlicker = UVCController.uvcSelectorMetadata(for: .powerLineFrequency)
+        #expect(antiFlicker.unitID == 0x02 && antiFlicker.selector == 0x05 && antiFlicker.byteLength == 1 && !antiFlicker.isSigned)
+
+        let whiteBalance = UVCController.uvcSelectorMetadata(for: .whiteBalanceTemp)
+        #expect(whiteBalance.unitID == 0x02 && whiteBalance.selector == 0x0A && whiteBalance.byteLength == 2 && !whiteBalance.isSigned)
+
+        let exposure = UVCController.uvcSelectorMetadata(for: .exposureAbsolute)
+        #expect(exposure.unitID == 0x01 && exposure.selector == 0x04 && exposure.byteLength == 4 && !exposure.isSigned)
+
+        let focus = UVCController.uvcSelectorMetadata(for: .focusAbsolute)
+        #expect(focus.unitID == 0x01 && focus.selector == 0x06 && focus.byteLength == 2 && !focus.isSigned)
+
+        let zoom = UVCController.uvcSelectorMetadata(for: .zoomAbsolute)
+        #expect(zoom.unitID == 0x01 && zoom.selector == 0x0B && zoom.byteLength == 2 && !zoom.isSigned)
+
+        let pan = UVCController.uvcSelectorMetadata(for: .panAbsolute)
+        let tilt = UVCController.uvcSelectorMetadata(for: .tiltAbsolute)
+        #expect(pan.unitID == 0x01 && pan.selector == 0x0D && pan.byteLength == 8 && pan.isSigned)
+        #expect(tilt.unitID == 0x01 && tilt.selector == 0x0D && tilt.byteLength == 8 && tilt.isSigned)
+
+        // Synthetic USB Configuration Descriptor containing custom VC interface (2), CT (3), and PU (5)
+        let syntheticDescriptor: [UInt8] = [
+            // Configuration Descriptor (9 bytes, type 0x02)
+            0x09, 0x02, 0x44, 0x00, 0x02, 0x01, 0x00, 0x80, 0xFA,
+            // Standard Video Control Interface Descriptor (9 bytes, iface #2, class 0x0E, subclass 0x01)
+            0x09, 0x04, 0x02, 0x00, 0x01, 0x0E, 0x01, 0x00, 0x00,
+            // Class-Specific VC Header Descriptor (13 bytes, type 0x24, subtype 0x01)
+            0x0D, 0x24, 0x01, 0x10, 0x01, 0x29, 0x00, 0x00, 0x6C, 0xDC, 0x02, 0x01, 0x03,
+            // Class-Specific Camera Input Terminal Descriptor (17 bytes, subtype 0x02, bTerminalID=3, wTerminalType=0x0201)
+            0x11, 0x24, 0x02, 0x03, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+            // Class-Specific Processing Unit Descriptor (11 bytes, subtype 0x05, bUnitID=5)
+            0x0B, 0x24, 0x05, 0x05, 0x03, 0x00, 0x00, 0x02, 0xFF, 0x07, 0x00,
+            // Video Streaming Interface Descriptor (9 bytes, iface #3, class 0x0E, subclass 0x02)
+            0x09, 0x04, 0x03, 0x00, 0x00, 0x0E, 0x02, 0x00, 0x00
+        ]
+
+        let parsed = try #require(UVCController.parseUVCUnitIDs(from: syntheticDescriptor))
+        #expect(parsed.cameraTerminalID == 0x03)
+        #expect(parsed.processingUnitID == 0x05)
+        #expect(parsed.videoControlInterface == 0x02)
+
+        // Non-UVC descriptor and empty byte buffer return nil cleanly
+        let nonUVCDescriptor: [UInt8] = [0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00]
+        #expect(UVCController.parseUVCUnitIDs(from: nonUVCDescriptor) == nil)
+        #expect(UVCController.parseUVCUnitIDs(from: []) == nil)
+    }
+
+    // MARK: - 22. NewTek NDI® Output Broadcaster C ABI & Graceful Status
+
+    @Test func testNDIOutputBroadcasterABIAndGracefulStatus() throws {
+        // Verify exact 64-bit Apple Silicon (arm64) C ABI struct strides & BGRA FourCC
+        #expect(MemoryLayout<NDIlib_send_create_t>.stride == 24)
+        #expect(MemoryLayout<NDIlib_video_frame_v2_t>.stride == 72)
+        #expect(NDIOutputBroadcaster.fourCCBGRA == 0x41524742)
+
+        let broadcaster = NDIOutputBroadcaster()
+        #expect(!broadcaster.isSending)
+        #expect(!broadcaster.statusText.isEmpty)
+        #expect(broadcaster.framesSentCount == 0)
+
+        broadcaster.start(name: "PrismCam Test NDI", fps: 30)
+        if NDIOutputBroadcaster.isRuntimeAvailable {
+            #expect(broadcaster.isSending)
+            #expect(broadcaster.activeStreamName == "PrismCam Test NDI")
+        } else {
+            #expect(!broadcaster.isSending)
+            #expect(broadcaster.statusText == "NDI Runtime Not Installed")
+            #expect(broadcaster.activeStreamName == nil)
+        }
+
+        // Submitting a BGRA frame and stopping must never crash whether runtime is installed or missing
+        let pb = try makeBGRAPixelBuffer(width: 64, height: 36) { _, _ in (0x80, 0x40, 0x20, 0xFF) }
+        broadcaster.pushFrame(pb, fps: 30)
+
+        broadcaster.stop()
+        #expect(!broadcaster.isSending)
+        #expect(broadcaster.activeStreamName == nil)
+    }
+
+    // MARK: - 23. PPTX Slide Extraction & Presentation Detection
+
+    @Test func testPPTXSlideExtractionAndPresentationDetection() throws {
+        // Verify extension detection across PowerPoint, Keynote, OpenDocument, and non-presentation files
+        #expect(MediaAndPlaylistProvider.isPresentationPath("/decks/keynote.pptx"))
+        #expect(MediaAndPlaylistProvider.isPresentationPath("/decks/studio.KEY"))
+        #expect(MediaAndPlaylistProvider.isPresentationPath("/decks/talk.odp"))
+        #expect(!MediaAndPlaylistProvider.isPresentationPath("/media/movie.mp4"))
+        #expect(!MediaAndPlaylistProvider.isPresentationPath("/media/banner.png"))
+
+        let tempRoot = URL(fileURLWithPath: "/tmp/prismcam_test_pptx_\(UUID().uuidString)", isDirectory: true)
+        let stagingDir = tempRoot.appendingPathComponent("staging", isDirectory: true)
+        let slidesDir = stagingDir.appendingPathComponent("ppt/slides", isDirectory: true)
+        let pptxURL = tempRoot.appendingPathComponent("sample_deck.pptx")
+        var extractedCacheDir: URL?
+
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            if let cacheDir = extractedCacheDir,
+               cacheDir.path.hasPrefix(MediaAndPlaylistProvider.slidesCacheRootDirectory.path) {
+                try? FileManager.default.removeItem(at: cacheDir)
+            }
+        }
+
+        try FileManager.default.createDirectory(at: slidesDir, withIntermediateDirectories: true)
+
+        let slideXML = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+          <p:cSld>
+            <p:spTree>
+              <p:sp>
+                <p:txBody>
+                  <a:p><a:r><a:t>PrismCam Studio Live Deck</a:t></a:r></a:p>
+                  <a:p><a:r><a:t>Native Apple Silicon Slide Extraction</a:t></a:r></a:p>
+                </p:txBody>
+              </p:sp>
+            </p:spTree>
+          </p:cSld>
+        </p:sld>
+        """
+        let slide1URL = slidesDir.appendingPathComponent("slide1.xml")
+        try slideXML.write(to: slide1URL, atomically: true, encoding: .utf8)
+
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zipProc.currentDirectoryURL = stagingDir
+        zipProc.arguments = ["-q", "-r", pptxURL.path, "ppt"]
+        zipProc.standardOutput = FileHandle.nullDevice
+        zipProc.standardError = FileHandle.nullDevice
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        #expect(zipProc.terminationStatus == 0)
+        #expect(FileManager.default.fileExists(atPath: pptxURL.path))
+
+        let extractedPaths = MediaAndPlaylistProvider.extractPresentationSlides(from: pptxURL.path)
+        #expect(extractedPaths.count >= 1)
+
+        let firstSlidePath = try #require(extractedPaths.first)
+        let firstSlideURL = URL(fileURLWithPath: firstSlidePath)
+        extractedCacheDir = firstSlideURL.deletingLastPathComponent()
+
+        #expect(FileManager.default.fileExists(atPath: firstSlidePath))
+        #expect(firstSlideURL.pathExtension.lowercased() == "png")
+
+        let pngData = try Data(contentsOf: firstSlideURL)
+        #expect(pngData.count > 100)
+        #expect(Array(pngData.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
+
+        let imgSource = try #require(CGImageSourceCreateWithURL(firstSlideURL as CFURL, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(imgSource, 0, nil))
+        #expect(decoded.width > 0)
+        #expect(decoded.height > 0)
+    }
+
+    // MARK: - 24. Virtual Background Custom Video Fallback & Face Beauty / Sticker
+
+    @Test func testVirtualBackgroundCustomVideoFallbackAndFaceBeautySticker() throws {
+        let ciContext = makeTestCIContext()
+        let size = CGSize(width: 160, height: 90)
+        let rect = CGRect(origin: .zero, size: size)
+        let input = CIImage(color: CIColor(red: 0.42, green: 0.52, blue: 0.62, alpha: 1.0)).cropped(to: rect)
+        let canRenderCG = ciContext.createCGImage(input, from: rect) != nil
+
+        // 1. VirtualBackgroundProcessor .customVideo fallback when path is missing or nil
+        let bgProcessor = VirtualBackgroundProcessor(ciContext: ciContext)
+        defer { bgProcessor.resetState() }
+
+        let missingVideoCfg = VirtualBackgroundConfig(
+            mode: .customVideo,
+            quality: .fast,
+            edgeFeather: 1.0,
+            temporalSmoothing: 0.2,
+            customVideoPath: "/tmp/prismcam_missing_video_\(UUID().uuidString).mp4"
+        )
+        let missingVideoOut = bgProcessor.apply(to: input, config: missingVideoCfg)
+        #expect(missingVideoOut.extent == rect)
+        if canRenderCG {
+            #expect(ciContext.createCGImage(missingVideoOut, from: rect) != nil)
+        }
+
+        let nilVideoCfg = VirtualBackgroundConfig(
+            mode: .customVideo,
+            quality: .fast,
+            customVideoPath: nil
+        )
+        let nilVideoOut = bgProcessor.apply(to: input, config: nilVideoCfg)
+        #expect(nilVideoOut.extent == rect)
+        if canRenderCG {
+            #expect(ciContext.createCGImage(nilVideoOut, from: rect) != nil)
+        }
+
+        // 2. FaceTrackingProcessor in .studioBeauty and .customSticker modes
+        let faceProcessor = FaceTrackingProcessor()
+        defer { faceProcessor.resetState() }
+
+        let beautyCfg = FaceTrackingConfig(
+            autoFraming: false,
+            faceEffect: .studioBeauty,
+            beautyStrength: 0.65
+        )
+        let beautyOut = faceProcessor.apply(to: input, config: beautyCfg)
+        #expect(beautyOut.extent == rect)
+        if canRenderCG {
+            #expect(ciContext.createCGImage(beautyOut, from: rect) != nil)
+        }
+
+        let stickerDir = URL(fileURLWithPath: "/tmp/prismcam_test_sticker_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: stickerDir) }
+        let stickerCG = try makeTestCGImage(width: 64, height: 64)
+        let stickerURL = try SnapshotManager.saveSnapshot(cgImage: stickerCG, directory: stickerDir, format: "png")
+
+        let stickerCfg = FaceTrackingConfig(
+            autoFraming: false,
+            faceEffect: .customSticker,
+            customStickerPath: stickerURL.path
+        )
+        let stickerOut = faceProcessor.apply(to: input, config: stickerCfg)
+        #expect(stickerOut.extent == rect)
+        if canRenderCG {
+            #expect(ciContext.createCGImage(stickerOut, from: rect) != nil)
+        }
+
+        let missingStickerCfg = FaceTrackingConfig(
+            autoFraming: false,
+            faceEffect: .customSticker,
+            customStickerPath: "/tmp/prismcam_missing_sticker_\(UUID().uuidString).png"
+        )
+        let missingStickerOut = faceProcessor.apply(to: input, config: missingStickerCfg)
+        #expect(missingStickerOut.extent == rect)
+        if canRenderCG {
+            #expect(ciContext.createCGImage(missingStickerOut, from: rect) != nil)
+        }
+    }
+
+    // MARK: - Test Pixel & Audio Utilities
+
+    private func makeBGRAPixelBuffer(
+        width: Int,
+        height: Int,
+        pixelAt: (_ x: Int, _ y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8)
+    ) throws -> CVPixelBuffer {
+        var pbOpt: CVPixelBuffer?
+        let iosurfaceAttrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        var status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            iosurfaceAttrs as CFDictionary,
+            &pbOpt
+        )
+        if status != kCVReturnSuccess || pbOpt == nil {
+            let cpuAttrs: [String: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+            status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                cpuAttrs as CFDictionary,
+                &pbOpt
+            )
+        }
+        guard status == kCVReturnSuccess, let pb = pbOpt else {
+            throw NSError(domain: "PrismCamStudioTests", code: Int(status))
+        }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        let base = CVPixelBufferGetBaseAddress(pb)!
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<width {
+                let px = pixelAt(x, y)
+                let i = x * 4
+                row[i] = px.b
+                row[i + 1] = px.g
+                row[i + 2] = px.r
+                row[i + 3] = px.a
+            }
+        }
+        return pb
+    }
+
+    private func assertBGRAPixelBuffersEqual(_ lhs: CVPixelBuffer, _ rhs: CVPixelBuffer) {
+        let w = CVPixelBufferGetWidth(lhs)
+        let h = CVPixelBufferGetHeight(lhs)
+        #expect(w == CVPixelBufferGetWidth(rhs))
+        #expect(h == CVPixelBufferGetHeight(rhs))
+
+        CVPixelBufferLockBaseAddress(lhs, .readOnly)
+        CVPixelBufferLockBaseAddress(rhs, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(rhs, .readOnly)
+            CVPixelBufferUnlockBaseAddress(lhs, .readOnly)
+        }
+
+        let lBase = CVPixelBufferGetBaseAddress(lhs)!
+        let rBase = CVPixelBufferGetBaseAddress(rhs)!
+        let lBpr = CVPixelBufferGetBytesPerRow(lhs)
+        let rBpr = CVPixelBufferGetBytesPerRow(rhs)
+        let rowBytes = w * 4
+
+        var allEqual = true
+        for y in 0..<h {
+            if memcmp(lBase.advanced(by: y * lBpr), rBase.advanced(by: y * rBpr), rowBytes) != 0 {
+                allEqual = false
+                break
+            }
+        }
+        #expect(allEqual)
+    }
+
+    private func sampleBGRAPixel(from pb: CVPixelBuffer, x: Int, y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let base = CVPixelBufferGetBaseAddress(pb)!
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+        let i = x * 4
+        return (row[i], row[i + 1], row[i + 2], row[i + 3])
+    }
+
+    private func makeSplitGreenMagentaCIImage(width: Int, height: Int) throws -> CIImage {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                if x < width / 2 {
+                    bytes[i] = 0
+                    bytes[i + 1] = 209
+                    bytes[i + 2] = 46
+                    bytes[i + 3] = 255
+                } else {
+                    bytes[i] = 230
+                    bytes[i + 1] = 30
+                    bytes[i + 2] = 210
+                    bytes[i + 3] = 255
+                }
+            }
+        }
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let cg = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: sRGB,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else {
+            throw NSError(domain: "PrismCamStudioTests", code: -1)
+        }
+        return CIImage(cgImage: cg)
+    }
+
+    private func renderToRGBA8(_ image: CIImage, width: Int, height: Int, context: CIContext) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress else { return }
+            context.render(
+                image,
+                toBitmap: ptr,
+                rowBytes: width * 4,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                format: .RGBA8,
+                colorSpace: sRGB
+            )
+        }
+        return bytes
+    }
+
+    private func sampleNormalizedAlpha(from rgba: [UInt8], width: Int, x: Int, y: Int) -> Double {
+        let idx = (y * width + x) * 4 + 3
+        return Double(rgba[idx]) / 255.0
+    }
+
+    private func countNonTransparentPixels(in rgba: [UInt8]) -> Int {
+        var count = 0
+        var i = 3
+        while i < rgba.count {
+            if rgba[i] > 10 { count += 1 }
+            i += 4
+        }
+        return count
+    }
+
+    private func makeTestCGImage(width: Int, height: Int) throws -> CGImage {
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: sRGB,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw NSError(domain: "PrismCamStudioTests", code: -3)
+        }
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cg = ctx.makeImage() else {
+            throw NSError(domain: "PrismCamStudioTests", code: -4)
+        }
+        return cg
+    }
+
+    private func makeSinePCMBuffer(amplitude: Float, frames: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let data = buffer.floatChannelData else {
+            throw NSError(domain: "PrismCamStudioTests", code: -2)
+        }
+        buffer.frameLength = frames
+        for i in 0..<Int(frames) {
+            let phase = 2.0 * Float.pi * 440.0 * Float(i) / 48_000.0
+            let sample = sinf(phase) * amplitude
+            data[0][i] = sample
+            data[1][i] = sample
+        }
+        return buffer
+    }
+
+    // MARK: - 25. Physical Cameras Always Sort Ahead of Virtual Cameras
+
+    @Test func testPhysicalCamerasSortAheadOfVirtualCameras() {
+        #expect(WebcamSourceProvider.isLikelyVirtualCamera(
+            name: "ManyCam Virtual Webcam",
+            manufacturer: "Visicom Inc.",
+            uniqueID: "0x6d616e79-SampleVideo"
+        ) == true)
+        #expect(WebcamSourceProvider.isLikelyVirtualCamera(
+            name: "OBS Virtual Camera",
+            manufacturer: "OBS Project",
+            uniqueID: "7626645E"
+        ) == true)
+        #expect(WebcamSourceProvider.isLikelyVirtualCamera(
+            name: "Razer Kiyo Pro Ultra",
+            manufacturer: "Razer Inc",
+            uniqueID: "0x223000015320e08"
+        ) == false)
+
+        let unsorted = [
+            DiscoveredCameraDevice(uniqueID: "manycam", name: "ManyCam Virtual Webcam", manufacturer: "Visicom Inc.", isExternal: true, isVirtual: true),
+            DiscoveredCameraDevice(uniqueID: "obs", name: "OBS Virtual Camera", manufacturer: "OBS Project", isExternal: true, isVirtual: true),
+            DiscoveredCameraDevice(uniqueID: "razer", name: "Razer Kiyo Pro Ultra", manufacturer: "Razer Inc", isExternal: true, isVirtual: false)
+        ]
+        let sorted = WebcamSourceProvider.sortDiscoveredCameras(unsorted, systemDefaultID: "razer")
+        #expect(sorted.first?.uniqueID == "razer")
+        #expect(sorted.first?.isVirtual == false)
+        #expect(sorted.last?.isVirtual == true)
+    }
+
+    // MARK: - 26. Render Optimization Fast Paths, Static Overlay Cache & LAN Idle Gating
+
+    @Test func testRenderOptimizationFastPathsAndCaches() throws {
+        // 1. Static overlay cache returns identical cached CIImage on repeated frames and invalidates on edits
+        let renderer = OverlayAndWhiteboardRenderer()
+        var overlays = OverlayStack()
+        overlays.lowerThird.enabled = true
+        overlays.lowerThird.title = "Broadcast Live"
+        overlays.lowerThird.subtitle = "Apple Silicon Native"
+
+        let size = CGSize(width: 1280, height: 720)
+        // Advance past lower-third enter animation (0.35s)
+        _ = renderer.renderOverlays(overlays, size: size, elapsedTime: 0.0)
+        let settledA = try #require(renderer.renderOverlays(overlays, size: size, elapsedTime: 1.0))
+        let settledB = try #require(renderer.renderOverlays(overlays, size: size, elapsedTime: 1.5))
+        #expect(settledA === settledB)
+
+        // Mutating title invalidates the static cache cleanly
+        overlays.lowerThird.title = "Updated Title"
+        let updated = try #require(renderer.renderOverlays(overlays, size: size, elapsedTime: 1.6))
+        #expect(updated !== settledB)
+
+        // 2. Opaque full-canvas fast path + zero-shader CVPixelBuffer -> CGImage snapshot conversion
+        let compositor = StudioCompositor()
+        let srcID = UUID()
+        let srcCfg = VideoSourceConfig(id: srcID, name: "Cam", kind: .webcam)
+        let layer = SceneLayer(name: "Full", sourceID: srcID)
+        let preset = ScenePreset(name: "Main", layers: [layer])
+        let fullHD = CGSize(width: 1920, height: 1080)
+        let inputCI = CIImage(color: CIColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0))
+            .cropped(to: CGRect(origin: .zero, size: fullHD))
+
+        let composed = compositor.composePreset(
+            preset,
+            globalLayers: [],
+            sourceLookup: { _ in (srcCfg, inputCI) },
+            whiteboardStrokes: [:],
+            canvasSize: fullHD,
+            elapsedTime: 1.0
+        )
+        let pb = try #require(compositor.renderToPixelBuffer(composed, size: fullHD))
+        #expect(CVPixelBufferGetWidth(pb) == 1920)
+        #expect(CVPixelBufferGetHeight(pb) == 1080)
+
+        let snapCG = try #require(compositor.createCGImage(from: pb))
+        #expect(snapCG.width == 1920)
+        #expect(snapCG.height == 1080)
+
+        // Verify upright vertical orientation of cached IOSurface MTLTexture rendering:
+        // CoreImage top half (high Y) must appear at top rows (low y) of CVPixelBuffer.
+        let orientSize = CGSize(width: 64, height: 64)
+        let bottomBlue = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 32))
+        let topRed = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 32, width: 64, height: 32))
+        let splitCI = topRed.composited(over: bottomBlue).cropped(to: CGRect(origin: .zero, size: orientSize))
+        let orientPB = try #require(compositor.renderToPixelBuffer(splitCI, size: orientSize))
+        let topPixel = sampleBGRAPixel(from: orientPB, x: 32, y: 8)
+        let bottomPixel = sampleBGRAPixel(from: orientPB, x: 32, y: 56)
+        #expect(topPixel.r > 200 && topPixel.b < 40)
+        #expect(bottomPixel.b > 200 && bottomPixel.r < 40)
+
+        // 3. LANBroadcaster wantsFrameNow returns false while stopped
+        let lan = LANBroadcaster(serviceName: "PrismCam Gate Test")
+        #expect(!lan.wantsFrameNow)
+    }
+
+    // MARK: - 27. Fused Metal Fast Compositor (BGRA, 420v YUV, Flip, Chroma Key, Upright Overlay, Async)
+
+    @Test func testMetalFastCompositorBGRAYUVOrientationChromaAndOverlay() async throws {
+        let fastMetal = MetalFastCompositor()
+        guard fastMetal.isAvailable else { return }
+
+        #expect(MetalFastCompositor.supportsPixelFormat(kCVPixelFormatType_32BGRA))
+        #expect(MetalFastCompositor.supportsPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange))
+        #expect(MetalFastCompositor.supportsPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange))
+        #expect(MetalFastCompositor.supportsPixelFormat(kCVPixelFormatType_422YpCbCr8))
+        #expect(MetalFastCompositor.supportsPixelFormat(kCVPixelFormatType_422YpCbCr8_yuvs))
+
+        let size = CGSize(width: 128, height: 128)
+        let srcID = UUID()
+
+        // 1. Upright orientation: top red / bottom blue BGRA -> must stay top red / bottom blue
+        let splitTB = try makeBGRAPixelBuffer(width: 128, height: 128) { _, y in
+            y < 64 ? (b: 0, g: 0, r: 255, a: 255) : (b: 255, g: 0, r: 0, a: 255)
+        }
+        let baseLayer = SceneLayer(name: "Base", sourceID: srcID)
+        let outTB = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: baseLayer, pixelBuffer: splitTB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: size
+        ))
+        let topPx = sampleBGRAPixel(from: outTB, x: 64, y: 16)
+        let botPx = sampleBGRAPixel(from: outTB, x: 64, y: 112)
+        #expect(topPx.r > 200 && topPx.b < 40)
+        #expect(botPx.b > 200 && botPx.r < 40)
+
+        // 2. Horizontal mirror: left green / right blue -> left becomes blue, right becomes green
+        let splitLR = try makeBGRAPixelBuffer(width: 128, height: 128) { x, _ in
+            x < 64 ? (b: 0, g: 255, r: 0, a: 255) : (b: 255, g: 0, r: 0, a: 255)
+        }
+        var mirroredLayer = SceneLayer(name: "Mirrored", sourceID: srcID)
+        mirroredLayer.transform.flipHorizontal = true
+        let outFlip = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: mirroredLayer, pixelBuffer: splitLR)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: size
+        ))
+        let leftPx = sampleBGRAPixel(from: outFlip, x: 16, y: 64)
+        let rightPx = sampleBGRAPixel(from: outFlip, x: 112, y: 64)
+        #expect(leftPx.b > 200 && leftPx.g < 40)
+        #expect(rightPx.g > 200 && rightPx.b < 40)
+
+        // 3. Biplanar 420v YUV camera buffer (Rec.709 video-range solid red: Y=63, Cb=102, Cr=240)
+        var yuvOpt: CVPixelBuffer?
+        let yuvAttrs: [String: Any] = [
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let yuvStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            128,
+            128,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            yuvAttrs as CFDictionary,
+            &yuvOpt
+        )
+        #expect(yuvStatus == kCVReturnSuccess)
+        let yuvPB = try #require(yuvOpt)
+        CVPixelBufferLockBaseAddress(yuvPB, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(yuvPB, 0) {
+            let yBpr = CVPixelBufferGetBytesPerRowOfPlane(yuvPB, 0)
+            let yH = CVPixelBufferGetHeightOfPlane(yuvPB, 0)
+            for row in 0..<yH {
+                memset(yBase.advanced(by: row * yBpr), 63, 128)
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(yuvPB, 1) {
+            let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(yuvPB, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(yuvPB, 1)
+            let uvW = CVPixelBufferGetWidthOfPlane(yuvPB, 1)
+            for row in 0..<uvH {
+                let ptr = uvBase.advanced(by: row * uvBpr).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<uvW {
+                    ptr[col * 2] = 102
+                    ptr[col * 2 + 1] = 240
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(yuvPB, [])
+
+        let outYUV = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: baseLayer, pixelBuffer: yuvPB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: size
+        ))
+        let yuvCenter = sampleBGRAPixel(from: outYUV, x: 64, y: 64)
+        #expect(yuvCenter.r > 180 && yuvCenter.g < 50 && yuvCenter.b < 50)
+
+        // 4. Fused Chroma Key: left green keyed out over solid blue background, right red stays opaque
+        let greenRed = try makeBGRAPixelBuffer(width: 128, height: 128) { x, _ in
+            x < 64 ? (b: 46, g: 209, r: 0, a: 255) : (b: 20, g: 20, r: 230, a: 255)
+        }
+        var ckLayer = SceneLayer(name: "Chroma", sourceID: srcID)
+        ckLayer.chromaKey.enabled = true
+        ckLayer.chromaKey.keyColor = RGBA(r: 0.0, g: 0.82, b: 0.18, a: 1.0)
+        ckLayer.chromaKey.similarity = 0.28
+        ckLayer.chromaKey.smoothness = 0.08
+        let outCK = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: ckLayer, pixelBuffer: greenRed)],
+            backgroundColor: RGBA(r: 0, g: 0, b: 1, a: 1),
+            overlayCGImage: nil,
+            canvasSize: size
+        ))
+        let ckLeft = sampleBGRAPixel(from: outCK, x: 24, y: 64)
+        let ckRight = sampleBGRAPixel(from: outCK, x: 104, y: 64)
+        #expect(ckLeft.b > 180 && ckLeft.g < 80)
+        #expect(ckRight.r > 180 && ckRight.b < 60)
+
+        // 5. Upright overlay CGImage compositing: top-half yellow banner on transparent canvas
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: sRGB,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.clear(CGRect(x: 0, y: 0, width: 128, height: 128))
+        // CoreGraphics origin is bottom-left, so y=64..128 is the TOP half of the image
+        ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 0.0, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 64, width: 128, height: 64))
+        let overlayCG = try #require(ctx.makeImage())
+
+        let blackBG = try makeBGRAPixelBuffer(width: 128, height: 128) { _, _ in (0, 0, 0, 255) }
+        let outOverlay = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: baseLayer, pixelBuffer: blackBG)],
+            backgroundColor: .black,
+            overlayCGImage: overlayCG,
+            canvasSize: size
+        ))
+        let ovTop = sampleBGRAPixel(from: outOverlay, x: 64, y: 16)
+        let ovBot = sampleBGRAPixel(from: outOverlay, x: 64, y: 112)
+        #expect(ovTop.r > 200 && ovTop.g > 200 && ovTop.b < 40)
+        #expect(ovBot.r < 30 && ovBot.g < 30 && ovBot.b < 30)
+
+        // 6. Async double-buffered submission completes cleanly without blocking
+        let asyncPB: CVPixelBuffer? = await withCheckedContinuation { cont in
+            let submitted = fastMetal.renderAsync(
+                layers: [MetalFastCompositor.FastLayerInput(layer: baseLayer, pixelBuffer: splitTB)],
+                backgroundColor: .black,
+                overlayCGImage: nil,
+                canvasSize: size
+            ) { rendered in
+                cont.resume(returning: rendered)
+            }
+            if !submitted {
+                cont.resume(returning: nil)
+            }
+        }
+        let validAsyncPB = try #require(asyncPB)
+        let asyncTop = sampleBGRAPixel(from: validAsyncPB, x: 64, y: 16)
+        #expect(asyncTop.r > 200 && asyncTop.b < 40)
+    }
+
+    // MARK: - 28. Pre-Encoded Hardware H.264 FLV RTMP Pipeline & Zero-Idle VCam Property
+
+    @Test func testRTMPPreEncodedVTCompressionAndZeroIdleVCamProperty() throws {
+        // 1. Pre-encoded H.264 FFmpeg arguments use -f flv + -c:v copy (zero raw BGRA pipe & monotonic ms PTS)
+        let yt = RTMPDestination(
+            name: "YouTube HW",
+            platform: .youtube,
+            serverURL: "rtmp://a.rtmp.youtube.com/live2",
+            streamKey: "hw-key-789",
+            enabled: true,
+            videoBitrateKbps: 6000,
+            audioBitrateKbps: 160
+        )
+        let copyArgs = RTMPMultiStreamer.buildFFmpegArguments(
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            destinations: [yt],
+            audioInputPath: "/tmp/test_hw.fifo",
+            usePreEncodedH264: true
+        )
+        #expect(copyArgs.contains("flv"))
+        #expect(copyArgs.contains("copy"))
+        #expect(!copyArgs.contains("rawvideo"))
+        #expect(!copyArgs.contains("h264_videotoolbox"))
+
+        // 2. Encode real CVPixelBuffers with Apple Silicon VTCompressionSession -> FLV tags -> verify with real FFmpeg
+        var sessionOpt: VTCompressionSession?
+        let spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 640,
+            height: 360,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOpt
+        )
+        #expect(createStatus == noErr)
+        let vt = try #require(sessionOpt)
+        defer { VTCompressionSessionInvalidate(vt) }
+
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        #expect(VTCompressionSessionPrepareToEncodeFrames(vt) == noErr)
+
+        let lock = NSLock()
+        var extractedAnnexB: Data?
+        var flvStream = RTMPMultiStreamer.makeFLVHeader()
+        var wroteSeqHeader = false
+
+        for idx in 0..<5 {
+            let frame = try makeBGRAPixelBuffer(width: 640, height: 360) { x, y in
+                (b: UInt8((x + idx * 17) & 0xFF), g: UInt8(y & 0xFF), r: 180, a: 255)
+            }
+            var flags: VTEncodeInfoFlags = []
+            let encStatus = VTCompressionSessionEncodeFrame(
+                vt,
+                imageBuffer: frame,
+                presentationTimeStamp: CMTime(value: Int64(idx * 33), timescale: 1000),
+                duration: CMTime(value: 33, timescale: 1000),
+                frameProperties: nil,
+                infoFlagsOut: &flags
+            ) { status, _, sb in
+                guard status == noErr, let sb else { return }
+                let annex = RTMPMultiStreamer.extractAnnexBH264Bytes(from: sb)
+                let seq = RTMPMultiStreamer.makeFLVVideoSequenceHeader(from: sb)
+                let tsMs = UInt32(max(0, Int(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) * 1000.0)))
+                let tag = RTMPMultiStreamer.makeFLVVideoFrameTag(from: sb, timestampMs: tsMs)
+                lock.lock()
+                if extractedAnnexB == nil { extractedAnnexB = annex }
+                if !wroteSeqHeader, let seq {
+                    flvStream.append(seq)
+                    wroteSeqHeader = true
+                }
+                if let tag { flvStream.append(tag) }
+                lock.unlock()
+            }
+            #expect(encStatus == noErr)
+        }
+        VTCompressionSessionCompleteFrames(vt, untilPresentationTimeStamp: .invalid)
+
+        let annexB = try #require(extractedAnnexB)
+        #expect(annexB.count > 16)
+        #expect(Array(annexB.prefix(4)) == [0x00, 0x00, 0x00, 0x01])
+        #expect(wroteSeqHeader)
+        #expect(flvStream.count > 128)
+
+        // Pipe our VT-muxed FLV stream into real FFmpeg `-f flv -i pipe:0 -c:v copy` to prove 0 PTS errors!
+        let ffmpegCandidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+        if let ffmpegPath = ffmpegCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            let outFLV = URL(fileURLWithPath: "/tmp/prismcam_test_rtmp_copy_\(UUID().uuidString).flv")
+            defer { try? FileManager.default.removeItem(at: outFLV) }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+            proc.arguments = [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "flv", "-i", "pipe:0",
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                "-shortest", "-f", "flv", outFLV.path
+            ]
+            let inPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            try inPipe.fileHandleForWriting.write(contentsOf: flvStream)
+            try inPipe.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            #expect(proc.terminationStatus == 0)
+            let size = (try? FileManager.default.attributesOfItem(atPath: outFLV.path)[.size] as? NSNumber)?.intValue ?? 0
+            #expect(size > 200)
+        }
+
+        // 3. Zero-idle CMIO Virtual Camera active client count property (`4cc_prsc`)
+        let deviceSource = PrismCamDeviceSource()
+        #expect(deviceSource.availableProperties.contains(PrismCamVirtualCameraConstants.activeClientsProperty))
+        let props = try deviceSource.deviceProperties(forProperties: [PrismCamVirtualCameraConstants.activeClientsProperty])
+        let activeClientsStr = props.propertiesDictionary[PrismCamVirtualCameraConstants.activeClientsProperty]?.value as? String
+        #expect(activeClientsStr == "0")
+    }
+
+    // MARK: - 29. Mobile Companion Live HTTP & HTTPS Round-Trip + JPEG Frame Ingestion
+
+    @Test func testMobileCompanionHTTPAndHTTPSLiveRoundTrip() throws {
+        let port = UInt16(18760 + Int.random(in: 0..<200))
+        let cfg = VideoSourceConfig(name: "Test Mobile", kind: .mobileCompanion, mobilePort: port)
+        let server = MobileCompanionServer(config: cfg)
+        server.start()
+        defer { server.stop() }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline && (!server.isRunning || server.httpsCompanionURL == nil) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        #expect(server.isRunning)
+
+        let token = server.pairingToken
+        #expect(token.count >= 24)
+        #expect(server.companionURL.contains("?token=\(token)"))
+
+        // 0. Unauthenticated GET / and POST /frame must be rejected with 401
+        let unauthProc = Process()
+        unauthProc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        unauthProc.arguments = ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3", "http://127.0.0.1:\(port)/status"]
+        let unauthOut = Pipe()
+        unauthProc.standardOutput = unauthOut
+        unauthProc.standardError = FileHandle.nullDevice
+        try unauthProc.run()
+        let unauthCode = String(data: unauthOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        unauthProc.waitUntilExit()
+        #expect(unauthCode == "401")
+
+        // 1. Authenticated Live HTTP GET / (verifies half-closed response is never cut off and no CORS * header!)
+        let httpProc = Process()
+        httpProc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        httpProc.arguments = ["-sS", "-i", "--max-time", "3", "http://127.0.0.1:\(port)/?token=\(token)"]
+        let httpOut = Pipe()
+        httpProc.standardOutput = httpOut
+        httpProc.standardError = FileHandle.nullDevice
+        try httpProc.run()
+        let htmlBytes = httpOut.fileHandleForReading.readDataToEndOfFile()
+        httpProc.waitUntilExit()
+        #expect(httpProc.terminationStatus == 0)
+        let html = String(data: htmlBytes, encoding: .utf8) ?? ""
+        #expect(html.contains("PrismCam Mobile"))
+        #expect(!html.localizedCaseInsensitiveContains("Access-Control-Allow-Origin"))
+
+        // 2. Live HTTPS GET /status + POST /frame with real JPEG image and pairing token
+        if let httpsURL = server.httpsCompanionURL,
+           let urlParts = URL(string: httpsURL),
+           let httpsPort = urlParts.port {
+            let statusProc = Process()
+            statusProc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            statusProc.arguments = ["-sS", "-k", "--max-time", "3", "-H", "X-PrismCam-Token: \(token)", "https://127.0.0.1:\(httpsPort)/status"]
+            let statusOut = Pipe()
+            statusProc.standardOutput = statusOut
+            statusProc.standardError = FileHandle.nullDevice
+            try statusProc.run()
+            let statusData = statusOut.fileHandleForReading.readDataToEndOfFile()
+            statusProc.waitUntilExit()
+            #expect(statusProc.terminationStatus == 0)
+            let statusJSON = String(data: statusData, encoding: .utf8) ?? ""
+            #expect(statusJSON.contains("\"status\":\"ok\""))
+
+            let snapDir = FileManager.default.temporaryDirectory.appendingPathComponent("prismcam_mobile_jpg_\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: snapDir) }
+            let jpgURL = try SnapshotManager.saveSnapshot(cgImage: try makeTestCGImage(width: 64, height: 36), directory: snapDir, format: "jpg")
+
+            // Unauthenticated POST /frame is rejected with 401
+            let unauthPost = Process()
+            unauthPost.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            unauthPost.arguments = [
+                "-sS", "-k", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3",
+                "-X", "POST", "-H", "Content-Type: image/jpeg",
+                "--data-binary", "@\(jpgURL.path)",
+                "https://127.0.0.1:\(httpsPort)/frame"
+            ]
+            let unauthPostOut = Pipe()
+            unauthPost.standardOutput = unauthPostOut
+            unauthPost.standardError = FileHandle.nullDevice
+            try unauthPost.run()
+            let unauthPostCode = String(data: unauthPostOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            unauthPost.waitUntilExit()
+            #expect(unauthPostCode == "401")
+
+            let postProc = Process()
+            postProc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            postProc.arguments = [
+                "-sS", "-k", "--max-time", "3",
+                "-X", "POST",
+                "-H", "Content-Type: image/jpeg",
+                "-H", "X-PrismCam-Token: \(token)",
+                "--data-binary", "@\(jpgURL.path)",
+                "https://127.0.0.1:\(httpsPort)/frame"
+            ]
+            let postOut = Pipe()
+            postProc.standardOutput = postOut
+            postProc.standardError = FileHandle.nullDevice
+            try postProc.run()
+            let postResp = String(data: postOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            postProc.waitUntilExit()
+            #expect(postProc.terminationStatus == 0)
+            #expect(postResp.contains("\"ok\":true"))
+            #expect(server.receivedFrameCount >= 1)
+            #expect(server.latestImage() != nil)
+        }
+    }
+
+    // MARK: - 30. Multi-Page PDF Slide Controls, Metal Gamma Parity & Layout Visibility
+
+    @Test func testSlideNavigationGammaParityAndLayoutVisibility() throws {
+        // 1. Multi-page PDF expands to individual slides, starts paused on Slide 1, and steps Next/Prev cleanly
+        let pdfURL = URL(fileURLWithPath: "/tmp/prismcam_test_deck_\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: pdfURL) }
+        var mediaBox = CGRect(x: 0, y: 0, width: 320, height: 180)
+        let pdfCtx = try #require(CGContext(pdfURL as CFURL, mediaBox: &mediaBox, nil))
+        for pageIdx in 0..<3 {
+            pdfCtx.beginPDFPage(nil)
+            let colors: [CGColor] = [
+                CGColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 1),
+                CGColor(red: 0.1, green: 0.8, blue: 0.1, alpha: 1),
+                CGColor(red: 0.1, green: 0.2, blue: 0.9, alpha: 1)
+            ]
+            pdfCtx.setFillColor(colors[pageIdx])
+            pdfCtx.fill(mediaBox)
+            pdfCtx.endPDFPage()
+        }
+        pdfCtx.closePDF()
+
+        let deckCfg = VideoSourceConfig(name: "Deck", kind: .mediaFile, filePath: pdfURL.path)
+        let provider = MediaAndPlaylistProvider(config: deckCfg)
+        provider.start()
+        defer { provider.stop() }
+
+        let readyDeadline = Date().addingTimeInterval(2.5)
+        while Date() < readyDeadline && (provider.itemCount < 3 || provider.latestImage() == nil) {
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        #expect(provider.itemCount == 3)
+        #expect(provider.currentIndex == 0)
+        #expect(!provider.isPlaying) // Manual presenter control by default!
+
+        provider.nextItem()
+        let nextDeadline = Date().addingTimeInterval(1.5)
+        while Date() < nextDeadline && provider.currentIndex != 1 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        #expect(provider.currentIndex == 1)
+        #expect(!provider.isPlaying) // Stays paused on Slide 2!
+
+        provider.previousItem()
+        let prevDeadline = Date().addingTimeInterval(1.5)
+        while Date() < prevDeadline && provider.currentIndex != 0 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        #expect(provider.currentIndex == 0)
+
+        // 2. MetalFastCompositor Gamma parity (raising gamma to 2.0 brightens mid-gray just like CoreImage!)
+        let fastMetal = MetalFastCompositor()
+        if fastMetal.isAvailable {
+            let grayPB = try makeBGRAPixelBuffer(width: 64, height: 64) { _, _ in (128, 128, 128, 255) }
+            var gammaLayer = SceneLayer(name: "Gamma", sourceID: UUID())
+            gammaLayer.color.gamma = 2.0
+            let gammaOut = try #require(fastMetal.renderSync(
+                layers: [MetalFastCompositor.FastLayerInput(layer: gammaLayer, pixelBuffer: grayPB)],
+                backgroundColor: .black,
+                overlayCGImage: nil,
+                canvasSize: CGSize(width: 64, height: 64)
+            ))
+            let px = sampleBGRAPixel(from: gammaOut, x: 32, y: 32)
+            #expect(px.r > 165 && px.g > 165 && px.b > 165)
+        }
+
+        // 3. LayoutTemplateEngine hides layers 3-4 when switching from Quad Grid -> Split, and restores Layer 0 on Single
+        var layers = (0..<4).map { SceneLayer(name: "L\($0)", sourceID: UUID()) }
+        LayoutTemplateEngine.apply(template: .quadGrid, to: &layers)
+        let allFourVisible = layers.allSatisfy { $0.isVisible }
+        #expect(allFourVisible)
+        LayoutTemplateEngine.apply(template: .splitHorizontal, to: &layers)
+        #expect(layers[0].isVisible && layers[1].isVisible && !layers[2].isVisible && !layers[3].isVisible)
+        layers[0].isVisible = false
+        LayoutTemplateEngine.apply(template: .singleFull, to: &layers)
+        #expect(layers[0].isVisible && !layers[1].isVisible)
+    }
+
+    // MARK: - 31. Custom .cube 3D LUT Parsing, 65->64 Resampling & GPU Blending
+
+    @Test func testCustomCube3DLUTParsingResamplingAndRendering() throws {
+        // 1. Valid 2x2x2 Red<->Blue swap .cube LUT (Red varies fastest, then Green, then Blue)
+        let swapCube = """
+        # PrismCam Test LUT
+        TITLE "Swap R and B"
+        DOMAIN_MIN 0.0 0.0 0.0
+        DOMAIN_MAX 1.0 1.0 1.0
+        LUT_3D_SIZE 2
+        0.0 0.0 0.0
+        0.0 0.0 1.0
+        0.0 1.0 0.0
+        0.0 1.0 1.0
+        1.0 0.0 0.0
+        1.0 0.0 1.0
+        1.0 1.0 0.0
+        1.0 1.0 1.0
+        """
+        let parsed2 = try #require(ColorAndEffectsProcessor.parseCubeLUT(contents: swapCube))
+        #expect(parsed2.dimension == 2)
+        #expect(parsed2.data.count == 2 * 2 * 2 * 4 * MemoryLayout<Float>.size)
+
+        // Reject 1D LUTs and truncated tables
+        #expect(ColorAndEffectsProcessor.parseCubeLUT(contents: "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n") == nil)
+        #expect(ColorAndEffectsProcessor.parseCubeLUT(contents: "LUT_3D_SIZE 2\n0 0 0\n") == nil)
+
+        // 2. DaVinci Resolve 65-point .cube LUT auto-resamples cleanly to 64x64x64 for CoreImage
+        var cube65Lines: [String] = ["LUT_3D_SIZE 65"]
+        cube65Lines.reserveCapacity(65 * 65 * 65 + 1)
+        for b in 0..<65 {
+            let bf = Double(b) / 64.0
+            for g in 0..<65 {
+                let gf = Double(g) / 64.0
+                for r in 0..<65 {
+                    let rf = Double(r) / 64.0
+                    cube65Lines.append("\(rf) \(gf) \(bf)")
+                }
+            }
+        }
+        let parsed65 = try #require(ColorAndEffectsProcessor.parseCubeLUT(contents: cube65Lines.joined(separator: "\n")))
+        #expect(parsed65.dimension == 64)
+        #expect(parsed65.data.count == 64 * 64 * 64 * 4 * MemoryLayout<Float>.size)
+
+        // 3. Apply swap .cube LUT to pure Red image via ColorAndEffectsProcessor at 100% and 50%
+        let lutURL = URL(fileURLWithPath: "/tmp/prismcam_test_swap_\(UUID().uuidString).cube")
+        defer { try? FileManager.default.removeItem(at: lutURL) }
+        try swapCube.write(to: lutURL, atomically: true, encoding: .utf8)
+
+        let processor = ColorAndEffectsProcessor()
+        let ciContext = makeTestCIContext()
+        let redImg = CIImage(color: CIColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0))
+            .cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+
+        var fullCfg = ColorAdjustment()
+        fullCfg.customLUTPath = lutURL.path
+        fullCfg.customLUTIntensity = 1.0
+        #expect(fullCfg.hasCustomLUT)
+        #expect(!fullCfg.isIdentity)
+
+        let fullOut = processor.apply(to: redImg, config: fullCfg)
+        let fullRGBA = renderToRGBA8(fullOut, width: 32, height: 32, context: ciContext)
+        let midIdx = (16 * 32 + 16) * 4
+        #expect(fullRGBA[midIdx + 2] > 220 && fullRGBA[midIdx] < 35)
+
+        var halfCfg = fullCfg
+        halfCfg.customLUTIntensity = 0.5
+        let halfOut = processor.apply(to: redImg, config: halfCfg)
+        let halfRGBA = renderToRGBA8(halfOut, width: 32, height: 32, context: ciContext)
+        #expect(halfRGBA[midIdx] > 90 && halfRGBA[midIdx] < 170)
+        #expect(halfRGBA[midIdx + 2] > 90 && halfRGBA[midIdx + 2] < 170)
+
+        // 4. Legacy JSON without customLUT fields decodes cleanly
+        let legacyJSON = """
+        {"brightness":0.1,"contrast":1.1,"saturation":1.0,"exposure":0.0,"temperature":0.0,"tint":0.0,"gamma":1.0,"sharpness":0.0,"vignette":0.0,"filterPreset":"\(VideoFilterPreset.none.rawValue)"}
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(ColorAdjustment.self, from: legacyJSON)
+        #expect(decoded.customLUTPath == nil)
+        #expect(decoded.customLUTIntensity == 1.0)
+        #expect(!decoded.hasCustomLUT)
+
+        // 5. MetalFastCompositor keeps native .cube 3D LUT layers on hardware Tier 1 Metal
+        var layer = SceneLayer(name: "Cam", sourceID: UUID())
+        let camSource = VideoSourceConfig(name: "Cam", kind: .webcam)
+        #expect(MetalFastCompositor.canRenderFast(layer: layer, sourceConfig: camSource))
+        layer.color.customLUTPath = lutURL.path
+        #expect(MetalFastCompositor.canRenderFast(layer: layer, sourceConfig: camSource))
+    }
+
+    // MARK: - 32. Crash-Safe Fragmented MP4, Media Audio Tap & RTMP Reconnect Backoff
+
+    @Test func testCrashSafeRecordingMediaAudioTapAndRTMPReconnect() async throws {
+        // 1. Crash-safe fragmented MP4 recording writes valid video + audio tracks
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_frag_rec_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let recorder = VideoRecorder()
+        #expect(recorder.isCrashSafeFragmented)
+
+        let recConfig = RecordingConfig(
+            outputDirectory: tempDir.path,
+            codec: .h264,
+            videoBitrateKbps: 2500,
+            audioBitrateKbps: 128,
+            fileFormat: "mp4"
+        )
+        let startedURL = try recorder.startRecording(config: recConfig, resolution: .hd720, fps: 30)
+        #expect(recorder.isRecording)
+
+        let audioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let frameBuffer = try makeBGRAPixelBuffer(width: 1280, height: 720) { _, _ in (0x30, 0x80, 0xD0, 0xFF) }
+
+        for i in 0..<24 {
+            let vPTS = CMTime(value: CMTimeValue(i * 1000), timescale: 30_000)
+            recorder.appendVideoFrame(frameBuffer, presentationTime: vPTS)
+
+            if let pcm = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: 1600) {
+                pcm.frameLength = 1600
+                if let ch = pcm.floatChannelData {
+                    for s in 0..<1600 {
+                        let phase = Float(i * 1600 + s) * 2.0 * Float.pi * 440.0 / 48_000.0
+                        let sample = 0.25 * sin(phase)
+                        ch[0][s] = sample
+                        ch[1][s] = sample
+                    }
+                }
+                let aPTS = CMTime(value: CMTimeValue(i * 1600), timescale: 48_000)
+                recorder.appendAudioBuffer(pcm, at: aPTS)
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let finishedURL = try #require(await recorder.stopRecording())
+        #expect(finishedURL == startedURL)
+        #expect(FileManager.default.fileExists(atPath: finishedURL.path))
+
+        let asset = AVURLAsset(url: finishedURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 1)
+
+        // 2. MediaAndPlaylistProvider MTAudioProcessingTap emits live audio sample buffers into mixer callback
+        let tapLock = NSLock()
+        var tappedSamples = 0
+        let mediaCfg = VideoSourceConfig(name: "Recorded Clip", kind: .mediaFile, filePath: finishedURL.path, loopMedia: true)
+        let mediaProvider = MediaAndPlaylistProvider(config: mediaCfg)
+        mediaProvider.isMuted = true // Silence test host speakers while tap captures audio
+        mediaProvider.onAudioSampleBuffer = { sampleBuffer in
+            let n = CMSampleBufferGetNumSamples(sampleBuffer)
+            tapLock.withLock { tappedSamples += n }
+        }
+        mediaProvider.start()
+        defer { mediaProvider.stop() }
+
+        let tapDeadline = Date().addingTimeInterval(3.0)
+        while Date() < tapDeadline {
+            let received = tapLock.withLock { tappedSamples }
+            if received > 0 { break }
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        let totalTapped = tapLock.withLock { tappedSamples }
+        #expect(totalTapped > 0)
+
+        // 3. RTMP Auto-Reconnect exponential backoff curve & retry limit
+        #expect(RTMPMultiStreamer.maxReconnectAttempts == 5)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 1) == 2.0)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 2) == 4.0)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 3) == 8.0)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 4) == 15.0)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 5) == 30.0)
+        #expect(RTMPMultiStreamer.reconnectBackoffSeconds(attempt: 9) == 30.0)
+    }
+
+    // MARK: - 33. Structural Invariants: IOSurface Pool Reuse & Lazy CIContext
+
+    @Test func testIOSurfacePoolReuseAndLazyCIContextInvariants() throws {
+        let compositor = StudioCompositor()
+        #expect(!compositor.isCIContextInitialized)
+
+        if compositor.fastMetal.isAvailable {
+            let pb = try makeBGRAPixelBuffer(width: 640, height: 360) { _, _ in (0x20, 0x60, 0xC0, 0xFF) }
+            let layer = SceneLayer(name: "PoolTest", sourceID: UUID())
+            let inputs = [MetalFastCompositor.FastLayerInput(layer: layer, pixelBuffer: pb)]
+
+            var surfaceIDs = Set<IOSurfaceID>()
+            for _ in 0..<60 {
+                autoreleasepool {
+                    if let out = compositor.fastMetal.renderSync(
+                        layers: inputs,
+                        backgroundColor: .black,
+                        overlayCGImage: nil,
+                        canvasSize: CGSize(width: 640, height: 360)
+                    ), let surf = CVPixelBufferGetIOSurface(out)?.takeUnretainedValue() {
+                        surfaceIDs.insert(IOSurfaceGetID(surf))
+                    }
+                }
+            }
+            // Proves CVPixelBufferPool strictly reuses IOSurfaces (eliminates multi-hour surface creep)
+            #expect(!surfaceIDs.isEmpty)
+            #expect(surfaceIDs.count <= 4)
+            // Pure Tier 1 Metal must NEVER initialize CoreImage CIContext
+            #expect(!compositor.isCIContextInitialized)
+
+            compositor.trimMemory(clearAllPools: true)
+            #expect(!compositor.isCIContextInitialized)
+
+            let afterTrim = compositor.fastMetal.renderSync(
+                layers: inputs,
+                backgroundColor: .black,
+                overlayCGImage: nil,
+                canvasSize: CGSize(width: 640, height: 360)
+            )
+            #expect(afterTrim != nil)
+            #expect(!compositor.isCIContextInitialized)
+        }
+    }
+
+    // MARK: - 34. Metal Tier 1 Hardware 3D Texture .cube LUT Parity
+
+    @Test func testMetalTier1Native3DLUTHardwareSamplingParity() throws {
+        let fastMetal = MetalFastCompositor()
+        guard fastMetal.isAvailable else { return }
+
+        let swapCube = """
+        LUT_3D_SIZE 2
+        0.0 0.0 0.0
+        0.0 0.0 1.0
+        0.0 1.0 0.0
+        0.0 1.0 1.0
+        1.0 0.0 0.0
+        1.0 0.0 1.0
+        1.0 1.0 0.0
+        1.0 1.0 1.0
+        """
+        let lutURL = URL(fileURLWithPath: "/tmp/prismcam_metal_lut_\(UUID().uuidString).cube")
+        defer { try? FileManager.default.removeItem(at: lutURL) }
+        try swapCube.write(to: lutURL, atomically: true, encoding: .utf8)
+
+        // Pure Red BGRA input (B=0, G=0, R=255, A=255)
+        let redPB = try makeBGRAPixelBuffer(width: 64, height: 64) { _, _ in (0, 0, 255, 255) }
+
+        var fullLayer = SceneLayer(name: "MetalLUT100", sourceID: UUID())
+        fullLayer.color.customLUTPath = lutURL.path
+        fullLayer.color.customLUTIntensity = 1.0
+        let outFull = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: fullLayer, pixelBuffer: redPB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 64, height: 64)
+        ))
+        let pxFull = sampleBGRAPixel(from: outFull, x: 32, y: 32)
+        #expect(pxFull.b > 220 && pxFull.r < 35)
+
+        var halfLayer = fullLayer
+        halfLayer.color.customLUTIntensity = 0.5
+        let outHalf = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: halfLayer, pixelBuffer: redPB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 64, height: 64)
+        ))
+        let pxHalf = sampleBGRAPixel(from: outHalf, x: 32, y: 32)
+        #expect(pxHalf.r > 95 && pxHalf.r < 165)
+        #expect(pxHalf.b > 95 && pxHalf.b < 165)
+
+        // Missing LUT path safely falls back to identity without crashing
+        var missingLayer = fullLayer
+        missingLayer.color.customLUTPath = "/tmp/does_not_exist_\(UUID().uuidString).cube"
+        let outFallback = try #require(fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: missingLayer, pixelBuffer: redPB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 64, height: 64)
+        ))
+        let pxFallback = sampleBGRAPixel(from: outFallback, x: 32, y: 32)
+        #expect(pxFallback.r > 220 && pxFallback.b < 35)
+    }
+
+    // MARK: - 35. Native Bi-Planar NV12 (420v) Metal Output: Color Parity, Memory Savings & MP4 Recording
+
+    @Test func testMetalTier1NativeNV12OutputColorAccuracyAndMemorySavings() async throws {
+        let fastMetal = MetalFastCompositor()
+        guard fastMetal.isAvailable else { return }
+
+        // Pure Red BGRA input -> NV12 Rec.709 Video Range output
+        let redPB = try makeBGRAPixelBuffer(width: 128, height: 128) { _, _ in (0, 0, 255, 255) }
+        let layer = SceneLayer(name: "NV12Test", sourceID: UUID())
+        let input = [MetalFastCompositor.FastLayerInput(layer: layer, pixelBuffer: redPB)]
+
+        let outBGRA = try #require(fastMetal.renderSync(
+            layers: input,
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128),
+            outputFormat: .bgra32
+        ))
+        let outNV12 = try #require(fastMetal.renderSync(
+            layers: input,
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128),
+            outputFormat: .nv12VideoRange
+        ))
+
+        #expect(CVPixelBufferGetPixelFormatType(outNV12) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        #expect(CVPixelBufferGetPlaneCount(outNV12) == 2)
+        #expect(CVPixelBufferGetWidthOfPlane(outNV12, 0) == 128)
+        #expect(CVPixelBufferGetHeightOfPlane(outNV12, 0) == 128)
+        #expect(CVPixelBufferGetWidthOfPlane(outNV12, 1) == 64)
+        #expect(CVPixelBufferGetHeightOfPlane(outNV12, 1) == 64)
+
+        // Verify exact Rec.709 Video-Range Y/Cb/Cr values for pure Red (R=1, G=0, B=0):
+        // Y  = 16 + 219 * 0.2126 = ~63
+        // Cb = 128 + 224 * (-0.1146) = ~102
+        // Cr = 128 + 224 * 0.5000 = ~240
+        CVPixelBufferLockBaseAddress(outNV12, .readOnly)
+        let yPtr = CVPixelBufferGetBaseAddressOfPlane(outNV12, 0)!.assumingMemoryBound(to: UInt8.self)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(outNV12, 0)
+        let uvPtr = CVPixelBufferGetBaseAddressOfPlane(outNV12, 1)!.assumingMemoryBound(to: UInt8.self)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(outNV12, 1)
+        let yVal = Int(yPtr[64 * yStride + 64])
+        let cbVal = Int(uvPtr[32 * uvStride + 32 * 2])
+        let crVal = Int(uvPtr[32 * uvStride + 32 * 2 + 1])
+        CVPixelBufferUnlockBaseAddress(outNV12, .readOnly)
+
+        #expect(abs(yVal - 63) <= 4)
+        #expect(abs(cbVal - 102) <= 4)
+        #expect(abs(crVal - 240) <= 4)
+
+        // Verify >= 55% IOSurface allocation savings at 1080p NV12 vs 1080p BGRA
+        let bgra1080 = try #require(fastMetal.renderSync(
+            layers: input,
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 1920, height: 1080),
+            outputFormat: .bgra32
+        ))
+        let nv121080 = try #require(fastMetal.renderSync(
+            layers: input,
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 1920, height: 1080),
+            outputFormat: .nv12VideoRange
+        ))
+        if let sBGRA = CVPixelBufferGetIOSurface(bgra1080)?.takeUnretainedValue(),
+           let sNV12 = CVPixelBufferGetIOSurface(nv121080)?.takeUnretainedValue() {
+            let bgraBytes = IOSurfaceGetAllocSize(sBGRA)
+            let nv12Bytes = IOSurfaceGetAllocSize(sNV12)
+            #expect(nv12Bytes > 0 && bgraBytes > 0)
+            #expect(Double(nv12Bytes) < Double(bgraBytes) * 0.45)
+        }
+        _ = outBGRA
+
+        // Verify AVAssetWriter records native NV12 (420v) frames cleanly without BGRA conversion
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_nv12_rec_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let recorder = VideoRecorder()
+        let recConfig = RecordingConfig(outputDirectory: tempDir.path, codec: .h264, videoBitrateKbps: 2500, audioBitrateKbps: 128, fileFormat: "mp4")
+        _ = try recorder.startRecording(config: recConfig, resolution: .hd720, fps: 30)
+        let nv12720 = try #require(fastMetal.renderSync(
+            layers: input,
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 1280, height: 720),
+            outputFormat: .nv12VideoRange
+        ))
+        for i in 0..<12 {
+            recorder.appendVideoFrame(nv12720, presentationTime: CMTime(value: CMTimeValue(i * 1000), timescale: 30_000))
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let finishedURL = try #require(await recorder.stopRecording())
+        let asset = AVURLAsset(url: finishedURL)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(tracks.count == 1)
+    }
+
+    // MARK: - 36. Tier 1 FP16 Metal Virtual Background (Zero CoreImage) & Function Constant Specialization
+
+    @Test func testMetalTier1VirtualBackgroundZeroCoreImageAndFunctionConstants() throws {
+        let compositor = StudioCompositor()
+        guard compositor.fastMetal.isAvailable else { return }
+        #expect(!compositor.isCIContextInitialized)
+
+        let basePipelineCount = compositor.fastMetal.specializedPipelineCount
+        #expect(basePipelineCount >= 3)
+
+        // Pure Red foreground source (B=0, G=0, R=255, A=255)
+        let fgPB = try makeBGRAPixelBuffer(width: 128, height: 128) { _, _ in (0, 0, 255, 255) }
+
+        // Synthetic OneComponent8 person matte: center 64x64 = 255 (person), border = 0 (background)
+        var matteOpt: CVPixelBuffer?
+        let matteAttrs: [String: Any] = [
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 128, 128, kCVPixelFormatType_OneComponent8, matteAttrs as CFDictionary, &matteOpt)
+        #expect(status == kCVReturnSuccess)
+        let mattePB = try #require(matteOpt)
+        CVPixelBufferLockBaseAddress(mattePB, [])
+        if let base = CVPixelBufferGetBaseAddress(mattePB)?.assumingMemoryBound(to: UInt8.self) {
+            let stride = CVPixelBufferGetBytesPerRow(mattePB)
+            for y in 0..<128 {
+                for x in 0..<128 {
+                    let inside = (x >= 32 && x < 96 && y >= 32 && y < 96)
+                    base[y * stride + x] = inside ? 255 : 0
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(mattePB, [])
+
+        // 1. Solid Color Virtual Background (Blue replacement) -> center stays Red, corner becomes Blue
+        var solidLayer = SceneLayer(name: "VBG-Solid", sourceID: UUID())
+        solidLayer.virtualBackground.mode = .solidColor
+        solidLayer.virtualBackground.replacementColor = RGBA(r: 0.0, g: 0.0, b: 1.0, a: 1.0)
+        #expect(MetalFastCompositor.canRenderFast(layer: solidLayer, sourceConfig: VideoSourceConfig(name: "Cam", kind: .webcam)))
+
+        let solidMatte = VirtualBackgroundProcessor.FastMatteInput(
+            mattePixelBuffer: mattePB,
+            mode: .solidColor,
+            edgeFeather: 1.0,
+            solidColor: RGBA(r: 0.0, g: 0.0, b: 1.0, a: 1.0)
+        )
+        let outSolid = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: solidLayer, pixelBuffer: fgPB, virtualBGMatte: solidMatte)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        let centerPx = sampleBGRAPixel(from: outSolid, x: 64, y: 64)
+        let cornerPx = sampleBGRAPixel(from: outSolid, x: 8, y: 8)
+        #expect(centerPx.r > 220 && centerPx.b < 30)
+        #expect(cornerPx.b > 220 && cornerPx.r < 30)
+
+        // 2. 1/4-Res Lossless-Compressed Gaussian Blur mode renders cleanly in Tier 1 Metal
+        let blurMatte = VirtualBackgroundProcessor.FastMatteInput(
+            mattePixelBuffer: mattePB,
+            mode: .blur,
+            blurRadius: 18.0,
+            edgeFeather: 1.5
+        )
+        let outBlur = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: solidLayer, pixelBuffer: fgPB, virtualBGMatte: blurMatte)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        let blurCenter = sampleBGRAPixel(from: outBlur, x: 64, y: 64)
+        #expect(blurCenter.r > 200)
+
+        // 3. Function-Constant specialization compiled a dedicated virtualBG variant AND CoreImage stayed uninitialized!
+        #expect(compositor.fastMetal.specializedPipelineCount > basePipelineCount)
+        #expect(!compositor.isCIContextInitialized)
+    }
+
+    // MARK: - 37. Dynamic Consumer-Matched Canvas Resolution & Backwards-Compatible Project Decoding
+
+    @Test func testDynamicConsumerMatchedResolutionAndProjectCodableDefaults() throws {
+        let size4K = CGSize(width: 3840, height: 2160)
+        let size1080 = CGSize(width: 1920, height: 1080)
+
+        // 1. 4K preview-only (no VCam client) -> steps down to 1080p
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: true,
+            needsFullResolution: false,
+            consumerDimensions: nil
+        ) == size1080)
+
+        // 2. 4K with 1080p or 720p Zoom/Meet call -> steps down to 1080p
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: true,
+            needsFullResolution: false,
+            consumerDimensions: (1920, 1080)
+        ) == size1080)
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: true,
+            needsFullResolution: false,
+            consumerDimensions: (1280, 720)
+        ) == size1080)
+
+        // 3. 4K with Recording / RTMP / NDI / Clean Feed -> full 4K
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: true,
+            needsFullResolution: true,
+            consumerDimensions: (1920, 1080)
+        ) == size4K)
+
+        // 4. 4K with 4K consumer -> full 4K
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: true,
+            needsFullResolution: false,
+            consumerDimensions: (3840, 2160)
+        ) == size4K)
+
+        // 5. Auto-match disabled -> always honors full configured 4K
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size4K,
+            autoMatch: false,
+            needsFullResolution: false,
+            consumerDimensions: (1280, 720)
+        ) == size4K)
+
+        // 6. 1080p canvas stays 1080p
+        #expect(StudioProject.resolveEffectiveCanvasSize(
+            configured: size1080,
+            autoMatch: true,
+            needsFullResolution: false,
+            consumerDimensions: nil
+        ) == size1080)
+
+        // 7. Legacy project JSON missing `autoMatchOutputResolution` defaults safely to `true`
+        let legacyProjectJSON = """
+        {
+            "schemaVersion": 2,
+            "name": "Legacy Studio",
+            "resolution": "3840x2160",
+            "frameRate": 30
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(StudioProject.self, from: legacyProjectJSON)
+        #expect(decoded.name == "Legacy Studio")
+        #expect(decoded.resolution == .uhd4K)
+        #expect(decoded.autoMatchOutputResolution == true)
+    }
+
+    // MARK: - 38. Lightweight GitHub Releases Update Checker (Semver & JSON Parsing)
+
+    @Test func testAppUpdateCheckerSemverComparisonAndReleaseParsing() throws {
+        // Semver comparisons
+        #expect(AppUpdateChecker.isNewerVersion("v1.3.0", than: "1.2.1"))
+        #expect(AppUpdateChecker.isNewerVersion("1.2.10", than: "1.2.2"))
+        #expect(AppUpdateChecker.isNewerVersion("v2.0.0", than: "1.9.9"))
+        #expect(!AppUpdateChecker.isNewerVersion("v1.2.1", than: "1.2.1"))
+        #expect(!AppUpdateChecker.isNewerVersion("v1.2.0", than: "1.2.1"))
+        #expect(!AppUpdateChecker.isNewerVersion("1.1.9", than: "1.2.1"))
+
+        // Valid newer release JSON extracts DMG download URL & release notes
+        let newerJSON = """
+        {
+            "tag_name": "v1.3.0",
+            "html_url": "https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.3.0",
+            "body": "## What's New\\n- Faster startup",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.3.0/SHA256SUMS.txt"
+                },
+                {
+                    "name": "PrismCamStudio-1.3.0-arm64.dmg",
+                    "browser_download_url": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.3.0/PrismCamStudio-1.3.0-arm64.dmg"
+                }
+            ]
+        }
+        """.data(using: .utf8)!
+
+        let parsed = try #require(AppUpdateChecker.parseLatestRelease(from: newerJSON, currentVersion: "1.2.1"))
+        #expect(parsed.version == "1.3.0")
+        #expect(parsed.tagName == "v1.3.0")
+        #expect(parsed.dmgDownloadURL?.lastPathComponent == "PrismCamStudio-1.3.0-arm64.dmg")
+        #expect(parsed.preferredDownloadURL == parsed.dmgDownloadURL)
+        #expect(parsed.releaseNotes.contains("Faster startup"))
+
+        // Same version returns nil (already up to date)
+        #expect(AppUpdateChecker.parseLatestRelease(from: newerJSON, currentVersion: "1.3.0") == nil)
+
+        // Draft and prerelease payloads are safely ignored
+        let prereleaseJSON = """
+        {
+            "tag_name": "v2.0.0-beta.1",
+            "html_url": "https://github.com/prismcam-studio/prismcam-studio/releases/tag/v2.0.0-beta.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": []
+        }
+        """.data(using: .utf8)!
+        #expect(AppUpdateChecker.parseLatestRelease(from: prereleaseJSON, currentVersion: "1.2.1") == nil)
+    }
+
+    // MARK: - 39. Security Defaults, Secret Redaction, Untrusted Import Guard & URL Scheme Allowlist
+
+    @Test func testSecurityDefaultsSecretRedactionAndImportGuard() throws {
+        // 1. Default project keeps LAN broadcast & remote LAN sharing OFF, and uses RTMPS for YouTube/Twitch
+        let fresh = StudioProject()
+        #expect(fresh.lanBroadcastEnabled == false)
+        #expect(fresh.lanBroadcastAllowRemoteNetwork == false)
+        #expect(StreamPlatformPreset.youtube.defaultIngestURL.hasPrefix("rtmps://"))
+        #expect(StreamPlatformPreset.twitch.defaultIngestURL.hasPrefix("rtmps://"))
+
+        // Legacy JSON missing lanBroadcastEnabled decodes safely to false
+        let minimalJSON = "{\"schemaVersion\":2,\"name\":\"Old\"}".data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(StudioProject.self, from: minimalJSON)
+        #expect(decodedLegacy.lanBroadcastEnabled == false)
+        #expect(decodedLegacy.lanBroadcastAllowRemoteNetwork == false)
+
+        // 2. Export redaction strips stream keys, camera passwords, URL credentials, webhooks, and broadcast toggles
+        var sensitive = StudioProject()
+        sensitive.lanBroadcastEnabled = true
+        sensitive.lanBroadcastAllowRemoteNetwork = true
+        sensitive.ndiOutputEnabled = true
+        sensitive.motionDetection.webhookURL = "https://hooks.internal.example/secret"
+        sensitive.motionDetection.alertEmailAddress = "user@example.com"
+        sensitive.rtmpDestinations = [
+            RTMPDestination(name: "YT", platform: .youtube, streamKey: "super-secret-yt-key")
+        ]
+        let ipCam = VideoSourceConfig(
+            name: "Office Cam",
+            kind: .ipCamera,
+            streamURL: "rtsp://admin:hunter2@192.168.1.50:554/stream1",
+            streamUsername: "admin",
+            streamPassword: "cam-secret-password"
+        )
+        let webSrc = VideoSourceConfig(name: "Widget", kind: .webPage, webURL: "https://example.com")
+        let camSrc = VideoSourceConfig(name: "Webcam", kind: .webcam)
+        sensitive.sources = [ipCam, webSrc, camSrc]
+
+        let exported = sensitive.redactedForExport()
+        #expect(exported.rtmpDestinations.first?.streamKey == "")
+        #expect(exported.sources.first?.streamPassword == nil)
+        #expect(exported.sources.first?.streamURL?.contains("hunter2") == false)
+        #expect(exported.motionDetection.webhookURL == nil)
+        #expect(exported.motionDetection.alertEmailAddress == nil)
+        #expect(exported.lanBroadcastEnabled == false)
+        #expect(exported.lanBroadcastAllowRemoteNetwork == false)
+        #expect(exported.ndiOutputEnabled == false)
+
+        // 3. Untrusted import guard sanitizes recording path outside home, strips broadcast/webhooks, and defers network sources
+        sensitive.recording.outputDirectory = "/etc/evil_recordings"
+        let (sanitized, deferred) = sensitive.sanitizedForUntrustedImport(
+            homeDirectory: "/Users/testuser",
+            defaultRecordingDirectory: "/Users/testuser/Movies/PrismCam Studio"
+        )
+        #expect(sanitized.lanBroadcastEnabled == false)
+        #expect(sanitized.ndiOutputEnabled == false)
+        #expect(sanitized.motionDetection.webhookURL == nil)
+        #expect(sanitized.recording.outputDirectory == "/Users/testuser/Movies/PrismCam Studio")
+        #expect(deferred.contains(ipCam.id))
+        #expect(deferred.contains(webSrc.id))
+        #expect(!deferred.contains(camSrc.id))
+
+        // 4. IP Camera / Network URL scheme allowlist blocks file:, tcp:, udp:, pipe:
+        #expect(IPCameraAndNetworkProvider.isAllowedStreamURL("rtsp://192.168.1.10:554/live"))
+        #expect(IPCameraAndNetworkProvider.isAllowedStreamURL("https://cam.local/live.mjpg"))
+        #expect(!IPCameraAndNetworkProvider.isAllowedStreamURL("file:///etc/passwd"))
+        #expect(!IPCameraAndNetworkProvider.isAllowedStreamURL("tcp://127.0.0.1:9999"))
+        #expect(!IPCameraAndNetworkProvider.isAllowedStreamURL("udp://239.0.0.1:1234"))
+    }
+
+    // MARK: - 40. LAN Broadcaster Live Auth, Anti-DNS-Rebinding Host Check & Zero CORS *
+
+    @Test func testLANBroadcasterAuthHostValidationAndNoCORS() throws {
+        let ciContext = makeTestCIContext()
+        let broadcaster = LANBroadcaster(serviceName: "PrismCam Security Test")
+        broadcaster.start(port: 0, allowRemoteNetwork: false)
+        defer { broadcaster.stop() }
+
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline && broadcaster.activePort == nil {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        let port = try #require(broadcaster.activePort)
+        let token = broadcaster.accessToken
+        #expect(token.count >= 32)
+
+        // Push a frame so /frame.jpg is ready
+        let ci = CIImage(color: .green).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 36))
+        if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+            broadcaster.pushFrame(cgImage: cg)
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+
+        func curlRequest(_ extraArgs: [String], url: String) throws -> String {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            p.arguments = ["-sS", "-i", "--max-time", "3"] + extraArgs + [url]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+
+        // 1. Missing token -> 401 Unauthorized and NO Access-Control-Allow-Origin
+        let noAuth = try curlRequest([], url: "http://127.0.0.1:\(port)/status")
+        #expect(noAuth.contains("401 Unauthorized"))
+        #expect(!noAuth.localizedCaseInsensitiveContains("Access-Control-Allow-Origin"))
+        #expect(!noAuth.localizedCaseInsensitiveContains("Access-Control-Allow-Private-Network"))
+
+        // 2. Spoofed Host header (DNS rebinding) -> 403 Forbidden even with valid token
+        let badHost = try curlRequest(["-H", "Host: evil.attacker.example", "-H", "X-PrismCam-Token: \(token)"], url: "http://127.0.0.1:\(port)/status")
+        #expect(badHost.contains("403 Forbidden"))
+
+        // 3. Valid token + valid Host -> 200 OK with no CORS wildcard
+        let goodStatus = try curlRequest(["-H", "X-PrismCam-Token: \(token)"], url: "http://127.0.0.1:\(port)/status")
+        #expect(goodStatus.contains("200 OK"))
+        #expect(goodStatus.contains("\"running\":true"))
+        #expect(!goodStatus.localizedCaseInsensitiveContains("Access-Control-Allow-Origin"))
+    }
+
+    // MARK: - 41. Size-Keyed Studio Mode Textures, Multi-Layer Blur Isolation & Zero-Copy IOSurface Overlays
+
+    @Test func testSizeKeyedTexturesMultiLayerBlurAndIOSurfaceOverlays() throws {
+        let compositor = MetalFastCompositor()
+        guard compositor.isAvailable else { return }
+
+        func makeBGRA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) throws -> CVPixelBuffer {
+            var pbOpt: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+            let pb = try #require(pbOpt)
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
+                let stride = CVPixelBufferGetBytesPerRow(pb)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let off = y * stride + x * 4
+                        base[off] = b
+                        base[off + 1] = g
+                        base[off + 2] = r
+                        base[off + 3] = 255
+                    }
+                }
+            }
+            return pb
+        }
+
+        let bgra1 = try makeBGRA(width: 128, height: 72, r: 220, g: 40, b: 40)
+        let bgra2 = try makeBGRA(width: 128, height: 72, r: 40, g: 60, b: 220)
+
+        // 1. Alternating Studio Mode NV12 sizes (1920x1080 <-> 1280x720) keep both composite textures cached
+        let layerA = SceneLayer(name: "A", sourceID: UUID())
+        let inputA = [MetalFastCompositor.FastLayerInput(layer: layerA, pixelBuffer: bgra1)]
+        for _ in 0..<4 {
+            let p1080 = compositor.renderSync(layers: inputA, backgroundColor: .black, overlayCGImage: nil, canvasSize: CGSize(width: 640, height: 360), outputFormat: .nv12VideoRange)
+            let p720 = compositor.renderSync(layers: inputA, backgroundColor: .black, overlayCGImage: nil, canvasSize: CGSize(width: 320, height: 180), outputFormat: .nv12VideoRange)
+            #expect(p1080 != nil && p720 != nil)
+        }
+        #expect(compositor.cachedCompositeTextureCount == 2)
+
+        // 2. Two simultaneous blurred virtual-background layers allocate distinct blur pairs (zero overwrite)
+        var matteOpt: CVPixelBuffer?
+        let mAttrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferMetalCompatibilityKey as String: true]
+        CVPixelBufferCreate(kCFAllocatorDefault, 64, 36, kCVPixelFormatType_OneComponent8, mAttrs as CFDictionary, &matteOpt)
+        let matte = try #require(matteOpt)
+        let vbgBlur = VirtualBackgroundProcessor.FastMatteInput(mattePixelBuffer: matte, mode: .blur, blurRadius: 15, edgeFeather: 1.0)
+        let twoBlurInputs = [
+            MetalFastCompositor.FastLayerInput(layer: SceneLayer(name: "Left", sourceID: UUID(), transform: LayerTransform(rect: NormalizedRect(x: 0, y: 0, width: 0.5, height: 1))), pixelBuffer: bgra1, virtualBGMatte: vbgBlur),
+            MetalFastCompositor.FastLayerInput(layer: SceneLayer(name: "Right", sourceID: UUID(), transform: LayerTransform(rect: NormalizedRect(x: 0.5, y: 0, width: 0.5, height: 1))), pixelBuffer: bgra2, virtualBGMatte: vbgBlur)
+        ]
+        let blurredOut = compositor.renderSync(layers: twoBlurInputs, backgroundColor: .black, overlayCGImage: nil, canvasSize: CGSize(width: 320, height: 180), outputFormat: .bgra32)
+        #expect(blurredOut != nil)
+        #expect(compositor.cachedBlurPairCount >= 2)
+
+        // 3. Zero-copy IOSurface overlay rendering composites cleanly in Metal
+        let overlayRenderer = OverlayAndWhiteboardRenderer()
+        var overlays = OverlayStack()
+        overlays.clock.enabled = true
+        overlays.textItems = [TextOverlayItem(enabled: true, text: "ZERO-COPY OVERLAY", isScrollingTicker: true)]
+        let ovPB = try #require(overlayRenderer.renderOverlaysPixelBuffer(overlays, size: CGSize(width: 320, height: 180), elapsedTime: 1.25))
+        #expect(CVPixelBufferGetIOSurface(ovPB) != nil)
+        let composited = compositor.renderSync(layers: inputA, backgroundColor: .black, overlayCGImage: nil, overlayPixelBuffer: ovPB, canvasSize: CGSize(width: 320, height: 180), outputFormat: .nv12VideoRange)
+        #expect(composited != nil)
+    }
+
+    // MARK: - 42. Official GPLv3 License, Private SharedFrameBridge & NDI Root-Path Guard
+
+    @Test func testLicensePrivateTempBridgeAndSecurityGuards() throws {
+        // 1. SharedFrameBridge never falls back to world-writable /tmp/prismcam_frame_bridge.shm
+        #expect(!SharedFrameBridge.defaultSharedFileURL.path.hasPrefix("/tmp/"))
+
+        // 2. SharedFrameBridge creates files with 0600 permissions
+        let privateBridgeURL = FileManager.default.temporaryDirectory.appendingPathComponent("prismcam_sec_test_\(UUID().uuidString).shm")
+        defer { try? FileManager.default.removeItem(at: privateBridgeURL) }
+        let bridge = SharedFrameBridge(fileURL: privateBridgeURL)
+        #expect(bridge.openForWriting())
+        defer { bridge.close() }
+        var st = stat()
+        #expect(stat(privateBridgeURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // 3. NDI library search paths exclude user-writable Homebrew/usr-local folders
+        for path in NDIOutputBroadcaster.defaultLibrarySearchPaths + NDISourceProvider.runtimeSearchPaths {
+            #expect(!path.contains("/opt/homebrew"))
+            #expect(!path.contains("/usr/local"))
+        }
+
+        // 4. Official verbatim 674-line GNU GPLv3 LICENSE check
+        let repoLicense = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("LICENSE")
+        if FileManager.default.fileExists(atPath: repoLicense.path) {
+            let text = try String(contentsOf: repoLicense, encoding: .utf8)
+            let lineCount = text.components(separatedBy: .newlines).filter { !$0.isEmpty || true }.count
+            #expect(lineCount >= 670)
+            #expect(text.contains("GNU GENERAL PUBLIC LICENSE"))
+            #expect(text.contains("16. Limitation of Liability."))
+        }
+    }
+}

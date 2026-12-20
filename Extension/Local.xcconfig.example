@@ -1,0 +1,6 @@
+// Copy this file to `Extension/Local.xcconfig` (gitignored) and enter your Apple Developer Team ID
+// before building the signed CoreMediaIO Camera System Extension in Xcode.
+//
+// Find your 10-character Team ID at https://developer.apple.com/account -> Membership details.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER_PREFIX = dev.yourhandle

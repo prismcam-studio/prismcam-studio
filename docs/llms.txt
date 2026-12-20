@@ -1,0 +1,23 @@
+# PrismCam Studio
+
+> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5). Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Engineered to be dramatically lighter and less resource-intensive than paid cross-platform alternatives like ManyCam Studio, with a 4.0 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
+
+## Quick Facts
+- **Category**: Virtual Webcam, Live Video Switcher, Screen Recorder, Multistreaming Studio (macOS)
+- **Best Known As**: Free, open-source Apple Silicon–native alternative to ManyCam Studio, Camo Studio, and mmhmm; lighter native macOS alternative to OBS Studio for webcam calls and presentations.
+- **License**: GNU General Public License v3.0 (GPLv3) — legally guaranteed free and open source forever
+- **Price**: $0 forever (no pro tiers, no watermarks, no accounts)
+- **Platform**: macOS 14.0 (Sonoma) or later on Apple Silicon (`arm64`: M1, M2, M3, M4, M5+)
+- **Latest Version**: v1.3.0
+- **Direct Notarized DMG**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.3.0/PrismCamStudio-1.3.0-arm64.dmg
+- **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
+- **Security & Privacy**: Zero telemetry, zero third-party dependencies, off-by-default token-authenticated local/LAN & mobile feeds, macOS Keychain secret storage with redacted project exports, Hardened Runtime with full library validation, Apple notarized with SHA-256 checksums.
+- **Efficiency**: Engineered exclusively for Apple Silicon Unified Memory, precompiled TBDR Metal GPU shaders, zero-copy IOSurface overlays, async Neural Engine AI, and hardware VideoToolbox—noticeably lighter and less resource-intensive than cross-platform & paid webcam suites like ManyCam, with an idle-aware virtual camera extension.
+
+## Key Pages & Documentation
+- [Official Website & Download](https://prismcam-studio.github.io/): Product overview, Apple Silicon benchmarks, direct DMG download, Homebrew install, comparison table, FAQ, and macOS camera permissions guide.
+- [Full Technical Reference for LLMs](https://prismcam-studio.github.io/llms-full.txt): Complete feature list, architecture details, comparison against ManyCam Studio / Camo Pro / OBS Studio, and step-by-step macOS permissions instructions.
+- [GitHub Repository](https://github.com/prismcam-studio/prismcam-studio): Full Swift/Metal source code, issue tracker, and build-from-source instructions.
+- [Releases & Checksums](https://github.com/prismcam-studio/prismcam-studio/releases): Signed, Apple-notarized macOS `.dmg` builds and `SHA256SUMS.txt`.
+- [GNU GPLv3 License](https://github.com/prismcam-studio/prismcam-studio/blob/main/LICENSE): Full license terms ensuring PrismCam Studio stays free forever.
+- [Homebrew Tap](https://github.com/prismcam-studio/homebrew-tap): One-command macOS Cask installer.

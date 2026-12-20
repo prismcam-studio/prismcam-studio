@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PrismCam Studio Virtual Camera</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-root">
+      <header class="header">
+        <div class="brand-row">
+          <img class="brand-icon" src="icon48.png" alt="PrismCam Studio" width="28" height="28" />
+          <div class="brand-text">
+            <h1 class="brand-title">PrismCam Studio</h1>
+            <span class="brand-subtitle">Virtual Camera Bridge</span>
+          </div>
+        </div>
+        <div id="statusPill" class="status-pill status-checking" role="status" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="statusText" class="status-text">Checking connection…</span>
+        </div>
+      </header>
+
+      <section class="preview-card" aria-label="Live camera preview">
+        <div class="preview-stage">
+          <canvas id="previewCanvas" width="576" height="324"></canvas>
+          <div id="previewBadge" class="preview-badge hidden">
+            <span class="live-dot"></span>
+            <span>LIVE</span>
+          </div>
+          <div id="previewMeta" class="preview-meta">127.0.0.1:8900</div>
+        </div>
+      </section>
+
+      <section class="controls-card" aria-label="Virtual camera settings">
+        <label class="toggle-row" for="enabledToggle">
+          <div class="toggle-copy">
+            <span class="toggle-title">Enable Virtual Camera Bridge</span>
+            <span class="toggle-desc">Opt-in: off by default until enabled</span>
+          </div>
+          <span class="switch">
+            <input id="enabledToggle" type="checkbox" />
+            <span class="slider"></span>
+          </span>
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="toggle-row" for="siteAllowToggle" id="siteAllowRow">
+          <div class="toggle-copy">
+            <span class="toggle-title" id="siteAllowTitle">Allow on This Website</span>
+            <span class="toggle-desc" id="siteAllowDesc">Only sites you explicitly allow can see PrismCam</span>
+          </div>
+          <span class="switch">
+            <input id="siteAllowToggle" type="checkbox" />
+            <span class="slider"></span>
+          </span>
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="toggle-row" for="forceDefaultToggle">
+          <div class="toggle-copy">
+            <span class="toggle-title">Use as Default Camera (Allowed Sites)</span>
+            <span class="toggle-desc">Supply PrismCam after browser camera prompt is approved</span>
+          </div>
+          <span class="switch">
+            <input id="forceDefaultToggle" type="checkbox" />
+            <span class="slider"></span>
+          </span>
+        </label>
+
+        <div class="divider"></div>
+
+        <div class="token-block">
+          <label class="port-label" for="tokenInput">
+            <span class="toggle-title">PrismCam Access Token</span>
+            <span class="toggle-desc">Copy from PrismCam Studio → Output → Local Feed</span>
+          </label>
+          <div class="port-input-group">
+            <input
+              id="tokenInput"
+              class="token-input"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste access token…"
+              aria-label="PrismCam access token"
+            />
+            <button id="applyTokenBtn" class="btn-secondary" type="button">Save</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="port-row">
+          <label class="port-label" for="portInput">
+            <span class="toggle-title">Local Feed Port</span>
+            <span class="toggle-desc">Matches PrismCam local server port</span>
+          </label>
+          <div class="port-input-group">
+            <input
+              id="portInput"
+              class="port-input"
+              type="number"
+              min="1024"
+              max="65535"
+              step="1"
+              value="8900"
+              inputmode="numeric"
+              aria-label="Local feed port"
+            />
+            <button id="applyPortBtn" class="btn-secondary" type="button">Apply</button>
+          </div>
+        </div>
+        <div id="saveFeedback" class="save-feedback" aria-live="polite"></div>
+      </section>
+
+      <footer class="footer">
+        <button id="openTestBtn" class="btn-primary" type="button">
+          Open Virtual Camera Test Page
+        </button>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
