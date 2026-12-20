@@ -298,10 +298,30 @@ public struct AutomationAndSettingsView: View {
             }
 
             HStack(spacing: 5) {
-                modifierPill("⌃", isOn: itemBinding.control, help: "Control")
+                modifierPill(
+                    "⌃",
+                    isOn: Binding(
+                        get: { itemBinding.wrappedValue.control },
+                        set: { newVal in
+                            guard newVal || itemBinding.wrappedValue.command else { return }
+                            itemBinding.control.wrappedValue = newVal
+                        }
+                    ),
+                    help: itemBinding.wrappedValue.command ? "Control" : "Control (required unless ⌘ is enabled)"
+                )
                 modifierPill("⌥", isOn: itemBinding.option, help: "Option")
                 modifierPill("⇧", isOn: itemBinding.shift, help: "Shift")
-                modifierPill("⌘", isOn: itemBinding.command, help: "Command")
+                modifierPill(
+                    "⌘",
+                    isOn: Binding(
+                        get: { itemBinding.wrappedValue.command },
+                        set: { newVal in
+                            guard newVal || itemBinding.wrappedValue.control else { return }
+                            itemBinding.command.wrappedValue = newVal
+                        }
+                    ),
+                    help: itemBinding.wrappedValue.control ? "Command" : "Command (required unless ⌃ is enabled)"
+                )
 
                 Spacer()
 
@@ -327,6 +347,12 @@ public struct AutomationAndSettingsView: View {
                 .font(.caption.monospaced().weight(.bold))
                 .multilineTextAlignment(.center)
                 .frame(width: 38)
+            }
+
+            if !itemBinding.wrappedValue.command && !itemBinding.wrappedValue.control {
+                Label("Enable ⌘ or ⌃ — Shift/Option-only global hotkeys are blocked for safety.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
             }
         }
         .padding(8)

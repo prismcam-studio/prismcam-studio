@@ -272,19 +272,64 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         return version
     }
 
-    /// Automatically upgrades an already-approved system extension when a newer embedded build is bundled.
+    /// Reads `CFBundleShortVersionString` from the embedded `.systemextension`'s `Info.plist`, if present.
+    public var embeddedExtensionShortVersion: String? {
+        let plistURL = embeddedExtensionURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = dict["CFBundleShortVersionString"] as? String else {
+            return nil
+        }
+        return version
+    }
+
+    public static let activatedExtensionVersionDefaultsKey = "PrismCamActivatedExtensionVersion"
+
+    /// Pure version-comparison helper: returns `true` only when an existing, already-registered
+    /// system extension is older than the version embedded inside this app bundle.
+    public static func isExtensionUpdateNeeded(
+        isBundled: Bool,
+        isRegistered: Bool,
+        embeddedVersion: String?,
+        activatedVersion: String?
+    ) -> Bool {
+        guard isBundled, isRegistered,
+              let embedded = embeddedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !embedded.isEmpty else {
+            return false
+        }
+        let activated = activatedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if activated.isEmpty {
+            // Extension is registered in macOS, but was installed prior to version tracking (<= v1.2.x / build 5)
+            return true
+        }
+        if let embInt = Int(embedded), let actInt = Int(activated) {
+            return actInt < embInt
+        }
+        return activated != embedded
+    }
+
+    /// Non-blocking check indicating whether the app bundles a newer Camera Extension than the one
+    /// currently activated on this Mac. Never auto-submits an activation request at launch.
+    public var hasExtensionUpdateAvailable: Bool {
+        Self.isExtensionUpdateNeeded(
+            isBundled: isExtensionBundled,
+            isRegistered: Self.isVirtualCameraRegisteredInSystem(),
+            embeddedVersion: embeddedExtensionBundleVersion,
+            activatedVersion: UserDefaults.standard.string(forKey: Self.activatedExtensionVersionDefaultsKey)
+        )
+    }
+
+    /// Explicitly submits a replacement request when the user clicks "Update Extension".
     public func upgradeExtensionIfNeeded() {
-        guard isExtensionBundled,
-              Self.isVirtualCameraRegisteredInSystem(),
+        guard hasExtensionUpdateAvailable,
               let embeddedVer = embeddedExtensionBundleVersion else {
             return
         }
-        let defaultsKey = "PrismCamActivatedExtensionVersion"
-        let lastActivated = UserDefaults.standard.string(forKey: defaultsKey)
-        if lastActivated != embeddedVer {
-            Self.logger.info("Upgrading PrismCam Virtual Camera extension to build \(embeddedVer)")
-            installExtension()
-        }
+        Self.logger.info("User-initiated upgrade of PrismCam Virtual Camera extension to build \(embeddedVer)")
+        installExtension()
     }
     /// Re-checks whether macOS currently exposes "PrismCam Studio Virtual Camera" as a capture device.
     public func refreshRegistrationState() {

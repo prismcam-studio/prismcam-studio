@@ -171,6 +171,12 @@ public final class StudioEngine: ObservableObject {
         didSet { syncRenderSnapshot() }
     }
     @Published public var virtualCamStatusMessage: String = ""
+    @Published public var hasCameraExtensionUpdateAvailable: Bool = false
+
+    // Live Local MCP server & connected AI client session status
+    @Published public var isMCPServerRunning: Bool = false
+    @Published public var activeMCPClientName: String? = nil
+    @Published public var mcpSnapshotPulseActive: Bool = false
 
     // Lightweight GitHub Releases update checker state
     @Published public var availableUpdate: AppReleaseInfo?
@@ -400,8 +406,10 @@ public final class StudioEngine: ObservableObject {
     private func wireSubsystems() {
         virtualCamera.onStateChanged = { [weak self] state, message in
             Task { @MainActor [weak self] in
-                self?.telemetry.virtualCameraState = state
-                self?.virtualCamStatusMessage = message
+                guard let self else { return }
+                self.telemetry.virtualCameraState = state
+                self.virtualCamStatusMessage = message
+                self.hasCameraExtensionUpdateAvailable = self.virtualCamera.hasExtensionUpdateAvailable
             }
         }
 
@@ -484,6 +492,7 @@ public final class StudioEngine: ObservableObject {
         compositor.configurePixelBufferPool(for: project.resolution)
         sourceManager.setPreferredCapture(resolution: project.resolution, fps: project.frameRate.rawValue)
         virtualCamera.isEnabled = project.virtualCameraEnabled
+        hasCameraExtensionUpdateAvailable = virtualCamera.hasExtensionUpdateAvailable
         syncAllSources()
         syncAudioChannels()
         audioMixer.configureVirtualAudioOutput(
@@ -1272,6 +1281,12 @@ public final class StudioEngine: ObservableObject {
         }
     }
 
+    public func endStroke() {
+        if drawTargetWhiteboard, activeWhiteboardSourceID != nil {
+            markThumbnailVisualChanged()
+        }
+    }
+
     public func undoStroke() {
         if drawTargetWhiteboard, let wbID = activeWhiteboardSourceID {
             guard var strokes = project.whiteboardStrokes[wbID], let last = strokes.popLast() else { return }
@@ -1755,12 +1770,20 @@ public final class StudioEngine: ObservableObject {
         if enabled {
             configureMCPServerHandlers()
             mcpServer.start(port: project.mcpServerPort)
-            notify("Local AI Bridge (MCP) active on 127.0.0.1:\(project.mcpServerPort)")
+            notify("Starting Local AI Bridge (MCP) on 127.0.0.1:\(project.mcpServerPort)…")
         } else {
             mcpServer.stop()
+            isMCPServerRunning = false
+            activeMCPClientName = nil
             notify("Local AI Bridge (MCP) stopped.")
         }
         saveProjectQuietly()
+    }
+
+    public func disconnectActiveMCPSessions() {
+        mcpServer.disconnectAllSessions()
+        activeMCPClientName = nil
+        notify("Disconnected active AI (MCP) session — next client will require approval.")
     }
 
     /// Safely adds or updates ONLY the `"prismcam-studio"` entry inside Claude Desktop's config
@@ -1822,11 +1845,60 @@ public final class StudioEngine: ObservableObject {
     }
 
     private func configureMCPServerHandlers() {
+        mcpServer.onRunningStateChanged = { [weak self] running in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isMCPServerRunning = running
+                if !running {
+                    self.activeMCPClientName = nil
+                    if self.project.mcpServerEnabled, let err = self.mcpServer.lastError, !err.isEmpty {
+                        self.notify("Local AI Bridge failed to bind port \(self.project.mcpServerPort): \(err)")
+                    }
+                }
+            }
+        }
+        mcpServer.onActiveSessionChanged = { [weak self] session in
+            Task { @MainActor [weak self] in
+                self?.activeMCPClientName = session?.clientName
+            }
+        }
+        mcpServer.onApproveSession = { [weak self] info in
+            guard let engine = self else { return false }
+            return await MainActor.run {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Allow \"\(info.clientName)\" to control PrismCam Studio?"
+                let pidLine = info.parentPID > 0 ? " (PID \(info.parentPID))" : ""
+                alert.informativeText = """
+                A local process is requesting MCP access to PrismCam Studio:
+                • App: \(info.clientName)\(pidLine)
+                • Path: \(info.clientPath)
+
+                While connected, it can capture snapshots of your full program output (including any shared screen), tune picture & camera settings, and switch presets until you disconnect or turn off Local AI Bridge.
+                """
+                alert.addButton(withTitle: "Allow for This Session")
+                alert.addButton(withTitle: "Deny")
+                let approved = alert.runModal() == .alertFirstButtonReturn
+                if approved {
+                    engine.notify("AI client approved: \(info.clientName)")
+                } else {
+                    engine.notify("Blocked MCP connection from \(info.clientName).")
+                }
+                return approved
+            }
+        }
         mcpServer.configure(handlers: LocalMCPServer.ToolHandlers(
             captureSnapshotJPEG: { [weak self] in
                 guard let engine = self else { return nil }
                 return await MainActor.run {
-                    engine.notify("AI Studio Director (MCP) captured a live program snapshot.")
+                    engine.mcpSnapshotPulseActive = true
+                    Task { @MainActor [weak engine] in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        engine?.mcpSnapshotPulseActive = false
+                    }
+                    let who = engine.activeMCPClientName ?? "AI Studio Director"
+                    engine.notify("\(who) (MCP) captured a live program snapshot.")
                     return engine.captureVisionSnapshotJPEG(maxWidth: 768)
                 }
             },
@@ -2288,22 +2360,11 @@ public final class StudioEngine: ObservableObject {
 
         var usedFastPath = false
         if let fastInputs {
-            let overlayLease = compositor.overlayRenderer.renderOverlaysPixelBufferWithLease(
-                overlays,
-                size: canvasSize,
-                elapsedTime: elapsed
-            )
-            let overlayPB = overlayLease?.pixelBuffer
-            var leaseTransferredToGPU = false
-            defer {
-                if !leaseTransferredToGPU {
-                    overlayLease?.release()
-                }
-            }
+            let hasVisibleOverlay = compositor.overlayRenderer.hasActiveOverlay(overlays, elapsedTime: elapsed)
 
             // TIER 0: Pure Zero-Copy Direct Camera Passthrough (0% GPU shader work!)
             // Applies when 1 clean unmodified layer has no overlays, no Virtual BG, and matches active consumers.
-            if fastInputs.count == 1, overlayPB == nil {
+            if fastInputs.count == 1, !hasVisibleOverlay {
                 let item = fastInputs[0]
                 let t = item.layer.transform
                 let hw = item.hardwareSettings
@@ -2335,18 +2396,24 @@ public final class StudioEngine: ObservableObject {
             }
 
             // TIER 1: Custom Fused Apple Silicon TBDR Metal Uber-Shader (FP16 + Function Constants + NV12/BGRA, 0% CoreImage!)
+            // Rasterizes overlays lazily ONLY after acquiring a free GPU slot (zero wasted CPU work on dropped frames).
             if !usedFastPath {
-                leaseTransferredToGPU = true
                 usedFastPath = compositor.fastMetal.renderAsync(
                     layers: fastInputs,
                     backgroundColor: programPreset.backgroundColor,
                     overlayCGImage: nil,
-                    overlayPixelBuffer: overlayPB,
+                    overlayPixelBufferProvider: hasVisibleOverlay ? { [overlayRenderer = compositor.overlayRenderer] in
+                        guard let lease = overlayRenderer.renderOverlaysPixelBufferWithLease(
+                            overlays,
+                            size: canvasSize,
+                            elapsedTime: elapsed
+                        ) else {
+                            return nil
+                        }
+                        return (lease.pixelBuffer, { lease.release() })
+                    } : nil,
                     canvasSize: canvasSize,
-                    outputFormat: preferredOutputFormat,
-                    overlayCompletion: {
-                        overlayLease?.release()
-                    }
+                    outputFormat: preferredOutputFormat
                 ) { renderedPB in
                     publishBuffer(renderedPB, mediaPTS)
                 }

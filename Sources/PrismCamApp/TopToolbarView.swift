@@ -344,6 +344,69 @@ public struct TopToolbarView: View {
 
     private var rightSection: some View {
         HStack(spacing: 6) {
+            // Persistent AI Client Connected Indicator (always visible while an MCP client session is active)
+            if engine.isMCPServerRunning, let aiClient = engine.activeMCPClientName {
+                Menu {
+                    Text("Connected AI: \(aiClient)")
+                    Text("Can view program snapshots, adjust picture settings & switch scenes")
+                    Divider()
+                    Button(role: .destructive) {
+                        engine.disconnectActiveMCPSessions()
+                    } label: {
+                        Label("Disconnect AI Session", systemImage: "xmark.circle")
+                    }
+                    Button(role: .destructive) {
+                        engine.setMCPServerEnabled(false)
+                    } label: {
+                        Label("Turn Off Local AI Bridge (MCP)", systemImage: "power")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(engine.mcpSnapshotPulseActive ? Color.orange : Color.cyan)
+                            .frame(width: 6.5, height: 6.5)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("AI: \(aiClient)")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(
+                            engine.mcpSnapshotPulseActive
+                                ? Color.orange.opacity(0.92)
+                                : Color.indigo.opacity(0.88)
+                        )
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("\(aiClient) is connected via Local AI Bridge (MCP). Click to disconnect.")
+            }
+
+            // Non-blocking Camera Extension update pill (shown only if installed extension is older than bundled build)
+            if engine.hasCameraExtensionUpdateAvailable {
+                Button {
+                    engine.openProTab(.broadcast)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("Ext Update")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.orange.opacity(0.92)))
+                }
+                .buttonStyle(.plain)
+                .help("Camera extension update available — install when you're not in a video call")
+            }
+
             // Subtle update pill (shown ONLY when a newer GitHub Release exists and isn't dismissed)
             if let update = engine.availableUpdate, engine.dismissedUpdateTag != update.tagName {
                 Button {

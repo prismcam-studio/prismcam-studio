@@ -47,19 +47,30 @@ public struct SimpleStudioInspectorView: View {
                 Text("AI Picture & Studio Director")
                     .font(.system(size: 12.5, weight: .bold))
                 Spacer()
-                if engine.project.mcpServerEnabled {
+                if engine.isMCPServerRunning {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(Color.green)
+                            .fill(engine.activeMCPClientName != nil ? Color.cyan : Color.green)
                             .frame(width: 6, height: 6)
-                        Text("MCP LIVE")
+                        Text(engine.activeMCPClientName != nil ? "AI ACTIVE" : "MCP LIVE")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                     }
-                    .foregroundStyle(Color.green)
+                    .foregroundStyle(engine.activeMCPClientName != nil ? Color.cyan : Color.green)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.15), in: Capsule())
-                    .help("Local MCP server active on 127.0.0.1:\(engine.project.mcpServerPort)")
+                    .background((engine.activeMCPClientName != nil ? Color.cyan : Color.green).opacity(0.16), in: Capsule())
+                    .help(
+                        engine.activeMCPClientName.map { "\($0) is connected on 127.0.0.1:\(engine.project.mcpServerPort)" }
+                            ?? "Local MCP server listening on 127.0.0.1:\(engine.project.mcpServerPort)"
+                    )
+                } else if engine.project.mcpServerEnabled {
+                    Text("MCP ERROR")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .help(engine.mcpServer.lastError ?? "Local MCP server failed to bind port \(engine.project.mcpServerPort)")
                 } else {
                     Text("ON-DEVICE")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))

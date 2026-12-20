@@ -3382,4 +3382,114 @@ struct PrismCamStudioTests {
         let badNonceResp = getHandshake(path: "/prismcam-handshake?nonce=short")
         #expect(badNonceResp.contains("400 Bad Request"))
     }
+
+    // MARK: - 49. v1.6.0 Hardening (CMIO Stall Disconnect, Ext Version Detection, MCP Per-Session Approval, URL Query @ & Lazy Overlays)
+
+    @Test func testV16CMIOStallExtensionUpdateMCPSessionApprovalAndURLQueryAt() throws {
+        // 1. CMIO queue-stall disconnect threshold (>= 3.0s continuous full queue triggers disconnect)
+        #expect(CMIOSinkClient.shouldDisconnectForQueueStall(fullSince: nil, now: 100.0) == false)
+        #expect(CMIOSinkClient.shouldDisconnectForQueueStall(fullSince: 100.0, now: 102.5) == false)
+        #expect(CMIOSinkClient.shouldDisconnectForQueueStall(fullSince: 100.0, now: 103.0) == true)
+        #expect(CMIOSinkClient.shouldDisconnectForQueueStall(fullSince: 100.0, now: 105.0) == true)
+
+        // 2. Non-blocking Camera Extension update detection (only when bundled, registered, and older)
+        #expect(VirtualCameraController.isExtensionUpdateNeeded(isBundled: false, isRegistered: true, embeddedVersion: "12", activatedVersion: "5") == false)
+        #expect(VirtualCameraController.isExtensionUpdateNeeded(isBundled: true, isRegistered: false, embeddedVersion: "12", activatedVersion: "5") == false)
+        #expect(VirtualCameraController.isExtensionUpdateNeeded(isBundled: true, isRegistered: true, embeddedVersion: "12", activatedVersion: "5") == true)
+        #expect(VirtualCameraController.isExtensionUpdateNeeded(isBundled: true, isRegistered: true, embeddedVersion: "12", activatedVersion: nil) == true)
+        #expect(VirtualCameraController.isExtensionUpdateNeeded(isBundled: true, isRegistered: true, embeddedVersion: "12", activatedVersion: "12") == false)
+
+        // 3. URL credential stripping preserves `@` inside `?` queries even without `=`
+        #expect(StudioProject.strippingURLCredentials("https://host?ref@x") == "https://host?ref@x")
+        #expect(StudioProject.strippingURLCredentials("https://host:8080?ref@x") == "https://host:8080?ref@x")
+        #expect(StudioProject.strippingURLCredentials("https://user:pass@example.com?ref@x") == "https://example.com?ref@x")
+        #expect(StudioProject.strippingURLCredentials("rtsp://alice:p@ss#1%2@10.0.0.1:554/stream?hd=1") == "rtsp://10.0.0.1:554/stream?hd=1")
+
+        // 4. O(1) overlay visibility check avoids CPU drawing when no overlays are active
+        let ovRenderer = OverlayAndWhiteboardRenderer()
+        var ov = OverlayStack()
+        #expect(ovRenderer.hasActiveOverlay(ov, elapsedTime: 0.0) == false)
+        ov.clock.enabled = true
+        #expect(ovRenderer.hasActiveOverlay(ov, elapsedTime: 0.0) == true)
+
+        // 5. MCP parent app friendly name parsing + per-session approval enforcement + disconnect revocation
+        #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity") == "Antigravity")
+        #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper") == "Claude")
+        #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/usr/local/bin/python3") == "python3")
+
+        let mcp = LocalMCPServer()
+        mcp.configure(handlers: LocalMCPServer.ToolHandlers(
+            captureSnapshotJPEG: { Data([0xFF, 0xD8, 0xFF, 0xE0]) },
+            getPictureStateJSON: { ["activePreset": "Main"] },
+            applyPictureLook: { _ in ["ok": true] },
+            switchPreset: { name in ["ok": true, "activePreset": name] }
+        ))
+        mcp.onApproveSession = { info in
+            // Approve Antigravity, deny EvilScript
+            info.clientName == "Antigravity"
+        }
+
+        let token = "11223344556677889900aabbccddeeff"
+        mcp.start(port: 0, accessToken: token)
+        defer { mcp.stop() }
+        let deadline = Date().addingTimeInterval(3.0)
+        while !mcp.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let port = try #require(mcp.activePort)
+
+        func sendRaw(method: String, path: String, sessionID: String?, body: String) -> String {
+            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard sock >= 0 else { return "" }
+            defer { Darwin.close(sock) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let ok = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard ok else { return "" }
+            let sidHeader = sessionID.map { "X-PrismCam-Session: \($0)\r\n" } ?? ""
+            let req = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\n\(sidHeader)Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(sock, &buf, buf.count, 0)
+                if n <= 0 { break }
+                out.append(buf, count: n)
+            }
+            return String(data: out, encoding: .utf8) ?? ""
+        }
+
+        // Unapproved session ID calling /mcp directly -> 403 Forbidden
+        let unregResp = sendRaw(method: "POST", path: "/mcp", sessionID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        #expect(unregResp.contains("403 Forbidden"))
+
+        // Denied client via /prismcam-session -> 403 Forbidden
+        let evilReg = sendRaw(method: "POST", path: "/prismcam-session", sessionID: nil, body: "{\"sessionID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"clientName\":\"EvilScript\",\"clientPath\":\"/tmp/evil\",\"parentPID\":999}")
+        #expect(evilReg.contains("403 Forbidden"))
+
+        // Approved client via /prismcam-session -> 200 OK, then /mcp succeeds
+        let goodSID = "cccccccccccccccccccccccccccccccc"
+        let goodReg = sendRaw(method: "POST", path: "/prismcam-session", sessionID: nil, body: "{\"sessionID\":\"\(goodSID)\",\"clientName\":\"Antigravity\",\"clientPath\":\"/Applications/Antigravity.app\",\"parentPID\":123}")
+        #expect(goodReg.contains("200 OK"))
+        #expect(mcp.activeClientSession?.clientName == "Antigravity")
+
+        let allowedCall = sendRaw(method: "POST", path: "/mcp", sessionID: goodSID, body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        #expect(allowedCall.contains("200 OK"))
+        #expect(allowedCall.contains("prismcam_capture_snapshot"))
+
+        // Revoking sessions immediately blocks further requests with 403 Forbidden
+        mcp.disconnectAllSessions()
+        #expect(mcp.activeClientSession == nil)
+        let revokedCall = sendRaw(method: "POST", path: "/mcp", sessionID: goodSID, body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+        #expect(revokedCall.contains("403 Forbidden"))
+    }
 }

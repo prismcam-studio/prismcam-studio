@@ -409,6 +409,7 @@ private struct InteractiveCanvasOverlay: View {
                         }
                         .onEnded { _ in
                             isDrawingStroke = false
+                            engine.endStroke()
                         }
                 )
 

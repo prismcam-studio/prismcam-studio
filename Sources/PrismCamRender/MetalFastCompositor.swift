@@ -893,6 +893,7 @@ public final class MetalFastCompositor: @unchecked Sendable {
         backgroundColor: RGBA,
         overlayCGImage: CGImage?,
         overlayPixelBuffer: CVPixelBuffer? = nil,
+        overlayPixelBufferProvider: (() -> (pixelBuffer: CVPixelBuffer, release: () -> Void)?)? = nil,
         canvasSize: CGSize,
         outputFormat: OutputPixelFormat = .bgra32,
         isThumbnail: Bool = false,
@@ -911,14 +912,23 @@ public final class MetalFastCompositor: @unchecked Sendable {
             return !isThumbnail
         }
 
+        // Lazy overlay rasterization AFTER acquiring the GPU slot so dropped frames incur zero CPU overlay work.
+        var resolvedOverlayPB = overlayPixelBuffer
+        var providerRelease: (() -> Void)?
+        if resolvedOverlayPB == nil, let provided = overlayPixelBufferProvider?() {
+            resolvedOverlayPB = provided.pixelBuffer
+            providerRelease = provided.release
+        }
+
         guard let encoded = encodeRenderCommandBuffer(
             layers: layers,
             backgroundColor: backgroundColor,
             overlayCGImage: overlayCGImage,
-            overlayPixelBuffer: overlayPixelBuffer,
+            overlayPixelBuffer: resolvedOverlayPB,
             canvasSize: canvasSize,
             outputFormat: outputFormat
         ) else {
+            providerRelease?()
             overlayCompletion?()
             sem.signal()
             return false
@@ -926,9 +936,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
 
         let pb = encoded.pixelBuffer
         let retainedCVTextures = encoded.retainedTextures
-        let retainedOverlayPB = overlayPixelBuffer
+        let retainedOverlayPB = resolvedOverlayPB
         encoded.commandBuffer.addCompletedHandler { _ in
             withExtendedLifetime((retainedCVTextures, retainedOverlayPB)) {}
+            providerRelease?()
             overlayCompletion?()
             sem.signal()
             completion(pb)

@@ -1,8 +1,24 @@
 import Foundation
 import CryptoKit
+import Darwin
 import Network
 import Security
 import PrismCamCore
+
+/// Metadata identifying a local MCP client requesting session approval.
+public struct MCPClientSessionInfo: Sendable, Equatable {
+    public let sessionID: String
+    public let clientName: String
+    public let clientPath: String
+    public let parentPID: Int32
+
+    public init(sessionID: String, clientName: String, clientPath: String, parentPID: Int32) {
+        self.sessionID = sessionID
+        self.clientName = clientName
+        self.clientPath = clientPath
+        self.parentPID = parentPID
+    }
+}
 
 /// Opt-in, loopback-only (`127.0.0.1`), Keychain-token-authenticated Model Context Protocol (MCP)
 /// JSON-RPC 2.0 server built natively into PrismCam Studio.
@@ -46,12 +62,24 @@ public final class LocalMCPServer: @unchecked Sendable {
     private var _lastError: String?
     private var _requestCount: UInt64 = 0
     private var handlers: ToolHandlers?
+    private var approvedSessions: [String: MCPClientSessionInfo] = [:]
+    private var deniedSessions: Set<String> = []
+    private var _activeClientSession: MCPClientSessionInfo?
+
+    /// Invoked whenever the loopback listener transitions between ready and stopped/failed.
+    public var onRunningStateChanged: (@Sendable (Bool) -> Void)?
+    /// Optional per-session user approval hook. When set, every MCP session must be approved
+    /// before any JSON-RPC tool call is executed.
+    public var onApproveSession: (@Sendable (MCPClientSessionInfo) async -> Bool)?
+    /// Invoked whenever the active approved MCP client session changes (or disconnects).
+    public var onActiveSessionChanged: (@Sendable (MCPClientSessionInfo?) -> Void)?
 
     public var isRunning: Bool { stateLock.withLock { _isRunning } }
     public var activePort: UInt16? { stateLock.withLock { _activePort } }
     public var accessToken: String { stateLock.withLock { _accessToken } }
     public var lastError: String? { stateLock.withLock { _lastError } }
     public var requestCount: UInt64 { stateLock.withLock { _requestCount } }
+    public var activeClientSession: MCPClientSessionInfo? { stateLock.withLock { _activeClientSession } }
 
     public var endpointURL: String? {
         stateLock.withLock {
@@ -109,8 +137,8 @@ public final class LocalMCPServer: @unchecked Sendable {
         stateLock.withLock {
             _accessToken = token
             _lastError = nil
-            _isRunning = true
-            _activePort = (port == 0) ? nil : port
+            _isRunning = false
+            _activePort = nil
         }
 
         newListener.stateUpdateHandler = { [weak self] state in
@@ -118,21 +146,28 @@ public final class LocalMCPServer: @unchecked Sendable {
             switch state {
             case .ready:
                 let actualPort = newListener.port?.rawValue ?? port
-                self.stateLock.withLock {
+                let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
                     self._isRunning = true
                     self._activePort = actualPort
                     self._lastError = nil
+                    return self.onRunningStateChanged
                 }
+                callback?(true)
             case .failed(let err):
-                self.stateLock.withLock {
-                    self._isRunning = false
-                    self._lastError = err.localizedDescription
-                }
-            case .cancelled:
-                self.stateLock.withLock {
+                let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
                     self._isRunning = false
                     self._activePort = nil
+                    self._lastError = err.localizedDescription
+                    return self.onRunningStateChanged
                 }
+                callback?(false)
+            case .cancelled:
+                let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
+                    self._isRunning = false
+                    self._activePort = nil
+                    return self.onRunningStateChanged
+                }
+                callback?(false)
             default:
                 break
             }
@@ -159,16 +194,26 @@ public final class LocalMCPServer: @unchecked Sendable {
             }
             activeConnections.removeAll()
         }
-        stateLock.withLock {
+        let (runCb, sessionCb) = stateLock.withLock { () -> ((@Sendable (Bool) -> Void)?, (@Sendable (MCPClientSessionInfo?) -> Void)?) in
             _isRunning = false
             _activePort = nil
+            approvedSessions.removeAll()
+            deniedSessions.removeAll()
+            _activeClientSession = nil
+            return (onRunningStateChanged, onActiveSessionChanged)
         }
+        runCb?(false)
+        sessionCb?(nil)
     }
 
-    @discardableResult
-    public func rotateToken() -> String {
-        let newToken = KeychainSecretStore.rotateMCPBridgeToken()
-        stateLock.withLock { _accessToken = newToken }
+    /// Revokes all currently approved MCP client sessions and drops active connections.
+    public func disconnectAllSessions() {
+        let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+            approvedSessions.removeAll()
+            deniedSessions.removeAll()
+            _activeClientSession = nil
+            return onActiveSessionChanged
+        }
         networkQueue.async { [weak self] in
             guard let self else { return }
             for conn in self.activeConnections.values {
@@ -176,6 +221,27 @@ public final class LocalMCPServer: @unchecked Sendable {
             }
             self.activeConnections.removeAll()
         }
+        sessionCb?(nil)
+    }
+
+    @discardableResult
+    public func rotateToken() -> String {
+        let newToken = KeychainSecretStore.rotateMCPBridgeToken()
+        let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+            _accessToken = newToken
+            approvedSessions.removeAll()
+            deniedSessions.removeAll()
+            _activeClientSession = nil
+            return onActiveSessionChanged
+        }
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            for conn in self.activeConnections.values {
+                conn.cancel()
+            }
+            self.activeConnections.removeAll()
+        }
+        sessionCb?(nil)
         return newToken
     }
 
@@ -295,8 +361,135 @@ public final class LocalMCPServer: @unchecked Sendable {
             return
         }
 
+        // Per-session client registration & approval (`POST /prismcam-session`):
+        // Names the connecting parent process (e.g. Claude, Antigravity, Cursor) and asks the user once per session.
+        if method == "POST", path == "/prismcam-session" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let rawSessionID = (obj["sessionID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard rawSessionID.count >= 16, rawSessionID.count <= 128,
+                  rawSessionID.allSatisfy({ $0.isHexDigit || $0 == "-" || $0 == "_" }) else {
+                sendHTTP(on: connection, status: "400 Bad Request", body: Data("{\"error\":\"Invalid sessionID\"}".utf8))
+                return
+            }
+            let clientName = String(((obj["clientName"] as? String) ?? "Local AI Client").prefix(64))
+            let clientPath = String(((obj["clientPath"] as? String) ?? "127.0.0.1").prefix(260))
+            let parentPID = Int32((obj["parentPID"] as? Int) ?? 0)
+            let info = MCPClientSessionInfo(sessionID: rawSessionID, clientName: clientName, clientPath: clientPath, parentPID: parentPID)
+
+            let existingState: (approved: Bool, denied: Bool, hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?) = stateLock.withLock {
+                (approvedSessions[rawSessionID] != nil, deniedSessions.contains(rawSessionID), onApproveSession)
+            }
+            if existingState.approved {
+                sendHTTP(on: connection, status: "200 OK", body: Data("{\"approved\":true}".utf8))
+                return
+            }
+            if existingState.denied {
+                sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
+                return
+            }
+
+            Task { [weak self] in
+                guard let self else { return }
+                let allowed: Bool
+                if let hook = existingState.hook {
+                    allowed = await hook(info)
+                } else {
+                    allowed = true
+                }
+                let activeCb = self.stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+                    if allowed {
+                        self.approvedSessions[rawSessionID] = info
+                        self._activeClientSession = info
+                        return self.onActiveSessionChanged
+                    } else {
+                        self.deniedSessions.insert(rawSessionID)
+                        return nil
+                    }
+                }
+                if allowed {
+                    activeCb?(info)
+                }
+                self.networkQueue.async {
+                    if allowed {
+                        self.sendHTTP(on: connection, status: "200 OK", body: Data("{\"approved\":true}".utf8))
+                    } else {
+                        self.sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
+                    }
+                }
+            }
+            return
+        }
+
         guard method == "POST", path == "/mcp" || path == "/" else {
             sendHTTP(on: connection, status: "404 Not Found", body: Data("{\"error\":\"Not found\"}".utf8))
+            return
+        }
+
+        // Enforce per-session user approval whenever `onApproveSession` is installed.
+        let sessionHeader = (headers["x-prismcam-session"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let approvalCheck: (needsApproval: Bool, denied: Bool, hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?) = stateLock.withLock {
+            guard let hook = onApproveSession else { return (false, false, nil) }
+            if !sessionHeader.isEmpty {
+                if approvedSessions[sessionHeader] != nil {
+                    return (false, false, nil)
+                }
+                if deniedSessions.contains(sessionHeader) {
+                    return (true, true, nil)
+                }
+                // Unknown session header — client must register via POST /prismcam-session first
+                return (true, false, nil)
+            }
+            // Direct HTTP client without `--mcp-bridge` session header: require approval under synthetic direct ID
+            let directID = "direct-http-loopback"
+            if approvedSessions[directID] != nil {
+                return (false, false, nil)
+            }
+            if deniedSessions.contains(directID) {
+                return (true, true, nil)
+            }
+            return (true, false, hook)
+        }
+        if approvalCheck.needsApproval {
+            if approvalCheck.denied || approvalCheck.hook == nil {
+                sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"error\":\"Session approval required\"}".utf8))
+                return
+            }
+            let directInfo = MCPClientSessionInfo(
+                sessionID: "direct-http-loopback",
+                clientName: "Direct Local HTTP Client",
+                clientPath: "127.0.0.1",
+                parentPID: 0
+            )
+            Task { [weak self] in
+                guard let self, let hook = approvalCheck.hook else { return }
+                let allowed = await hook(directInfo)
+                let activeCb = self.stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+                    if allowed {
+                        self.approvedSessions[directInfo.sessionID] = directInfo
+                        self._activeClientSession = directInfo
+                        return self.onActiveSessionChanged
+                    } else {
+                        self.deniedSessions.insert(directInfo.sessionID)
+                        return nil
+                    }
+                }
+                if !allowed {
+                    self.networkQueue.async {
+                        self.sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"error\":\"Session denied by user\"}".utf8))
+                    }
+                    return
+                }
+                activeCb?(directInfo)
+                self.stateLock.withLock { self._requestCount &+= 1 }
+                let respData = await self.handleJSONRPC(bodyData: bodyData)
+                self.networkQueue.async {
+                    if let respData {
+                        self.sendHTTP(on: connection, status: "200 OK", body: respData)
+                    } else {
+                        self.sendHTTP(on: connection, status: "202 Accepted", body: Data())
+                    }
+                }
+            }
             return
         }
 
@@ -335,7 +528,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "prismcam-studio",
-                    "version": "1.5.1"
+                    "version": "1.6.0"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)
@@ -508,15 +701,82 @@ public final class LocalMCPServer: @unchecked Sendable {
         return ""
     }
 
+    /// Resolves the friendly name and executable path of the parent process that spawned `--mcp-bridge`
+    /// (e.g., Claude Desktop, Antigravity, Cursor, Windsurf) for transparent in-app user approval.
+    public static func resolveParentClientInfo() -> (pid: Int32, name: String, path: String) {
+        let ppid = getppid()
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(ppid, &pathBuf, UInt32(pathBuf.count))
+        let resolvedPath = (len > 0) ? String(cString: pathBuf) : "PID \(ppid)"
+        let friendlyName = friendlyAppName(fromExecutablePath: resolvedPath)
+        return (ppid, friendlyName, resolvedPath)
+    }
+
+    /// Extracts a human-readable macOS app name from an executable path (e.g., `.../Antigravity.app/...` -> `Antigravity`).
+    public static func friendlyAppName(fromExecutablePath path: String) -> String {
+        let components = URL(fileURLWithPath: path).pathComponents
+        for comp in components {
+            if comp.hasSuffix(".app") {
+                return String(comp.dropLast(4))
+            }
+        }
+        let last = URL(fileURLWithPath: path).lastPathComponent
+        return last.isEmpty ? "Local AI Client" : last
+    }
+
+    private static func requestSessionApproval(
+        port: UInt16,
+        token: String,
+        sessionID: String,
+        parent: (pid: Int32, name: String, path: String),
+        session: URLSession
+    ) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/prismcam-session") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 65)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let payload: [String: Any] = [
+            "sessionID": sessionID,
+            "parentPID": Int(parent.pid),
+            "clientName": parent.name,
+            "clientPath": parent.path
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [])
+        let sem = DispatchSemaphore(value: 0)
+        var approved = false
+        let task = session.dataTask(with: req) { data, resp, error in
+            if error == nil,
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = obj["approved"] as? Bool {
+                approved = ok
+            }
+            sem.signal()
+        }
+        task.resume()
+        sem.wait()
+        return approved
+    }
+
     /// Runs a lightweight newline-delimited JSON-RPC stdio bridge for desktop MCP clients
     /// (Claude Desktop, Cursor, Windsurf, Antigravity). Reads the auth token directly from
-    /// macOS Keychain so zero secrets ever sit inside `claude_desktop_config.json`, and
-    /// verifies the target listener via HMAC-SHA256 challenge-response before sending the token.
+    /// macOS Keychain so zero secrets ever sit inside `claude_desktop_config.json`,
+    /// verifies the target listener via HMAC-SHA256 challenge-response before sending the token,
+    /// and obtains one-time in-app user approval naming the parent app before forwarding calls.
     public static func runStdioBridge(port: UInt16 = LocalMCPServer.defaultPort) -> Never {
         let token = KeychainSecretStore.loadOrCreateMCPBridgeToken()
         let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
         let session = URLSession(configuration: .ephemeral)
+        var sidBytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, sidBytes.count, &sidBytes) != errSecSuccess {
+            for i in sidBytes.indices { sidBytes[i] = UInt8.random(in: 0...255) }
+        }
+        let sessionID = sidBytes.map { String(format: "%02x", $0) }.joined()
+        let parentInfo = resolveParentClientInfo()
         var serverVerified = false
+        var sessionApproved = false
 
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -526,6 +786,7 @@ public final class LocalMCPServer: @unchecked Sendable {
             // Never send the Bearer token until the local listener proves it holds the PrismCam Keychain secret.
             if !serverVerified {
                 serverVerified = verifyServerIdentity(port: port, token: token, session: session)
+                sessionApproved = false
             }
             if !serverVerified {
                 if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -538,10 +799,32 @@ public final class LocalMCPServer: @unchecked Sendable {
                 continue
             }
 
+            // Obtain explicit one-time user approval naming the connecting parent app before any MCP tool runs.
+            if !sessionApproved {
+                sessionApproved = requestSessionApproval(
+                    port: port,
+                    token: token,
+                    sessionID: sessionID,
+                    parent: parentInfo,
+                    session: session
+                )
+            }
+            if !sessionApproved {
+                if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let idVal = parsed["id"], !(idVal is NSNull),
+                   let errData = jsonRPCError(id: idVal, code: -32001, message: "PrismCam Studio user denied or did not approve MCP connection for \(parentInfo.name)."),
+                   let errText = String(data: errData, encoding: .utf8) {
+                    print(errText.replacingOccurrences(of: "\n", with: ""))
+                    fflush(stdout)
+                }
+                continue
+            }
+
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(sessionID, forHTTPHeaderField: "X-PrismCam-Session")
             req.httpBody = body
 
             let sem = DispatchSemaphore(value: 0)
@@ -551,10 +834,16 @@ public final class LocalMCPServer: @unchecked Sendable {
             let task = session.dataTask(with: req) { data, resp, error in
                 if let error {
                     serverVerified = false
+                    sessionApproved = false
                     errMsg = error.localizedDescription
                 } else if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    serverVerified = false
-                    errMsg = "PrismCam Studio Local AI Bridge returned HTTP \(http.statusCode) (is Local AI Bridge enabled in PrismCam Studio?)"
+                    if http.statusCode == 403 {
+                        sessionApproved = false
+                    } else {
+                        serverVerified = false
+                        sessionApproved = false
+                    }
+                    errMsg = "PrismCam Studio Local AI Bridge returned HTTP \(http.statusCode) (is Local AI Bridge enabled and approved in PrismCam Studio?)"
                 } else {
                     outData = data
                 }

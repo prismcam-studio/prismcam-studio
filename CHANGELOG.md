@@ -2,6 +2,19 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.6.0] — 2026-12-20
+
+### Security & Control Hardening
+- **Per-Session AI Client Approval & Persistent Toolbar Indicator (MCP)**: Every local app connecting via `--mcp-bridge` (or directly to `/mcp`) now presents a one-time native macOS approval dialog naming the exact parent application, executable path, and PID before any snapshot or setting tool can run. While an approved AI session is active, a persistent **`✦ AI: <App>`** pill stays visible in the top toolbar (pulsing amber on snapshots) with 1-click **Disconnect AI Session** and **Turn Off Local AI Bridge** actions.
+- **Non-Blocking Camera Extension Updates**: Unified both app and Camera System Extension `CFBundleShortVersionString` / `CFBundleVersion` in `Extension/project.yml` (advancing the extension past build `5` to `1.6.0 (12)` so macOS can replace older activated extensions). Existing users on older extension builds see a non-blocking **Ext Update** badge and **Update** card in Pro → Output to install safely between calls; updates are never auto-submitted at launch.
+- **Improved Mid-Session Virtual Camera Stall & Device-Change Recovery**: Added a 3-second continuous queue-full stall detector and a CoreMediaIO `kCMIOHardwarePropertyDevices` listener in `CMIOSinkClient` so a stalled or replaced Camera Extension triggers `disconnect()` and restarts the 2-second reconnect timer. *(Note: end-to-end live recovery on forced extension kill during an active call is awaiting live runtime confirmation.)*
+- **Accurate Live MCP Status Pill**: Drove both Simple Mode's **`● MCP LIVE` / `AI ACTIVE` / `MCP ERROR`** pill and AI Studio Director directly from `LocalMCPServer`'s actual `.ready` / `.failed` socket listener state rather than just the saved preference flag.
+- **Hotkey Editor & URL Credential Edge Cases**: Blocked unchecking both `⌘` and `⌃` in the Hotkey editor UI (with an inline warning if a legacy binding lacks both) and fixed `strippingURLCredentials` so `@` inside credential-free `?` query strings (e.g. `https://host?ref@x`) is preserved untouched.
+
+### Performance & Upgrade Notes
+- **Zero-Waste Overlay Rasterization & Whiteboard Thumbnail Refresh**: Moved overlay IOSurface rasterization lazily inside `MetalFastCompositor.renderAsync` *after* acquiring an available GPU slot (avoiding CPU work on dropped frames) and refreshed whiteboard preset thumbnails on stroke completion.
+- **Upgrade Notes**: Projects saved under `v1.4.0` / `v1.4.1` already stored `autoFit1080p = true` on screen sources (toggleable in Camera & Presentation or Sources if native 4K is preferred). Existing workspaces intentionally open in **Simple Mode** after upgrading to `v1.5+`; switching to **Pro** persists across launches.
+
 ## [1.5.1] — 2026-12-20
 
 ### Bug Fixes & UX Polish

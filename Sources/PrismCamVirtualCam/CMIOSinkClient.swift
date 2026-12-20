@@ -16,13 +16,18 @@ public final class CMIOSinkClient {
     /// reporting active external consumer count (`"0"`, `"1"`, ...).
     private static let activeClientsSelector: CMIOObjectPropertySelector = 0x70727363
 
+    public static let queueStallTimeoutSeconds: CFAbsoluteTime = 3.0
+
     private let lock = NSLock()
+    private let deviceListenerQueue = DispatchQueue(label: "dev.aimickyj.prismcam.cmio.devicelistener", qos: .utility)
     private var deviceID: CMIODeviceID = CMIOSinkClient.unknownID
     private var sinkStreamID: CMIOStreamID = CMIOSinkClient.unknownID
     private var sourceStreamID: CMIOStreamID = CMIOSinkClient.unknownID
     private var bufferQueue: CMSimpleQueue?
     private var isStreamStarted: Bool = false
     private var lastConnectAttemptNanos: UInt64 = 0
+    private var queueFullSince: CFAbsoluteTime?
+    private var deviceListenerBlock: CMIOObjectPropertyListenerBlock?
     private var lastClientQueryNanos: UInt64 = 0
     private var cachedHasActiveClients: Bool = true
     private var lastFormatQueryNanos: UInt64 = 0
@@ -171,17 +176,21 @@ public final class CMIOSinkClient {
         sourceStreamID = foundSourceID
         bufferQueue = queue
         isStreamStarted = true
+        queueFullSince = nil
         _supportsNV12Sink = nv12Supported
         cachedConsumerDims = initialConsumerDims
         lastFormatQueryNanos = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
 
+        installDeviceListChangeListener()
         Self.logger.info("Connected zero-copy CMIO Sink Stream (device=\(foundDeviceID), sink=\(foundSinkID), nv12=\(nv12Supported))")
         return true
     }
 
     /// Stops and releases the active CoreMediaIO sink stream connection.
     public func disconnect() {
+        removeDeviceListChangeListener()
+
         lock.lock()
         let dev = deviceID
         let sink = sinkStreamID
@@ -191,6 +200,7 @@ public final class CMIOSinkClient {
         sourceStreamID = Self.unknownID
         bufferQueue = nil
         isStreamStarted = false
+        queueFullSince = nil
         _supportsNV12Sink = false
         cachedConsumerDims = nil
         lock.unlock()
@@ -201,6 +211,69 @@ public final class CMIOSinkClient {
         if wasStarted {
             onDisconnected?()
         }
+    }
+
+    /// Pure threshold helper: returns `true` when the CMIO sink queue has stayed continuously full
+    /// for at least `threshold` seconds (indicating the Camera Extension stopped draining or restarted).
+    public static func shouldDisconnectForQueueStall(
+        fullSince: CFAbsoluteTime?,
+        now: CFAbsoluteTime,
+        threshold: CFAbsoluteTime = queueStallTimeoutSeconds
+    ) -> Bool {
+        guard let fullSince else { return false }
+        return (now - fullSince) >= threshold
+    }
+
+    private func installDeviceListChangeListener() {
+        removeDeviceListChangeListener()
+        var addr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        let block: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.lock.lock()
+            let connected = self.isStreamStarted
+            let currentDev = self.deviceID
+            self.lock.unlock()
+            guard connected, currentDev != Self.unknownID else { return }
+            let liveID = Self.findPrismCamDeviceID()
+            if liveID == nil || liveID != currentDev {
+                Self.logger.warning("CMIO hardware device list changed (active=\(currentDev), live=\(liveID ?? 0)); disconnecting sink to reconnect")
+                self.disconnect()
+            }
+        }
+        let status = CMIOObjectAddPropertyListenerBlock(
+            CMIOObjectID(kCMIOObjectSystemObject),
+            &addr,
+            deviceListenerQueue,
+            block
+        )
+        if status == kCMIOHardwareNoError {
+            lock.lock()
+            deviceListenerBlock = block
+            lock.unlock()
+        }
+    }
+
+    private func removeDeviceListChangeListener() {
+        lock.lock()
+        let block = deviceListenerBlock
+        deviceListenerBlock = nil
+        lock.unlock()
+        guard let block else { return }
+        var addr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        _ = CMIOObjectRemovePropertyListenerBlock(
+            CMIOObjectID(kCMIOObjectSystemObject),
+            &addr,
+            deviceListenerQueue,
+            block
+        )
     }
 
     /// Enqueues a BGRA `CVPixelBuffer` directly into the CMIOExtension's sink buffer queue.
@@ -216,13 +289,26 @@ public final class CMIOSinkClient {
             return false
         }
 
-        // Backpressure guard: drop frame instead of overflowing if extension hasn't drained yet.
+        // Backpressure & stall guard: drop frames while queue is full, and if it stays continuously
+        // full for >=3s (e.g., Camera Extension crashed/restarted leaving an orphaned queue),
+        // disconnect immediately so VirtualCameraController's reconnect timer re-attaches.
         let count = CMSimpleQueueGetCount(queue)
         let capacity = CMSimpleQueueGetCapacity(queue)
         if capacity > 0 && count >= capacity {
+            let nowTime = CFAbsoluteTimeGetCurrent()
+            if queueFullSince == nil {
+                queueFullSince = nowTime
+            }
+            if Self.shouldDisconnectForQueueStall(fullSince: queueFullSince, now: nowTime) {
+                lock.unlock()
+                Self.logger.warning("CMIO sink queue stayed full for >= \(Self.queueStallTimeoutSeconds)s; disconnecting to trigger reconnect")
+                disconnect()
+                return false
+            }
             lock.unlock()
             return true
         }
+        queueFullSince = nil
 
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)

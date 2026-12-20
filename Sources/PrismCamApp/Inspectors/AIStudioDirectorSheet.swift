@@ -229,14 +229,36 @@ public struct AIStudioDirectorSheet: View {
                 Label("Claude Desktop / Cursor / Antigravity (MCP)", systemImage: "cpu")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                Text(engine.mcpServer.isRunning ? "Live on 127.0.0.1:\(engine.project.mcpServerPort)" : "Off by Default")
+                Text(
+                    engine.isMCPServerRunning
+                        ? (engine.activeMCPClientName.map { "Connected: \($0)" } ?? "Live on 127.0.0.1:\(engine.project.mcpServerPort)")
+                        : (engine.project.mcpServerEnabled ? "Port Bind Error" : "Off by Default")
+                )
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(engine.mcpServer.isRunning ? .green : .secondary)
+                    .foregroundStyle(
+                        engine.isMCPServerRunning
+                            ? (engine.activeMCPClientName != nil ? Color.cyan : Color.green)
+                            : (engine.project.mcpServerEnabled ? Color.orange : Color.secondary)
+                    )
             }
 
-            Text("Use your existing Claude Pro, Cursor, or Antigravity subscription with zero API keys. Note: connected AI tools capture your active program output (including shared screens) and notify you on each snapshot.")
+            Text("Use your existing Claude Pro, Cursor, or Antigravity subscription with zero API keys. Each connecting app asks for your one-time session approval; connected AI tools can capture your active program output (including shared screens) and show an AI badge in the toolbar.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
+
+            if let connectedName = engine.activeMCPClientName {
+                HStack {
+                    Label("Active session: \(connectedName)", systemImage: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                    Spacer()
+                    Button("Disconnect") {
+                        engine.disconnectActiveMCPSessions()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
 
             Toggle("Enable Local AI Bridge (Loopback 127.0.0.1 · Keychain Auth)", isOn: Binding(
                 get: { engine.project.mcpServerEnabled },

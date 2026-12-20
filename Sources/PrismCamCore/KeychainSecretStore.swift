@@ -134,24 +134,29 @@ public extension StudioProject {
         var authorityCandidate = String(remainder[..<slashIndex])
         var suffix = String(remainder[slashIndex...])
 
-        // If a `?key=val` query appears without a leading `/`, keep it in suffix
-        if let qIdx = authorityCandidate.firstIndex(of: "?"),
-           authorityCandidate[authorityCandidate.index(after: qIdx)...].contains("=") {
-            suffix = String(authorityCandidate[qIdx...]) + suffix
-            authorityCandidate = String(authorityCandidate[..<qIdx])
-        }
-
-        // If `#` appears before any `:` or `@`, it is a fragment on a credential-less URL (e.g. host#a@b)
-        if let hashIdx = authorityCandidate.firstIndex(of: "#") {
-            let beforeHash = authorityCandidate[..<hashIdx]
-            if !beforeHash.contains("@") && !beforeHash.contains(":") {
-                suffix = String(authorityCandidate[hashIdx...]) + suffix
-                authorityCandidate = String(beforeHash)
+        // Check if `?` or `#` starts a real query/fragment rather than sitting inside a password:
+        // Only allow `?`/`#` inside the authority when the prefix before it contains a non-port `:`
+        // (i.e. `user:pass...`) AND does NOT already end with a complete `@host` (containing `.` or `localhost`).
+        if let delimIdx = authorityCandidate.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            let beforeDelim = String(authorityCandidate[..<delimIdx])
+            let hasNonPortColon: Bool = {
+                guard let colonIdx = beforeDelim.firstIndex(of: ":") else { return false }
+                let afterColon = beforeDelim[beforeDelim.index(after: colonIdx)...]
+                return afterColon.isEmpty || !afterColon.allSatisfy(\.isNumber)
+            }()
+            let alreadyHasHostAfterAt: Bool = {
+                guard let atIdx = beforeDelim.lastIndex(of: "@") else { return false }
+                let maybeHost = beforeDelim[beforeDelim.index(after: atIdx)...].lowercased()
+                return maybeHost.contains(".") || maybeHost == "localhost" || maybeHost.hasPrefix("localhost:")
+            }()
+            if !hasNonPortColon || alreadyHasHostAfterAt {
+                suffix = String(authorityCandidate[delimIdx...]) + suffix
+                authorityCandidate = beforeDelim
             }
         }
 
         // Strip everything up to and including the LAST `@` inside the authority candidate
-        // (safely handles passwords containing `@`, `#`, or `%`).
+        // (safely handles passwords containing `@`, `#`, or `%` while preserving query/fragment `@`).
         if let lastAt = authorityCandidate.lastIndex(of: "@") {
             let hostPart = String(authorityCandidate[authorityCandidate.index(after: lastAt)...])
             return prefix + hostPart + suffix

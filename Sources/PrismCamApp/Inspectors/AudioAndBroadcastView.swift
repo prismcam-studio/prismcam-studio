@@ -937,6 +937,38 @@ public struct AudioAndBroadcastView: View {
                 )
                 .font(.caption.weight(.semibold))
 
+                // Non-blocking Camera Extension update banner (never auto-submits during a call)
+                if engine.hasCameraExtensionUpdateAvailable {
+                    let extVer = engine.virtualCamera.embeddedExtensionShortVersion ?? "new"
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Camera extension v\(extVer) update available")
+                                .font(.caption.weight(.bold))
+                            Text("Install when you're not in a call to apply the latest camera extension fixes.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button("Update") {
+                            engine.installVirtualCameraExtension()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                    }
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.orange.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                            )
+                    )
+                }
+
                 // State Badge (isolated telemetry observer)
                 VirtualCameraLiveBadgeView(store: engine.telemetryStore)
 

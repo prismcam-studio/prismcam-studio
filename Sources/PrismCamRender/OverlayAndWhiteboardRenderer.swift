@@ -171,6 +171,23 @@ public final class OverlayAndWhiteboardRenderer {
 
     // MARK: - Full Broadcast Overlay Stack Rendering
 
+    /// Lightweight O(1) check returning whether any overlay element (annotations, active lower third,
+    /// enabled text/ticker, clock, or watermark) would draw on this frame — avoids CPU rasterization
+    /// and enables Tier-0 direct passthrough without touching IOSurface pools.
+    public func hasActiveOverlay(_ overlays: OverlayStack, elapsedTime: Double) -> Bool {
+        if overlays.annotationEnabled && !overlays.annotations.isEmpty { return true }
+        if overlays.clock.enabled { return true }
+        if overlays.watermark.enabled && (!(overlays.watermark.imagePath?.isEmpty ?? true) || !overlays.watermark.textFallback.isEmpty) {
+            return true
+        }
+        if overlays.textItems.contains(where: { $0.enabled && !$0.text.isEmpty }) { return true }
+        if overlays.lowerThird.enabled { return true }
+        lock.lock()
+        let ltStillAnimating = lowerThirdProgress > 0.001 && lastVisibleLowerThird != nil
+        lock.unlock()
+        return ltStillAnimating
+    }
+
     /// Renders active broadcast overlays directly into a GPU-fenced 3-buffer IOSurface `CVPixelBuffer`
     /// (`32BGRA`, Metal-compatible) for zero-copy GPU compositing in `MetalFastCompositor`.
     /// Convenience wrapper returning the `CVPixelBuffer` directly (for synchronous callers/tests).
