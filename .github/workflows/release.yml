@@ -42,9 +42,26 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
+          # Derive strictly monotonic integer CFBundleVersion from strict numeric SemVer tag (e.g. 1.6.1 -> 10601)
+          # so app & Camera System Extension versions stay synchronized and monotonically increasing automatically.
+          if [[ "$VERSION" == *-* ]]; then
+            echo "ERROR: Pre-release tags ('${TAG}') are not supported by numeric CFBundleVersion derivation; use vX.Y.Z" >&2
+            exit 1
+          fi
+          IFS='.' read -r VER_MAJOR VER_MINOR VER_PATCH VER_EXTRA <<< "$VERSION"
+          if [[ -n "${VER_EXTRA:-}" ]] || ! [[ "$VER_MAJOR" =~ ^[0-9]+$ && "$VER_MINOR" =~ ^[0-9]+$ && "$VER_PATCH" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: Release tag version '${VERSION}' must be strict numeric SemVer (X.Y.Z)" >&2
+            exit 1
+          fi
+          if (( 10#$VER_MINOR >= 100 || 10#$VER_PATCH >= 100 )); then
+            echo "ERROR: Minor (${VER_MINOR}) and patch (${VER_PATCH}) must be < 100 for monotonic CFBundleVersion" >&2
+            exit 1
+          fi
+          BUILD_NUMBER=$(( 10#$VER_MAJOR * 10000 + 10#$VER_MINOR * 100 + 10#$VER_PATCH ))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Building verified tag ${TAG} at commit $(git rev-parse HEAD)"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Building verified tag ${TAG} (version ${VERSION}, build ${BUILD_NUMBER}) at commit $(git rev-parse HEAD)"
 
       - name: Run full Swift Testing suite (arm64)
         run: swift test --arch arm64
@@ -193,6 +210,7 @@ jobs:
             -archivePath "$ARCHIVE_PATH" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="-" \
             PROVISIONING_PROFILE_SPECIFIER=""
@@ -310,6 +328,8 @@ jobs:
             -scheme PrismCamStudio \
             -configuration Release \
             -derivedDataPath "$RUNNER_TEMP/unsigned_dd" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
             CODE_SIGNING_ALLOWED=NO
           test -f "$RUNNER_TEMP/unsigned_dd/Build/Products/Release/PrismCam Studio.app/Contents/Resources/default.metallib"
 

@@ -2,6 +2,14 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.6.1] — 2026-12-20
+
+### MCP Security Hardening & Reliability Polish
+- **Kernel-Verified Unix Domain Socket Bridge (No Self-Reported Identity)**: Moved `--mcp-bridge` strictly onto a private per-user Unix domain socket (`0700` user-owned directory, `0600` socket). On every connection, **both** the server and the `--mcp-bridge` client read `LOCAL_PEERTOKEN` and `LOCAL_PEERPID` directly from the macOS kernel, verify matching effective UID (`euid`) and PrismCam’s own signature via strict Apple `SecRequirement` (`anchor apple generic` + Team ID + signing ID), reject orphaned/double-forked peers reparented to PID 1 (`launchd`), walk `proc_pidinfo(PROC_PIDTBSDINFO)` → `pbi_ppid` → `proc_pidpath` (resolving one hop further through generic shell wrappers like `/bin/sh` or `osascript`), and evaluate the parent’s Apple trust anchor (`anchor apple` / `anchor apple generic`) directly without trusting client-supplied identity JSON.
+- **Transport- & Port-Bound HMAC Handshake & Exclusive Port Bind**: Bound `computeHandshakeProof` to `"prismcam-mcp-<transport>:<port>:<nonce>"` (distinct `"unix"` vs `"tcp"` domains) and set `allowLocalEndpointReuse = false` on the TCP listener so neither cross-port nor same-port cross-transport relays can reuse a handshake proof.
+- **Safe-by-Default Approval Dialog, Per-Path Deny & Idle Session Expiry**: Made **Deny** the default (`Return`) button on the MCP approval alert (requiring an explicit click on **Allow for This Session**), serialized approval dialogs to one at a time, added a 5-second post-dismissal rate limit (`429`), remembered **Deny** per parent executable path until disconnect / token rotation / bridge restart, removed shared `"direct-http-loopback"` approval across TCP connections (requiring explicit per-connection approval on direct TCP), and automatically revoked idle sessions and cleared the toolbar **`✦ AI: <App>`** pill after 5 minutes of inactivity.
+- **Automatic Monotonic Release Build Numbers & Safe Async CMIO Disconnect**: Derived `CURRENT_PROJECT_VERSION` automatically from strict numeric SemVer tags in `.github/workflows/release.yml` (`1.6.1` → `10601`) so app and Camera System Extension versions stay monotonically increasing without manual edits, and dispatched `CMIOSinkClient` device-list disconnect asynchronously off CoreMediaIO’s callback queue with atomic device-ID verification so stale callbacks cannot tear down a newly reconnected stream.
+
 ## [1.6.0] — 2026-12-20
 
 ### Security & Control Hardening

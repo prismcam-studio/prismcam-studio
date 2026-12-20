@@ -189,12 +189,26 @@ public final class CMIOSinkClient {
 
     /// Stops and releases the active CoreMediaIO sink stream connection.
     public func disconnect() {
-        removeDeviceListChangeListener()
+        disconnectInternal(expectedDeviceID: nil)
+    }
 
+    /// Atomically disconnects ONLY if the currently attached device still matches `expectedDeviceID`
+    /// (preventing a delayed async device-list callback from tearing down a freshly reconnected stream).
+    public func disconnect(ifDeviceIDMatches expectedDeviceID: CMIODeviceID) {
+        disconnectInternal(expectedDeviceID: expectedDeviceID)
+    }
+
+    private func disconnectInternal(expectedDeviceID: CMIODeviceID?) {
         lock.lock()
+        if let expected = expectedDeviceID, deviceID != expected {
+            lock.unlock()
+            return
+        }
         let dev = deviceID
         let sink = sinkStreamID
         let wasStarted = isStreamStarted
+        let listenerBlock = deviceListenerBlock
+        deviceListenerBlock = nil
         deviceID = Self.unknownID
         sinkStreamID = Self.unknownID
         sourceStreamID = Self.unknownID
@@ -204,6 +218,20 @@ public final class CMIOSinkClient {
         _supportsNV12Sink = false
         cachedConsumerDims = nil
         lock.unlock()
+
+        if let listenerBlock {
+            var addr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+            )
+            _ = CMIOObjectRemovePropertyListenerBlock(
+                CMIOObjectID(kCMIOObjectSystemObject),
+                &addr,
+                deviceListenerQueue,
+                listenerBlock
+            )
+        }
 
         if wasStarted && dev != Self.unknownID && sink != Self.unknownID {
             _ = CMIODeviceStopStream(dev, sink)
@@ -240,8 +268,12 @@ public final class CMIOSinkClient {
             guard connected, currentDev != Self.unknownID else { return }
             let liveID = Self.findPrismCamDeviceID()
             if liveID == nil || liveID != currentDev {
-                Self.logger.warning("CMIO hardware device list changed (active=\(currentDev), live=\(liveID ?? 0)); disconnecting sink to reconnect")
-                self.disconnect()
+                Self.logger.warning("CMIO hardware device list changed (active=\(currentDev), live=\(liveID ?? 0)); disconnecting sink asynchronously to reconnect")
+                // Dispatch off CoreMediaIO's listener callback queue before calling CMIOObjectRemovePropertyListenerBlock,
+                // and guard against stale disconnect if reconnect already attached a newer extension device ID.
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.disconnect(ifDeviceIDMatches: currentDev)
+                }
             }
         }
         let status = CMIOObjectAddPropertyListenerBlock(

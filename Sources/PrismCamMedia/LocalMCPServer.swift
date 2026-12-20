@@ -5,18 +5,32 @@ import Network
 import Security
 import PrismCamCore
 
-/// Metadata identifying a local MCP client requesting session approval.
+/// Kernel-verified metadata identifying a local MCP client requesting session approval.
+/// On the Unix domain socket bridge, every field is derived directly by PrismCam Studio
+/// from the macOS kernel (`LOCAL_PEERTOKEN`, `LOCAL_PEERPID`, `proc_pidinfo`, `proc_pidpath`,
+/// and `SecCodeCheckValidity`) — never from client-supplied JSON.
 public struct MCPClientSessionInfo: Sendable, Equatable {
     public let sessionID: String
     public let clientName: String
     public let clientPath: String
     public let parentPID: Int32
+    public let signingIdentity: String
+    public let isKernelVerifiedPeer: Bool
 
-    public init(sessionID: String, clientName: String, clientPath: String, parentPID: Int32) {
+    public init(
+        sessionID: String,
+        clientName: String,
+        clientPath: String,
+        parentPID: Int32,
+        signingIdentity: String = "Unverified",
+        isKernelVerifiedPeer: Bool = false
+    ) {
         self.sessionID = sessionID
         self.clientName = clientName
         self.clientPath = clientPath
         self.parentPID = parentPID
+        self.signingIdentity = signingIdentity
+        self.isKernelVerifiedPeer = isKernelVerifiedPeer
     }
 }
 
@@ -52,10 +66,18 @@ public final class LocalMCPServer: @unchecked Sendable {
     private static let maxRequestBytes = 256 * 1024
 
     private let networkQueue = DispatchQueue(label: "com.prismcam.mcp.server", qos: .userInitiated)
+    private let unixQueue = DispatchQueue(label: "com.prismcam.mcp.unix", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var listener: NWListener?
+    private var unixListenFD: Int32 = -1
+    private var unixAcceptSource: DispatchSourceRead?
+    private var unixBoundPath: String?
+    private var activeUnixConnections: Int = 0
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var serverGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
+    private var _unixSocketPath: String?
     private var _isRunning: Bool = false
     private var _activePort: UInt16?
     private var _accessToken: String = ""
@@ -63,8 +85,13 @@ public final class LocalMCPServer: @unchecked Sendable {
     private var _requestCount: UInt64 = 0
     private var handlers: ToolHandlers?
     private var approvedSessions: [String: MCPClientSessionInfo] = [:]
-    private var deniedSessions: Set<String> = []
+    private var deniedClientPaths: Set<String> = []
+    private var isApprovalPromptInFlight: Bool = false
+    private var lastApprovalPromptTime: CFAbsoluteTime = 0
     private var _activeClientSession: MCPClientSessionInfo?
+
+    /// Minimum interval between interactive approval prompts (blocks alert-storm spam).
+    public var approvalPromptRateLimitSeconds: CFAbsoluteTime = 5.0
 
     /// Invoked whenever the loopback listener transitions between ready and stopped/failed.
     public var onRunningStateChanged: (@Sendable (Bool) -> Void)?
@@ -73,9 +100,12 @@ public final class LocalMCPServer: @unchecked Sendable {
     public var onApproveSession: (@Sendable (MCPClientSessionInfo) async -> Bool)?
     /// Invoked whenever the active approved MCP client session changes (or disconnects).
     public var onActiveSessionChanged: (@Sendable (MCPClientSessionInfo?) -> Void)?
+    /// Invoked on every authenticated MCP JSON-RPC request (used to maintain toolbar idle timeout).
+    public var onActivity: (@Sendable () -> Void)?
 
     public var isRunning: Bool { stateLock.withLock { _isRunning } }
     public var activePort: UInt16? { stateLock.withLock { _activePort } }
+    public var activeUnixSocketPath: String? { stateLock.withLock { _unixSocketPath } }
     public var accessToken: String { stateLock.withLock { _accessToken } }
     public var lastError: String? { stateLock.withLock { _lastError } }
     public var requestCount: UInt64 { stateLock.withLock { _requestCount } }
@@ -100,8 +130,20 @@ public final class LocalMCPServer: @unchecked Sendable {
         }
     }
 
-    /// Starts the loopback-only (`127.0.0.1`) MCP server on `port` (0 = ephemeral port for tests).
-    public func start(port: UInt16 = LocalMCPServer.defaultPort, accessToken: String? = nil) {
+    /// Returns the private per-user Unix domain socket path for `--mcp-bridge` (kept under the 104-byte `sun_path` limit).
+    public static func defaultUnixSocketPath(port: UInt16 = defaultPort) -> String {
+        let dir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/dev.aimickyj.prismcam")
+        let candidate = (dir as NSString).appendingPathComponent("mcp-\(port).sock")
+        if candidate.utf8.count < 100 {
+            return candidate
+        }
+        let fallbackDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("prismcam-mcp")
+        return (fallbackDir as NSString).appendingPathComponent("mcp-\(port).sock")
+    }
+
+    /// Starts the loopback-only (`127.0.0.1`) MCP server and private `0600` Unix domain socket bridge
+    /// on `port` (0 = ephemeral port for tests).
+    public func start(port: UInt16 = LocalMCPServer.defaultPort, accessToken: String? = nil, unixSocketPath: String? = nil) {
         stop()
 
         let token: String
@@ -112,7 +154,8 @@ public final class LocalMCPServer: @unchecked Sendable {
         }
 
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
+        // Strictly disable SO_REUSEPORT so another local process cannot co-bind port 8901.
+        params.allowLocalEndpointReuse = false
         params.includePeerToPeer = false
 
         let bindPort: NWEndpoint.Port
@@ -134,37 +177,70 @@ public final class LocalMCPServer: @unchecked Sendable {
             return
         }
 
-        stateLock.withLock {
+        let generation: UInt64 = stateLock.withLock {
+            serverGeneration &+= 1
+            sessionGeneration &+= 1
             _accessToken = token
             _lastError = nil
             _isRunning = false
             _activePort = nil
+            _unixSocketPath = nil
+            return serverGeneration
         }
 
         newListener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
+            guard self.stateLock.withLock({ self.serverGeneration == generation }) else { return }
             switch state {
             case .ready:
                 let actualPort = newListener.port?.rawValue ?? port
-                let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
+                let sockPath = unixSocketPath ?? Self.defaultUnixSocketPath(port: actualPort)
+                let boundSock = self.startUnixSocketListener(at: sockPath)
+                let (stillCurrent, callback) = self.stateLock.withLock { () -> (Bool, (@Sendable (Bool) -> Void)?) in
+                    guard self.serverGeneration == generation else { return (false, nil) }
+                    guard let boundSock else {
+                        self._isRunning = false
+                        self._activePort = nil
+                        self._unixSocketPath = nil
+                        self._lastError = "Failed to bind private Unix domain socket at \(sockPath)"
+                        return (true, self.onRunningStateChanged)
+                    }
                     self._isRunning = true
                     self._activePort = actualPort
+                    self._unixSocketPath = boundSock
                     self._lastError = nil
-                    return self.onRunningStateChanged
+                    return (true, self.onRunningStateChanged)
+                }
+                if !stillCurrent {
+                    self.stopUnixSocketListener()
+                    return
+                }
+                if boundSock == nil {
+                    newListener.stateUpdateHandler = nil
+                    newListener.newConnectionHandler = nil
+                    newListener.cancel()
+                    callback?(false)
+                    return
                 }
                 callback?(true)
             case .failed(let err):
+                self.stopUnixSocketListener()
                 let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
+                    guard self.serverGeneration == generation else { return nil }
                     self._isRunning = false
                     self._activePort = nil
+                    self._unixSocketPath = nil
                     self._lastError = err.localizedDescription
                     return self.onRunningStateChanged
                 }
                 callback?(false)
             case .cancelled:
+                self.stopUnixSocketListener()
                 let callback = self.stateLock.withLock { () -> (@Sendable (Bool) -> Void)? in
+                    guard self.serverGeneration == generation else { return nil }
                     self._isRunning = false
                     self._activePort = nil
+                    self._unixSocketPath = nil
                     return self.onRunningStateChanged
                 }
                 callback?(false)
@@ -177,13 +253,24 @@ public final class LocalMCPServer: @unchecked Sendable {
             self?.handleConnection(conn)
         }
 
-        networkQueue.async {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.stateLock.withLock({ self.serverGeneration == generation }) else {
+                newListener.cancel()
+                return
+            }
             self.listener = newListener
             newListener.start(queue: self.networkQueue)
         }
     }
 
     public func stop() {
+        // Advance generations first so any in-flight `.ready` callback or pending approval Task aborts immediately.
+        stateLock.withLock {
+            serverGeneration &+= 1
+            sessionGeneration &+= 1
+        }
+        // Cancel TCP listener synchronously BEFORE tearing down Unix socket so `.ready` cannot re-bind it.
         networkQueue.sync {
             listener?.stateUpdateHandler = nil
             listener?.newConnectionHandler = nil
@@ -194,11 +281,14 @@ public final class LocalMCPServer: @unchecked Sendable {
             }
             activeConnections.removeAll()
         }
+        stopUnixSocketListener()
         let (runCb, sessionCb) = stateLock.withLock { () -> ((@Sendable (Bool) -> Void)?, (@Sendable (MCPClientSessionInfo?) -> Void)?) in
             _isRunning = false
             _activePort = nil
+            _unixSocketPath = nil
             approvedSessions.removeAll()
-            deniedSessions.removeAll()
+            deniedClientPaths.removeAll()
+            isApprovalPromptInFlight = false
             _activeClientSession = nil
             return (onRunningStateChanged, onActiveSessionChanged)
         }
@@ -209,8 +299,9 @@ public final class LocalMCPServer: @unchecked Sendable {
     /// Revokes all currently approved MCP client sessions and drops active connections.
     public func disconnectAllSessions() {
         let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+            sessionGeneration &+= 1
             approvedSessions.removeAll()
-            deniedSessions.removeAll()
+            deniedClientPaths.removeAll()
             _activeClientSession = nil
             return onActiveSessionChanged
         }
@@ -228,9 +319,10 @@ public final class LocalMCPServer: @unchecked Sendable {
     public func rotateToken() -> String {
         let newToken = KeychainSecretStore.rotateMCPBridgeToken()
         let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
+            sessionGeneration &+= 1
             _accessToken = newToken
             approvedSessions.removeAll()
-            deniedSessions.removeAll()
+            deniedClientPaths.removeAll()
             _activeClientSession = nil
             return onActiveSessionChanged
         }
@@ -243,6 +335,507 @@ public final class LocalMCPServer: @unchecked Sendable {
         }
         sessionCb?(nil)
         return newToken
+    }
+
+    // MARK: - Kernel-Verified Unix Domain Socket Listener (`LOCAL_PEERTOKEN` + `LOCAL_PEERPID`)
+
+    /// RAII wrapper ensuring accepted Unix client FDs are always closed exactly once
+    /// and the active connection slot is always released — even if `LocalMCPServer` deallocates
+    /// before an async approval or JSON-RPC task finishes.
+    private final class UnixClientConnection: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fd: Int32
+        private var onRelease: (@Sendable () -> Void)?
+
+        init(fd: Int32, onRelease: @escaping @Sendable () -> Void) {
+            self.fd = fd
+            self.onRelease = onRelease
+        }
+
+        deinit {
+            closeWithoutResponse()
+        }
+
+        var rawFD: Int32 {
+            lock.withLock { fd }
+        }
+
+        func writeHTTPAndClose(status: String, body: Data) {
+            let (fdToClose, release) = lock.withLock { () -> (Int32, (@Sendable () -> Void)?) in
+                let f = self.fd
+                let r = self.onRelease
+                self.fd = -1
+                self.onRelease = nil
+                return (f, r)
+            }
+            defer { release?() }
+            guard fdToClose >= 0 else { return }
+            LocalMCPServer.writeHTTPAndClose(fd: fdToClose, status: status, body: body)
+        }
+
+        func closeWithoutResponse() {
+            let (fdToClose, release) = lock.withLock { () -> (Int32, (@Sendable () -> Void)?) in
+                let f = self.fd
+                let r = self.onRelease
+                self.fd = -1
+                self.onRelease = nil
+                return (f, r)
+            }
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
+            }
+            release?()
+        }
+    }
+
+    private func startUnixSocketListener(at path: String) -> String? {
+        stopUnixSocketListener()
+        guard path.utf8.count < 103 else { return nil }
+
+        let parentDir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+        var dirSt = stat()
+        guard lstat(parentDir, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == geteuid() else {
+            return nil
+        }
+        _ = chmod(parentDir, 0o700)
+
+        // Remove stale socket safely: refuse symlinks or non-socket files
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFSOCK else { return nil }
+            _ = unlink(path)
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var nosig: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for i in 0..<min(bytes.count, rawBuf.count - 1) {
+                rawBuf[i] = bytes[i]
+            }
+            rawBuf[min(bytes.count, rawBuf.count - 1)] = 0
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+        let bindOK = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard bindOK else {
+            Darwin.close(fd)
+            return nil
+        }
+        _ = chmod(path, 0o600)
+
+        guard Darwin.listen(fd, Int32(Self.maxConnections)) == 0 else {
+            Darwin.close(fd)
+            _ = unlink(path)
+            return nil
+        }
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: unixQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingUnixConnections(listenFD: fd)
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+
+        unixQueue.sync {
+            self.unixListenFD = fd
+            self.unixAcceptSource = source
+            self.unixBoundPath = path
+        }
+        source.resume()
+        return path
+    }
+
+    private func stopUnixSocketListener() {
+        var boundPathToUnlink: String?
+        unixQueue.sync {
+            unixAcceptSource?.cancel()
+            unixAcceptSource = nil
+            unixListenFD = -1
+            boundPathToUnlink = unixBoundPath
+            unixBoundPath = nil
+        }
+        if let oldPath = boundPathToUnlink {
+            var st = stat()
+            if lstat(oldPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK {
+                _ = unlink(oldPath)
+            }
+        }
+    }
+
+    private func acceptPendingUnixConnections(listenFD: Int32) {
+        while true {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 { break }
+
+            // Enforce concurrent Unix connection cap (prevents local DoS / SecCode CPU exhaustion)
+            let slotAcquired: Bool = stateLock.withLock {
+                if activeUnixConnections >= Self.maxConnections {
+                    return false
+                }
+                activeUnixConnections += 1
+                return true
+            }
+            if !slotAcquired {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            // CRITICAL on macOS/XNU: Darwin.accept() inherits O_NONBLOCK from listenFD.
+            // Clear O_NONBLOCK immediately so blocking SO_RCVTIMEO/SO_SNDTIMEO apply and responses > 8 KB
+            // (such as base64 JPEG snapshots) never truncate on EAGAIN!
+            let flags = fcntl(clientFD, F_GETFL, 0)
+            if flags >= 0 && (flags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
+            }
+            var nosig: Int32 = 1
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+            var rcvTV = timeval(tv_sec: 5, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+            var sndTV = timeval(tv_sec: 10, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+
+            let clientConn = UnixClientConnection(fd: clientFD) { [weak self] in
+                self?.stateLock.withLock {
+                    if let s = self, s.activeUnixConnections > 0 {
+                        s.activeUnixConnections -= 1
+                    }
+                }
+            }
+
+            // Read peer PID and audit token straight from the macOS kernel before trusting any bytes
+            var peerPID: pid_t = 0
+            var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+            let gotPID = getsockopt(clientFD, 0, LOCAL_PEERPID, &peerPID, &pidLen) == 0
+
+            var auditToken = audit_token_t()
+            var tokLen = socklen_t(MemoryLayout<audit_token_t>.size)
+            let gotTok = getsockopt(clientFD, 0, LOCAL_PEERTOKEN, &auditToken, &tokLen) == 0
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else {
+                    clientConn.writeHTTPAndClose(status: "503 Service Unavailable", body: Data("{\"error\":\"Server stopped\"}".utf8))
+                    return
+                }
+                guard gotPID, gotTok, Self.verifyBridgePeerSignature(auditToken: auditToken, peerPID: peerPID) else {
+                    clientConn.writeHTTPAndClose(status: "403 Forbidden", body: Data("{\"error\":\"Unauthorized Unix socket peer\"}".utf8))
+                    return
+                }
+                guard let kernelParent = Self.inspectParentProcess(ofPeerPID: peerPID) else {
+                    clientConn.writeHTTPAndClose(status: "403 Forbidden", body: Data("{\"error\":\"Orphaned or unverifiable parent process\"}".utf8))
+                    return
+                }
+                self.handleUnixClient(connection: clientConn, kernelParent: kernelParent)
+            }
+        }
+    }
+
+    private func handleUnixClient(connection: UnixClientConnection, kernelParent: (pid: Int32, name: String, path: String, signingIdentity: String)) {
+        guard let (headerText, bodyData) = Self.readHTTPRequest(from: connection.rawFD, maxBytes: Self.maxRequestBytes) else {
+            connection.writeHTTPAndClose(status: "400 Bad Request", body: Data("{\"error\":\"Malformed request\"}".utf8))
+            return
+        }
+        processParsedHTTPRequest(
+            headerText: headerText,
+            bodyData: bodyData,
+            kernelPeerParent: kernelParent
+        ) { status, body in
+            connection.writeHTTPAndClose(status: status, body: body)
+        }
+    }
+
+    private static func readHTTPRequest(from fd: Int32, maxBytes: Int) -> (String, Data)? {
+        guard fd >= 0 else { return nil }
+        var acc = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let sep = Data("\r\n\r\n".utf8)
+        let deadline = CFAbsoluteTimeGetCurrent() + 5.0
+
+        while acc.count <= maxBytes {
+            if let headerEnd = acc.range(of: sep) {
+                let headerData = acc.subdata(in: 0..<headerEnd.lowerBound)
+                let bodyStart = headerEnd.upperBound
+                let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                guard let contentLength = parseRequestContentLength(from: headerText),
+                      contentLength >= 0,
+                      contentLength <= maxBytes,
+                      bodyStart <= maxBytes - contentLength else {
+                    return nil
+                }
+                if acc.count - bodyStart >= contentLength {
+                    return (headerText, acc.subdata(in: bodyStart..<(bodyStart + contentLength)))
+                }
+            }
+            if CFAbsoluteTimeGetCurrent() > deadline {
+                return nil
+            }
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            acc.append(buf, count: n)
+        }
+        if acc.count <= maxBytes, let headerEnd = acc.range(of: sep) {
+            let headerData = acc.subdata(in: 0..<headerEnd.lowerBound)
+            let bodyStart = headerEnd.upperBound
+            let headerText = String(data: headerData, encoding: .utf8) ?? ""
+            guard let contentLength = parseRequestContentLength(from: headerText),
+                  contentLength >= 0,
+                  contentLength <= maxBytes,
+                  bodyStart <= maxBytes - contentLength else {
+                return nil
+            }
+            if acc.count - bodyStart >= contentLength {
+                return (headerText, acc.subdata(in: bodyStart..<(bodyStart + contentLength)))
+            }
+        }
+        return nil
+    }
+
+    private static func writeHTTPAndClose(fd: Int32, status: String, body: Data) {
+        let header = """
+        HTTP/1.1 \(status)\r
+        Content-Type: application/json\r
+        Content-Length: \(body.count)\r
+        X-Content-Type-Options: nosniff\r
+        Referrer-Policy: no-referrer\r
+        Cache-Control: no-store\r
+        Connection: close\r
+        \r\n
+        """
+        var response = Data(header.utf8)
+        response.append(body)
+        response.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < response.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), response.count - sent, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                sent += n
+            }
+        }
+        Darwin.close(fd)
+    }
+
+    // MARK: - Kernel Peer & Parent Code-Signing Inspection
+
+    private static let selfCodeIdentity: (teamID: String?, signingID: String?, executablePath: String) = {
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(getpid(), &pathBuf, UInt32(pathBuf.count))
+        let execPath = (len > 0) ? String(cString: pathBuf) : (Bundle.main.executablePath ?? "")
+
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let code = selfCode else {
+            return (nil, nil, execPath)
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return (nil, nil, execPath)
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return (nil, nil, execPath)
+        }
+        let team = (info[kSecCodeInfoTeamIdentifier as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let sid = (info[kSecCodeInfoIdentifier as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (team, sid, execPath)
+    }()
+
+    /// Verifies that the peer connected over the Unix domain socket is PrismCam Studio's own signed binary
+    /// running under the same effective UID (strict Apple `SecRequirement` + Team ID + signing ID when signed,
+    /// or exact executable path + EUID in unsigned local dev/test builds).
+    public static func verifyBridgePeerSignature(auditToken: audit_token_t, peerPID: pid_t) -> Bool {
+        // Strictly require valid peer PID (> 1), matching audit-token PID, and matching effective UID
+        guard peerPID > 1,
+              uid_t(auditToken.val.1) == geteuid(),
+              pid_t(bitPattern: auditToken.val.5) == peerPID else {
+            return false
+        }
+
+        var tokenCopy = auditToken
+        let tokenData = Data(bytes: &tokenCopy, count: MemoryLayout<audit_token_t>.size)
+
+        if let expectedTeam = selfCodeIdentity.teamID {
+            guard let expectedSID = selfCodeIdentity.signingID,
+                  !expectedTeam.isEmpty, !expectedSID.isEmpty,
+                  expectedTeam.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+                  expectedSID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }) else {
+                return false
+            }
+            let reqStr = "anchor apple generic and identifier \"\(expectedSID)\" and certificate leaf[subject.OU] = \"\(expectedTeam)\""
+            var req: SecRequirement?
+            guard SecRequirementCreateWithString(reqStr as CFString, [], &req) == errSecSuccess,
+                  let requirement = req else {
+                return false
+            }
+            let attrs: [String: Any] = [kSecGuestAttributeAudit as String: tokenData]
+            var peerCode: SecCode?
+            guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &peerCode) == errSecSuccess,
+                  let code = peerCode,
+                  SecCodeCheckValidity(code, [], requirement) == errSecSuccess else {
+                return false
+            }
+            var staticCode: SecStaticCode?
+            guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+                return false
+            }
+            var infoCF: CFDictionary?
+            guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+                  let info = infoCF as? [String: Any],
+                  let peerTeam = info[kSecCodeInfoTeamIdentifier as String] as? String,
+                  let peerSID = info[kSecCodeInfoIdentifier as String] as? String,
+                  peerTeam == expectedTeam,
+                  peerSID == expectedSID else {
+                return false
+            }
+            return true
+        }
+
+        // Unsigned local dev / SwiftPM test build: require exact same binary path and same EUID
+        guard !selfCodeIdentity.executablePath.isEmpty else { return false }
+        var peerBuf = [CChar](repeating: 0, count: 4096)
+        let peerLen = proc_pidpath(peerPID, &peerBuf, UInt32(peerBuf.count))
+        guard peerLen > 0 else { return false }
+        let peerPath = String(cString: peerBuf)
+        return peerPath == selfCodeIdentity.executablePath
+    }
+
+    private static let genericShellExecutables: Set<String> = [
+        "sh", "bash", "zsh", "dash", "csh", "tcsh", "fish", "env", "osascript", "nohup"
+    ]
+
+    /// Walks the kernel process table (`proc_pidinfo(PROC_PIDTBSDINFO)`) from the verified bridge peer PID
+    /// to its real parent process, resolves its executable path, and verifies its Apple code signature.
+    /// Returns `nil` (rejecting with 403) if the parent cannot be resolved or was reparented to PID 1 (`launchd`).
+    /// When the direct parent is a generic shell wrapper (`/bin/sh`, `/bin/zsh`, `osascript`, etc.), resolves
+    /// one level up to expose the launching grandparent process and code signature.
+    public static func inspectParentProcess(ofPeerPID peerPID: pid_t) -> (pid: Int32, name: String, path: String, signingIdentity: String)? {
+        guard peerPID > 1 else { return nil }
+        var bsd = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let ret = proc_pidinfo(peerPID, PROC_PIDTBSDINFO, 0, &bsd, expectedSize)
+        guard ret == expectedSize else { return nil }
+        let parentPID = pid_t(bsd.pbi_ppid)
+        // Reject PID 0/1 (orphaned or double-forked processes reparented to launchd)
+        guard parentPID > 1 else { return nil }
+
+        var pathBuf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(parentPID, &pathBuf, UInt32(pathBuf.count))
+        guard len > 0 else { return nil }
+        let parentPath = String(cString: pathBuf)
+        guard parentPath != "/sbin/launchd" else { return nil }
+
+        let parentName = friendlyAppName(fromExecutablePath: parentPath)
+        let parentSig = inspectCodeSigningIdentity(pid: parentPID)
+
+        let baseName = URL(fileURLWithPath: parentPath).lastPathComponent.lowercased()
+        if genericShellExecutables.contains(baseName) {
+            var gpBsd = proc_bsdinfo()
+            let gpRet = proc_pidinfo(parentPID, PROC_PIDTBSDINFO, 0, &gpBsd, expectedSize)
+            guard gpRet == expectedSize else { return nil }
+            let gpPID = pid_t(gpBsd.pbi_ppid)
+            guard gpPID > 1 else { return nil }
+            var gpBuf = [CChar](repeating: 0, count: 4096)
+            let gpLen = proc_pidpath(gpPID, &gpBuf, UInt32(gpBuf.count))
+            guard gpLen > 0 else { return nil }
+            let gpPath = String(cString: gpBuf)
+            guard gpPath != "/sbin/launchd" else { return nil }
+            let gpName = friendlyAppName(fromExecutablePath: gpPath)
+            let gpSig = inspectCodeSigningIdentity(pid: gpPID)
+            return (
+                Int32(gpPID),
+                "\(gpName) (via \(parentName))",
+                "\(gpPath) -> \(parentPath)",
+                "\(gpSig) [via \(parentName): \(parentSig)]"
+            )
+        }
+
+        return (Int32(parentPID), parentName, parentPath, parentSig)
+    }
+
+    /// Evaluates a process's macOS code signature using explicit Apple `SecRequirement` trust anchors
+    /// (`anchor apple` for Apple Platform Binaries, `anchor apple generic` for Developer ID / Mac App Store).
+    /// Ad-hoc binaries (even with spoofed `-i com.apple.*`) and unanchored self-signed certs are never
+    /// reported as Apple- or Developer ID-signed.
+    public static func inspectCodeSigningIdentity(pid: pid_t) -> String {
+        guard pid > 1 else { return "Rejected / invalid PID" }
+        let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: pid)]
+        var guestCode: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode) == errSecSuccess,
+              let code = guestCode else {
+            return "Unable to verify signature"
+        }
+        guard SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
+            return "Invalid or modified signature"
+        }
+
+        var appleReq: SecRequirement?
+        var devIDReq: SecRequirement?
+        let isAppleAnchored: Bool = {
+            guard SecRequirementCreateWithString("anchor apple" as CFString, [], &appleReq) == errSecSuccess,
+                  let req = appleReq else { return false }
+            return SecCodeCheckValidity(code, [], req) == errSecSuccess
+        }()
+        let isAppleGenericAnchored: Bool = {
+            if isAppleAnchored { return true }
+            guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &devIDReq) == errSecSuccess,
+                  let req = devIDReq else { return false }
+            return SecCodeCheckValidity(code, [], req) == errSecSuccess
+        }()
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return "Unsigned / Ad-hoc (not Apple or Developer ID signed)"
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return "Unsigned / Ad-hoc (not Apple or Developer ID signed)"
+        }
+        let teamID = (info[kSecCodeInfoTeamIdentifier as String] as? String) ?? ""
+        let signingID = (info[kSecCodeInfoIdentifier as String] as? String) ?? ""
+        var certSummary = ""
+        if let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], let leaf = certs.first {
+            certSummary = (SecCertificateCopySubjectSummary(leaf) as String?) ?? ""
+        }
+
+        if isAppleAnchored {
+            return signingID.isEmpty ? "Apple Platform Binary" : "Apple Platform Binary (\(signingID))"
+        }
+        if isAppleGenericAnchored {
+            if !teamID.isEmpty {
+                if !certSummary.isEmpty {
+                    return "\(certSummary) (Team \(teamID))"
+                }
+                return "Apple-Anchored Signed: \(signingID) (Team \(teamID))"
+            }
+            if !certSummary.isEmpty {
+                return "Apple-Anchored Signed: \(certSummary)"
+            }
+            return "Apple-Anchored Signed (\(signingID))"
+        }
+        return "Unsigned / Ad-hoc (not Apple or Developer ID signed)"
     }
 
     // MARK: - HTTP + JSON-RPC 2.0 Handling
@@ -284,7 +877,14 @@ public final class LocalMCPServer: @unchecked Sendable {
                 let headerData = acc.subdata(in: 0..<headerEnd.lowerBound)
                 let bodyStart = headerEnd.upperBound
                 let headerText = String(data: headerData, encoding: .utf8) ?? ""
-                let contentLength = Self.parseContentLength(from: headerText)
+                guard let contentLength = Self.parseRequestContentLength(from: headerText), contentLength >= 0 else {
+                    self.sendHTTP(on: connection, status: "400 Bad Request", body: Data("{\"error\":\"Invalid Content-Length\"}".utf8))
+                    return
+                }
+                guard contentLength <= Self.maxRequestBytes, bodyStart <= Self.maxRequestBytes - contentLength else {
+                    self.sendHTTP(on: connection, status: "413 Payload Too Large", body: Data("{\"error\":\"Payload too large\"}".utf8))
+                    return
+                }
                 let bodyHave = acc.count - bodyStart
                 if bodyHave >= contentLength {
                     let bodyData = acc.subdata(in: bodyStart..<(bodyStart + contentLength))
@@ -302,14 +902,31 @@ public final class LocalMCPServer: @unchecked Sendable {
     }
 
     private func processHTTPRequest(headerText: String, bodyData: Data, on connection: NWConnection) {
+        processParsedHTTPRequest(
+            headerText: headerText,
+            bodyData: bodyData,
+            kernelPeerParent: nil
+        ) { [weak self] status, body in
+            self?.networkQueue.async {
+                self?.sendHTTP(on: connection, status: status, body: body)
+            }
+        }
+    }
+
+    private func processParsedHTTPRequest(
+        headerText: String,
+        bodyData: Data,
+        kernelPeerParent: (pid: Int32, name: String, path: String, signingIdentity: String)?,
+        respond: @escaping @Sendable (String, Data) -> Void
+    ) {
         let lines = headerText.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
-            sendHTTP(on: connection, status: "400 Bad Request", body: Data())
+            respond("400 Bad Request", Data())
             return
         }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else {
-            sendHTTP(on: connection, status: "400 Bad Request", body: Data())
+            respond("400 Bad Request", Data())
             return
         }
         let method = String(parts[0]).uppercased()
@@ -328,24 +945,27 @@ public final class LocalMCPServer: @unchecked Sendable {
         let hostHeader = (headers["host"] ?? "").lowercased()
         let hostOnly = hostHeader.split(separator: ":").first.map(String.init) ?? ""
         guard hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "[::1]" else {
-            sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"error\":\"Forbidden host\"}".utf8))
+            respond("403 Forbidden", Data("{\"error\":\"Forbidden host\"}".utf8))
             return
         }
 
-        let expectedToken = stateLock.withLock { _accessToken }
+        let (expectedToken, listeningPort) = stateLock.withLock { (_accessToken, _activePort ?? Self.defaultPort) }
 
         // Mutual server-identity challenge-response handshake (`GET /prismcam-handshake?nonce=<hex>`):
-        // Lets `--mcp-bridge` verify it is speaking to the real PrismCam Studio process BEFORE ever transmitting the Bearer token.
+        // Cryptographically bound to BOTH transport ("unix" vs "tcp") and exact listening port
+        // (`prismcam-mcp-<transport>:<port>:<nonce>`) so neither a different-port listener nor a
+        // same-port TCP-to-rogue-Unix relay can reuse a handshake proof.
         if method == "GET", path.hasPrefix("/prismcam-handshake") {
             let nonce = Self.extractQueryParam("nonce", from: path)
             guard nonce.count >= 16, nonce.count <= 128,
                   nonce.allSatisfy({ $0.isHexDigit }) else {
-                sendHTTP(on: connection, status: "400 Bad Request", body: Data("{\"error\":\"Invalid nonce\"}".utf8))
+                respond("400 Bad Request", Data("{\"error\":\"Invalid nonce\"}".utf8))
                 return
             }
-            let proof = Self.computeHandshakeProof(nonce: nonce, token: expectedToken)
-            let body = Data("{\"server\":\"prismcam-studio\",\"proof\":\"\(proof)\"}".utf8)
-            sendHTTP(on: connection, status: "200 OK", body: body)
+            let transport = (kernelPeerParent != nil) ? "unix" : "tcp"
+            let proof = Self.computeHandshakeProof(port: listeningPort, nonce: nonce, token: expectedToken, transport: transport)
+            let body = Data("{\"server\":\"prismcam-studio\",\"transport\":\"\(transport)\",\"port\":\(listeningPort),\"proof\":\"\(proof)\"}".utf8)
+            respond("200 OK", body)
             return
         }
 
@@ -357,152 +977,239 @@ public final class LocalMCPServer: @unchecked Sendable {
             providedToken = headers["x-prismcam-mcp-token"] ?? ""
         }
         guard Self.constantTimeEquals(providedToken, expectedToken) else {
-            sendHTTP(on: connection, status: "401 Unauthorized", body: Data("{\"error\":\"Unauthorized\"}".utf8))
+            respond("401 Unauthorized", Data("{\"error\":\"Unauthorized\"}".utf8))
             return
         }
 
-        // Per-session client registration & approval (`POST /prismcam-session`):
-        // Names the connecting parent process (e.g. Claude, Antigravity, Cursor) and asks the user once per session.
+        // Kernel-verified session registration (`POST /prismcam-session`):
+        // ONLY accepted over the private Unix domain socket where macOS kernel `LOCAL_PEERTOKEN` + `LOCAL_PEERPID`
+        // verified the peer binary and PrismCam itself resolved the parent app path & code-signing identity.
+        // Client-supplied name/path/PID fields are NEVER trusted.
         if method == "POST", path == "/prismcam-session" {
+            guard let kernelParent = kernelPeerParent else {
+                respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Session registration requires verified Unix socket bridge\"}".utf8))
+                return
+            }
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let rawSessionID = (obj["sessionID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard rawSessionID.count >= 16, rawSessionID.count <= 128,
                   rawSessionID.allSatisfy({ $0.isHexDigit || $0 == "-" || $0 == "_" }) else {
-                sendHTTP(on: connection, status: "400 Bad Request", body: Data("{\"error\":\"Invalid sessionID\"}".utf8))
+                respond("400 Bad Request", Data("{\"error\":\"Invalid sessionID\"}".utf8))
                 return
             }
-            let clientName = String(((obj["clientName"] as? String) ?? "Local AI Client").prefix(64))
-            let clientPath = String(((obj["clientPath"] as? String) ?? "127.0.0.1").prefix(260))
-            let parentPID = Int32((obj["parentPID"] as? Int) ?? 0)
-            let info = MCPClientSessionInfo(sessionID: rawSessionID, clientName: clientName, clientPath: clientPath, parentPID: parentPID)
+            let info = MCPClientSessionInfo(
+                sessionID: rawSessionID,
+                clientName: kernelParent.name,
+                clientPath: kernelParent.path,
+                parentPID: kernelParent.pid,
+                signingIdentity: kernelParent.signingIdentity,
+                isKernelVerifiedPeer: true
+            )
 
-            let existingState: (approved: Bool, denied: Bool, hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?) = stateLock.withLock {
-                (approvedSessions[rawSessionID] != nil, deniedSessions.contains(rawSessionID), onApproveSession)
+            enum RegDecision {
+                case alreadyApproved
+                case deniedByPath
+                case busyOrRateLimited
+                case prompt(hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?, generation: UInt64)
             }
-            if existingState.approved {
-                sendHTTP(on: connection, status: "200 OK", body: Data("{\"approved\":true}".utf8))
-                return
-            }
-            if existingState.denied {
-                sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
-                return
-            }
-
-            Task { [weak self] in
-                guard let self else { return }
-                let allowed: Bool
-                if let hook = existingState.hook {
-                    allowed = await hook(info)
-                } else {
-                    allowed = true
+            let now = CFAbsoluteTimeGetCurrent()
+            let decision: RegDecision = stateLock.withLock {
+                if let existing = approvedSessions[rawSessionID], existing.clientPath == info.clientPath { return .alreadyApproved }
+                if deniedClientPaths.contains(info.clientPath) { return .deniedByPath }
+                guard let hook = onApproveSession else { return .prompt(hook: nil, generation: sessionGeneration) }
+                if isApprovalPromptInFlight { return .busyOrRateLimited }
+                if approvalPromptRateLimitSeconds > 0 && lastApprovalPromptTime > 0 && (now - lastApprovalPromptTime) < approvalPromptRateLimitSeconds {
+                    return .busyOrRateLimited
                 }
-                let activeCb = self.stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
-                    if allowed {
-                        self.approvedSessions[rawSessionID] = info
-                        self._activeClientSession = info
-                        return self.onActiveSessionChanged
+                isApprovalPromptInFlight = true
+                lastApprovalPromptTime = now
+                return .prompt(hook: hook, generation: sessionGeneration)
+            }
+
+            switch decision {
+            case .alreadyApproved:
+                respond("200 OK", Data("{\"approved\":true}".utf8))
+                return
+            case .deniedByPath:
+                respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Client path denied for this session\"}".utf8))
+                return
+            case .busyOrRateLimited:
+                respond("429 Too Many Requests", Data("{\"approved\":false,\"error\":\"Approval prompt busy or rate-limited\"}".utf8))
+                return
+            case .prompt(let hook, let gen):
+                Task { [weak self] in
+                    guard let self else {
+                        respond("503 Service Unavailable", Data("{\"approved\":false,\"error\":\"Server stopped\"}".utf8))
+                        return
+                    }
+                    let didPrompt = (hook != nil)
+                    defer {
+                        if didPrompt {
+                            self.stateLock.withLock {
+                                self.isApprovalPromptInFlight = false
+                                self.lastApprovalPromptTime = CFAbsoluteTimeGetCurrent()
+                            }
+                        }
+                    }
+                    let allowed: Bool
+                    if let hook {
+                        allowed = await hook(info)
                     } else {
-                        self.deniedSessions.insert(rawSessionID)
-                        return nil
+                        allowed = true
+                    }
+                    let (stillValid, activeCb, activityCb) = self.stateLock.withLock { () -> (Bool, (@Sendable (MCPClientSessionInfo?) -> Void)?, (@Sendable () -> Void)?) in
+                        guard self.sessionGeneration == gen, self._isRunning else {
+                            return (false, nil, nil)
+                        }
+                        if allowed {
+                            self.approvedSessions[rawSessionID] = info
+                            self._activeClientSession = info
+                            return (true, self.onActiveSessionChanged, self.onActivity)
+                        } else {
+                            self.deniedClientPaths.insert(info.clientPath)
+                            return (true, nil, nil)
+                        }
+                    }
+                    guard stillValid else {
+                        respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Session invalidated while awaiting approval\"}".utf8))
+                        return
+                    }
+                    if allowed {
+                        activeCb?(info)
+                        activityCb?()
+                        respond("200 OK", Data("{\"approved\":true}".utf8))
+                    } else {
+                        respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
                     }
                 }
-                if allowed {
-                    activeCb?(info)
-                }
-                self.networkQueue.async {
-                    if allowed {
-                        self.sendHTTP(on: connection, status: "200 OK", body: Data("{\"approved\":true}".utf8))
-                    } else {
-                        self.sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
-                    }
-                }
+                return
             }
-            return
         }
 
         guard method == "POST", path == "/mcp" || path == "/" else {
-            sendHTTP(on: connection, status: "404 Not Found", body: Data("{\"error\":\"Not found\"}".utf8))
+            respond("404 Not Found", Data("{\"error\":\"Not found\"}".utf8))
             return
         }
 
-        // Enforce per-session user approval whenever `onApproveSession` is installed.
+        // Enforce per-session (Unix socket) or strict per-connection (direct TCP) user approval whenever `onApproveSession` is installed.
         let sessionHeader = (headers["x-prismcam-session"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let approvalCheck: (needsApproval: Bool, denied: Bool, hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?) = stateLock.withLock {
-            guard let hook = onApproveSession else { return (false, false, nil) }
-            if !sessionHeader.isEmpty {
-                if approvedSessions[sessionHeader] != nil {
-                    return (false, false, nil)
-                }
-                if deniedSessions.contains(sessionHeader) {
-                    return (true, true, nil)
-                }
-                // Unknown session header — client must register via POST /prismcam-session first
-                return (true, false, nil)
-            }
-            // Direct HTTP client without `--mcp-bridge` session header: require approval under synthetic direct ID
-            let directID = "direct-http-loopback"
-            if approvedSessions[directID] != nil {
-                return (false, false, nil)
-            }
-            if deniedSessions.contains(directID) {
-                return (true, true, nil)
-            }
-            return (true, false, hook)
+        enum CallApproval {
+            case allowed(MCPClientSessionInfo?)
+            case denied
+            case busyOrRateLimited
+            case promptDirectTCP(info: MCPClientSessionInfo, hook: @Sendable (MCPClientSessionInfo) async -> Bool, generation: UInt64)
         }
-        if approvalCheck.needsApproval {
-            if approvalCheck.denied || approvalCheck.hook == nil {
-                sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"error\":\"Session approval required\"}".utf8))
-                return
+        let now = CFAbsoluteTimeGetCurrent()
+        let callDecision: CallApproval = stateLock.withLock {
+            guard let hook = onApproveSession else { return .allowed(nil) }
+
+            // Verified Unix socket bridge requests MUST match an approved session registered for the same kernel parent path
+            if let kernelParent = kernelPeerParent {
+                guard !sessionHeader.isEmpty,
+                      let approved = approvedSessions[sessionHeader],
+                      approved.isKernelVerifiedPeer,
+                      approved.clientPath == kernelParent.path else {
+                    return .denied
+                }
+                return .allowed(approved)
             }
+
+            // Direct TCP HTTP clients NEVER share a cached "direct-http-loopback" approval across connections:
+            // each TCP connection requires explicit approval (and remembers Deny on "tcp://127.0.0.1").
+            let tcpPath = "tcp://127.0.0.1"
+            if deniedClientPaths.contains(tcpPath) { return .denied }
+            if isApprovalPromptInFlight { return .busyOrRateLimited }
+            if approvalPromptRateLimitSeconds > 0 && lastApprovalPromptTime > 0 && (now - lastApprovalPromptTime) < approvalPromptRateLimitSeconds {
+                return .busyOrRateLimited
+            }
+            isApprovalPromptInFlight = true
+            lastApprovalPromptTime = now
             let directInfo = MCPClientSessionInfo(
-                sessionID: "direct-http-loopback",
-                clientName: "Direct Local HTTP Client",
-                clientPath: "127.0.0.1",
-                parentPID: 0
+                sessionID: "tcp-\(UUID().uuidString.lowercased())",
+                clientName: "Unverified Local HTTP Client",
+                clientPath: tcpPath,
+                parentPID: 0,
+                signingIdentity: "Unverified (direct TCP connection — process identity unavailable)",
+                isKernelVerifiedPeer: false
             )
+            return .promptDirectTCP(info: directInfo, hook: hook, generation: sessionGeneration)
+        }
+
+        switch callDecision {
+        case .denied:
+            respond("403 Forbidden", Data("{\"error\":\"Session approval required\"}".utf8))
+            return
+        case .busyOrRateLimited:
+            respond("429 Too Many Requests", Data("{\"error\":\"Approval prompt busy or rate-limited\"}".utf8))
+            return
+        case .promptDirectTCP(let directInfo, let hook, let gen):
             Task { [weak self] in
-                guard let self, let hook = approvalCheck.hook else { return }
-                let allowed = await hook(directInfo)
-                let activeCb = self.stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
-                    if allowed {
-                        self.approvedSessions[directInfo.sessionID] = directInfo
-                        self._activeClientSession = directInfo
-                        return self.onActiveSessionChanged
-                    } else {
-                        self.deniedSessions.insert(directInfo.sessionID)
-                        return nil
+                guard let self else {
+                    respond("503 Service Unavailable", Data("{\"error\":\"Server stopped\"}".utf8))
+                    return
+                }
+                defer {
+                    self.stateLock.withLock {
+                        self.isApprovalPromptInFlight = false
+                        self.lastApprovalPromptTime = CFAbsoluteTimeGetCurrent()
                     }
+                }
+                let allowed = await hook(directInfo)
+                let (stillValid, activeCb, activityCb) = self.stateLock.withLock { () -> (Bool, (@Sendable (MCPClientSessionInfo?) -> Void)?, (@Sendable () -> Void)?) in
+                    guard self.sessionGeneration == gen, self._isRunning else {
+                        return (false, nil, nil)
+                    }
+                    if allowed {
+                        self._activeClientSession = directInfo
+                        self._requestCount &+= 1
+                        return (true, self.onActiveSessionChanged, self.onActivity)
+                    } else {
+                        self.deniedClientPaths.insert(directInfo.clientPath)
+                        return (true, nil, nil)
+                    }
+                }
+                guard stillValid else {
+                    respond("403 Forbidden", Data("{\"error\":\"Session invalidated while awaiting approval\"}".utf8))
+                    return
                 }
                 if !allowed {
-                    self.networkQueue.async {
-                        self.sendHTTP(on: connection, status: "403 Forbidden", body: Data("{\"error\":\"Session denied by user\"}".utf8))
-                    }
+                    respond("403 Forbidden", Data("{\"error\":\"Connection denied by user\"}".utf8))
                     return
                 }
                 activeCb?(directInfo)
-                self.stateLock.withLock { self._requestCount &+= 1 }
+                activityCb?()
                 let respData = await self.handleJSONRPC(bodyData: bodyData)
-                self.networkQueue.async {
-                    if let respData {
-                        self.sendHTTP(on: connection, status: "200 OK", body: respData)
-                    } else {
-                        self.sendHTTP(on: connection, status: "202 Accepted", body: Data())
-                    }
+                if let respData {
+                    respond("200 OK", respData)
+                } else {
+                    respond("202 Accepted", Data())
                 }
             }
             return
-        }
-
-        stateLock.withLock { _requestCount &+= 1 }
-
-        Task { [weak self] in
-            guard let self else { return }
-            let respData = await self.handleJSONRPC(bodyData: bodyData)
-            self.networkQueue.async {
+        case .allowed(let approvedSession):
+            let (changedCb, activityCb) = stateLock.withLock { () -> ((@Sendable (MCPClientSessionInfo?) -> Void)?, (@Sendable () -> Void)?) in
+                _requestCount &+= 1
+                var sessionChangeCb: (@Sendable (MCPClientSessionInfo?) -> Void)? = nil
+                if let approvedSession, _activeClientSession?.sessionID != approvedSession.sessionID {
+                    _activeClientSession = approvedSession
+                    sessionChangeCb = onActiveSessionChanged
+                }
+                return (sessionChangeCb, onActivity)
+            }
+            if let approvedSession {
+                changedCb?(approvedSession)
+            }
+            activityCb?()
+            Task { [weak self] in
+                guard let self else {
+                    respond("503 Service Unavailable", Data("{\"error\":\"Server stopped\"}".utf8))
+                    return
+                }
+                let respData = await self.handleJSONRPC(bodyData: bodyData)
                 if let respData {
-                    self.sendHTTP(on: connection, status: "200 OK", body: respData)
+                    respond("200 OK", respData)
                 } else {
-                    self.sendHTTP(on: connection, status: "202 Accepted", body: Data())
+                    respond("202 Accepted", Data())
                 }
             }
         }
@@ -528,7 +1235,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "prismcam-studio",
-                    "version": "1.6.0"
+                    "version": "1.6.1"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)
@@ -654,39 +1361,141 @@ public final class LocalMCPServer: @unchecked Sendable {
 
     // MARK: - Built-in Zero-Dependency Stdio MCP Bridge (`PrismCam Studio --mcp-bridge`)
 
-    public static func computeHandshakeProof(nonce: String, token: String) -> String {
+    /// Transport- and port-bound HMAC-SHA256 server proof preventing both cross-port and
+    /// same-port cross-transport (TCP → rogue Unix socket) handshake relay attacks.
+    public static func computeHandshakeProof(port: UInt16, nonce: String, token: String, transport: String = "unix") -> String {
         let key = SymmetricKey(data: Data(token.utf8))
-        let mac = HMAC<SHA256>.authenticationCode(for: Data("prismcam-mcp-server:\(nonce)".utf8), using: key)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("prismcam-mcp-\(transport):\(port):\(nonce)".utf8), using: key)
         return mac.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func verifyServerIdentity(port: UInt16, token: String, session: URLSession) -> Bool {
+    /// Sends a single HTTP/1.1 request over the private `0600` Unix domain socket and returns `(statusCode, responseBody)`.
+    /// Before writing any bytes (including any Bearer token), verifies the connected server's kernel peer identity
+    /// via `LOCAL_PEERTOKEN` + `LOCAL_PEERPID` so a swapped/rogue socket can never steal credentials.
+    public static func sendUnixSocketHTTP(
+        socketPath: String,
+        method: String,
+        path: String,
+        port: UInt16,
+        headers: [String: String] = [:],
+        body: Data = Data(),
+        timeoutSeconds: Int = 15
+    ) -> (statusCode: Int, body: Data)? {
+        guard socketPath.utf8.count < 103 else { return nil }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var nosig: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for i in 0..<min(bytes.count, rawBuf.count - 1) {
+                rawBuf[i] = bytes[i]
+            }
+            rawBuf[min(bytes.count, rawBuf.count - 1)] = 0
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard connected else { return nil }
+
+        // Mutual kernel peer verification: confirm the listening server process is PrismCam Studio's own signed binary
+        // running under our EUID BEFORE sending any headers or Bearer tokens!
+        var srvPID: pid_t = 0
+        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+        var srvToken = audit_token_t()
+        var tokLen = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, 0, LOCAL_PEERPID, &srvPID, &pidLen) == 0,
+              getsockopt(fd, 0, LOCAL_PEERTOKEN, &srvToken, &tokLen) == 0,
+              verifyBridgePeerSignature(auditToken: srvToken, peerPID: srvPID) else {
+            return nil
+        }
+
+        var reqHeader = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+        for (k, v) in headers {
+            reqHeader += "\(k): \(v)\r\n"
+        }
+        if !body.isEmpty {
+            reqHeader += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n"
+        }
+        reqHeader += "Connection: close\r\n\r\n"
+
+        var reqData = Data(reqHeader.utf8)
+        reqData.append(body)
+        let writeOK: Bool = reqData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < reqData.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), reqData.count - sent, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                sent += n
+            }
+            return true
+        }
+        guard writeOK else { return nil }
+
+        let maxResponseBytes = 4 * 1024 * 1024
+        var respData = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(max(1, timeoutSeconds)) + 2.0
+        while respData.count < maxResponseBytes {
+            if CFAbsoluteTimeGetCurrent() > deadline { return nil }
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            respData.append(buf, count: n)
+        }
+        let sep = Data("\r\n\r\n".utf8)
+        guard let sepRange = respData.range(of: sep) else { return nil }
+        let hdrText = String(data: respData.subdata(in: 0..<sepRange.lowerBound), encoding: .utf8) ?? ""
+        let firstLine = hdrText.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2, let code = Int(parts[1]) else { return nil }
+        let rawBody = respData.subdata(in: sepRange.upperBound..<respData.count)
+        if let expectedLen = parseOptionalContentLength(from: hdrText) {
+            guard expectedLen >= 0, rawBody.count >= expectedLen else { return nil }
+            return (code, rawBody.subdata(in: 0..<expectedLen))
+        }
+        return (code, rawBody)
+    }
+
+    private static func verifyServerIdentityOverUnixSocket(socketPath: String, port: UInt16, token: String) -> Bool {
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         if SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) != errSecSuccess {
             for i in nonceBytes.indices { nonceBytes[i] = UInt8.random(in: 0...255) }
         }
         let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
-        guard let url = URL(string: "http://127.0.0.1:\(port)/prismcam-handshake?nonce=\(nonce)") else {
+        let expectedProof = computeHandshakeProof(port: port, nonce: nonce, token: token, transport: "unix")
+        guard let resp = sendUnixSocketHTTP(
+            socketPath: socketPath,
+            method: "GET",
+            path: "/prismcam-handshake?nonce=\(nonce)",
+            port: port,
+            timeoutSeconds: 3
+        ), resp.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+              let proof = obj["proof"] as? String else {
             return false
         }
-        var req = URLRequest(url: url, timeoutInterval: 3)
-        req.httpMethod = "GET"
-        let sem = DispatchSemaphore(value: 0)
-        var verified = false
-        let expectedProof = computeHandshakeProof(nonce: nonce, token: token)
-        let task = session.dataTask(with: req) { data, resp, error in
-            if error == nil,
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
-               let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let proof = obj["proof"] as? String {
-                verified = constantTimeEquals(proof, expectedProof)
-            }
-            sem.signal()
-        }
-        task.resume()
-        sem.wait()
-        return verified
+        return constantTimeEquals(proof, expectedProof)
     }
 
     private static func extractQueryParam(_ name: String, from path: String) -> String {
@@ -701,17 +1510,6 @@ public final class LocalMCPServer: @unchecked Sendable {
         return ""
     }
 
-    /// Resolves the friendly name and executable path of the parent process that spawned `--mcp-bridge`
-    /// (e.g., Claude Desktop, Antigravity, Cursor, Windsurf) for transparent in-app user approval.
-    public static func resolveParentClientInfo() -> (pid: Int32, name: String, path: String) {
-        let ppid = getppid()
-        var pathBuf = [CChar](repeating: 0, count: 4096)
-        let len = proc_pidpath(ppid, &pathBuf, UInt32(pathBuf.count))
-        let resolvedPath = (len > 0) ? String(cString: pathBuf) : "PID \(ppid)"
-        let friendlyName = friendlyAppName(fromExecutablePath: resolvedPath)
-        return (ppid, friendlyName, resolvedPath)
-    }
-
     /// Extracts a human-readable macOS app name from an executable path (e.g., `.../Antigravity.app/...` -> `Antigravity`).
     public static func friendlyAppName(fromExecutablePath path: String) -> String {
         let components = URL(fileURLWithPath: path).pathComponents
@@ -724,57 +1522,43 @@ public final class LocalMCPServer: @unchecked Sendable {
         return last.isEmpty ? "Local AI Client" : last
     }
 
-    private static func requestSessionApproval(
+    private static func requestSessionApprovalOverUnixSocket(
+        socketPath: String,
         port: UInt16,
         token: String,
-        sessionID: String,
-        parent: (pid: Int32, name: String, path: String),
-        session: URLSession
+        sessionID: String
     ) -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/prismcam-session") else { return false }
-        var req = URLRequest(url: url, timeoutInterval: 65)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let payload: [String: Any] = [
-            "sessionID": sessionID,
-            "parentPID": Int(parent.pid),
-            "clientName": parent.name,
-            "clientPath": parent.path
-        ]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [])
-        let sem = DispatchSemaphore(value: 0)
-        var approved = false
-        let task = session.dataTask(with: req) { data, resp, error in
-            if error == nil,
-               let http = resp as? HTTPURLResponse, http.statusCode == 200,
-               let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let ok = obj["approved"] as? Bool {
-                approved = ok
-            }
-            sem.signal()
+        // Send ONLY sessionID — server derives real parent app path, PID, and Apple code signature from the kernel.
+        let payload = (try? JSONSerialization.data(withJSONObject: ["sessionID": sessionID], options: [])) ?? Data()
+        guard let resp = sendUnixSocketHTTP(
+            socketPath: socketPath,
+            method: "POST",
+            path: "/prismcam-session",
+            port: port,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: payload,
+            timeoutSeconds: 65
+        ), resp.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+              let ok = obj["approved"] as? Bool else {
+            return false
         }
-        task.resume()
-        sem.wait()
-        return approved
+        return ok
     }
 
     /// Runs a lightweight newline-delimited JSON-RPC stdio bridge for desktop MCP clients
-    /// (Claude Desktop, Cursor, Windsurf, Antigravity). Reads the auth token directly from
-    /// macOS Keychain so zero secrets ever sit inside `claude_desktop_config.json`,
-    /// verifies the target listener via HMAC-SHA256 challenge-response before sending the token,
-    /// and obtains one-time in-app user approval naming the parent app before forwarding calls.
+    /// (Claude Desktop, Cursor, Windsurf, Antigravity). Connects strictly over PrismCam Studio's
+    /// private `0600` Unix domain socket (where the server kernel-verifies this binary via `LOCAL_PEERTOKEN`
+    /// and resolves the real parent app's path & code signature), verifies port-bound HMAC-SHA256
+    /// challenge-response BEFORE transmitting the Keychain token, and obtains explicit user approval.
     public static func runStdioBridge(port: UInt16 = LocalMCPServer.defaultPort) -> Never {
         let token = KeychainSecretStore.loadOrCreateMCPBridgeToken()
-        let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
-        let session = URLSession(configuration: .ephemeral)
+        let socketPath = defaultUnixSocketPath(port: port)
         var sidBytes = [UInt8](repeating: 0, count: 16)
         if SecRandomCopyBytes(kSecRandomDefault, sidBytes.count, &sidBytes) != errSecSuccess {
             for i in sidBytes.indices { sidBytes[i] = UInt8.random(in: 0...255) }
         }
         let sessionID = sidBytes.map { String(format: "%02x", $0) }.joined()
-        let parentInfo = resolveParentClientInfo()
         var serverVerified = false
         var sessionApproved = false
 
@@ -783,15 +1567,15 @@ public final class LocalMCPServer: @unchecked Sendable {
             if trimmed.isEmpty { continue }
             guard let body = trimmed.data(using: .utf8) else { continue }
 
-            // Never send the Bearer token until the local listener proves it holds the PrismCam Keychain secret.
+            // 1. Never transmit the Bearer token until the server proves port-bound HMAC possession over the private Unix socket.
             if !serverVerified {
-                serverVerified = verifyServerIdentity(port: port, token: token, session: session)
+                serverVerified = verifyServerIdentityOverUnixSocket(socketPath: socketPath, port: port, token: token)
                 sessionApproved = false
             }
             if !serverVerified {
                 if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                    let idVal = parsed["id"], !(idVal is NSNull),
-                   let errData = jsonRPCError(id: idVal, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed identity handshake on 127.0.0.1:\(port)."),
+                   let errData = jsonRPCError(id: idVal, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed verified handshake (port \(port))."),
                    let errText = String(data: errData, encoding: .utf8) {
                     print(errText.replacingOccurrences(of: "\n", with: ""))
                     fflush(stdout)
@@ -799,20 +1583,19 @@ public final class LocalMCPServer: @unchecked Sendable {
                 continue
             }
 
-            // Obtain explicit one-time user approval naming the connecting parent app before any MCP tool runs.
+            // 2. Obtain explicit one-time user approval via kernel-inspected parent identity before any tool runs.
             if !sessionApproved {
-                sessionApproved = requestSessionApproval(
+                sessionApproved = requestSessionApprovalOverUnixSocket(
+                    socketPath: socketPath,
                     port: port,
                     token: token,
-                    sessionID: sessionID,
-                    parent: parentInfo,
-                    session: session
+                    sessionID: sessionID
                 )
             }
             if !sessionApproved {
                 if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                    let idVal = parsed["id"], !(idVal is NSNull),
-                   let errData = jsonRPCError(id: idVal, code: -32001, message: "PrismCam Studio user denied or did not approve MCP connection for \(parentInfo.name)."),
+                   let errData = jsonRPCError(id: idVal, code: -32001, message: "PrismCam Studio user denied or did not approve MCP connection."),
                    let errText = String(data: errData, encoding: .utf8) {
                     print(errText.replacingOccurrences(of: "\n", with: ""))
                     fflush(stdout)
@@ -820,47 +1603,40 @@ public final class LocalMCPServer: @unchecked Sendable {
                 continue
             }
 
-            var req = URLRequest(url: url, timeoutInterval: 15)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue(sessionID, forHTTPHeaderField: "X-PrismCam-Session")
-            req.httpBody = body
-
-            let sem = DispatchSemaphore(value: 0)
-            var outData: Data?
-            var errMsg: String?
-
-            let task = session.dataTask(with: req) { data, resp, error in
-                if let error {
+            if let resp = sendUnixSocketHTTP(
+                socketPath: socketPath,
+                method: "POST",
+                path: "/mcp",
+                port: port,
+                headers: [
+                    "Authorization": "Bearer \(token)",
+                    "X-PrismCam-Session": sessionID
+                ],
+                body: body,
+                timeoutSeconds: 20
+            ) {
+                if (200..<300).contains(resp.statusCode) {
+                    if !resp.body.isEmpty, let text = String(data: resp.body, encoding: .utf8) {
+                        print(text.replacingOccurrences(of: "\n", with: ""))
+                        fflush(stdout)
+                    }
+                } else {
                     serverVerified = false
                     sessionApproved = false
-                    errMsg = error.localizedDescription
-                } else if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    if http.statusCode == 403 {
-                        sessionApproved = false
-                    } else {
-                        serverVerified = false
-                        sessionApproved = false
+                    if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                       let idVal = parsed["id"], !(idVal is NSNull),
+                       let errData = jsonRPCError(id: idVal, code: -32000, message: "PrismCam Studio Local AI Bridge returned HTTP \(resp.statusCode)."),
+                       let errText = String(data: errData, encoding: .utf8) {
+                        print(errText.replacingOccurrences(of: "\n", with: ""))
+                        fflush(stdout)
                     }
-                    errMsg = "PrismCam Studio Local AI Bridge returned HTTP \(http.statusCode) (is Local AI Bridge enabled and approved in PrismCam Studio?)"
-                } else {
-                    outData = data
                 }
-                sem.signal()
-            }
-            task.resume()
-            sem.wait()
-
-            if let outData, !outData.isEmpty, let text = String(data: outData, encoding: .utf8) {
-                let singleLine = text.replacingOccurrences(of: "\n", with: "")
-                print(singleLine)
-                fflush(stdout)
-            } else if let errMsg {
-                // Only emit an error response if the incoming JSON-RPC message carried an `id`
+            } else {
+                serverVerified = false
+                sessionApproved = false
                 if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                    let idVal = parsed["id"], !(idVal is NSNull),
-                   let errData = jsonRPCError(id: idVal, code: -32000, message: errMsg),
+                   let errData = jsonRPCError(id: idVal, code: -32000, message: "Lost connection to PrismCam Studio Local AI Bridge."),
                    let errText = String(data: errData, encoding: .utf8) {
                     print(errText.replacingOccurrences(of: "\n", with: ""))
                     fflush(stdout)
@@ -1013,14 +1789,30 @@ public final class LocalMCPServer: @unchecked Sendable {
         ]
     ]
 
-    private static func parseContentLength(from headers: String) -> Int {
+    /// Parses `Content-Length` for incoming HTTP requests: returns `0` if absent,
+    /// or `nil` if present with a negative or non-integer value.
+    private static func parseRequestContentLength(from headers: String) -> Int? {
         for line in headers.components(separatedBy: "\r\n") {
             if line.lowercased().hasPrefix("content-length:") {
                 let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                return max(0, Int(raw) ?? 0)
+                guard let val = Int(raw), val >= 0 else { return nil }
+                return val
             }
         }
         return 0
+    }
+
+    /// Parses an optional `Content-Length` header from HTTP responses: returns `nil` if absent,
+    /// `-1` if malformed/negative, or the non-negative byte length if present and valid.
+    private static func parseOptionalContentLength(from headers: String) -> Int? {
+        for line in headers.components(separatedBy: "\r\n") {
+            if line.lowercased().hasPrefix("content-length:") {
+                let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard let val = Int(raw), val >= 0 else { return -1 }
+                return val
+            }
+        }
+        return nil
     }
 
     private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
