@@ -22,17 +22,29 @@ jobs:
     runs-on: macos-15
 
     steps:
-      - name: Checkout repository
+      - name: Checkout exact release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+          fetch-depth: 0
 
-      - name: Resolve release version
+      - name: Resolve & verify immutable release tag
         id: meta
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ "$TAG" != v* ]]; then
+            echo "ERROR: Release tag must start with 'v' (got: ${TAG})" >&2
+            exit 1
+          fi
+          HEAD_TAG="$(git describe --exact-match --tags HEAD 2>/dev/null || true)"
+          if [[ "$HEAD_TAG" != "$TAG" ]]; then
+            echo "ERROR: Checked-out commit ($(git rev-parse --short HEAD)) does not match tag '${TAG}' (found: '${HEAD_TAG:-none}')" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Building PrismCam Studio ${TAG} (version ${VERSION})"
+          echo "Building verified tag ${TAG} at commit $(git rev-parse HEAD)"
 
       - name: Run full Swift Testing suite (arm64)
         run: swift test --arch arm64
@@ -209,7 +221,7 @@ jobs:
             exit 1
           fi
 
-      - name: Run headless smoke test & GPU benchmark gate
+      - name: Run headless smoke test (virtualized CI GPU)
         if: steps.creds.outputs.signed == 'true'
         run: |
           "$RUNNER_TEMP/export/PrismCam Studio.app/Contents/MacOS/PrismCam Studio" --smoke-test
@@ -274,7 +286,8 @@ jobs:
           ' CHANGELOG.md > "$NOTES_FILE" || true
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$OUT_DIR"/PrismCamStudio-*.dmg "$OUT_DIR/SHA256SUMS.txt" --clobber
+            echo "ERROR: Release '${TAG}' already exists. Refusing to overwrite published release assets." >&2
+            exit 1
           elif [[ -s "$NOTES_FILE" ]]; then
             gh release create "$TAG" \
               "$OUT_DIR"/PrismCamStudio-*.dmg \
