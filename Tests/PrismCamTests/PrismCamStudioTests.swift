@@ -3568,8 +3568,9 @@ struct PrismCamStudioTests {
         let port = try #require(mcp.activePort)
         let activeSock = try #require(mcp.activeUnixSocketPath)
 
-        // Unregistered /mcp call is rejected with 403 Forbidden
-        let unregCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
+        // Read-only schema discovery (`tools/list`, `initialize`) succeeds cleanly over the authenticated
+        // Unix socket without activating an approval session or lighting up the toolbar pill.
+        let discoveryCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
             socketPath: activeSock,
             method: "POST",
             path: "/mcp",
@@ -3577,10 +3578,23 @@ struct PrismCamStudioTests {
             headers: ["Authorization": "Bearer \(token)"],
             body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}".utf8)
         ))
-        #expect(unregCall.statusCode == 403)
+        #expect(discoveryCall.statusCode == 200)
+        #expect(mcp.activeClientSession == nil)
 
-        // Kernel-verified Unix socket bridge: even if JSON tries to spoof clientName "SpoofedClaude",
-        // server ignores JSON identity and resolves real parent process chain + bridge start timestamp from the kernel!
+        // Privileged calls (`tools/call`) WITHOUT an approved session are strictly rejected with 403 Forbidden.
+        let unregToolCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"prismcam_capture_snapshot\",\"arguments\":{}}}".utf8)
+        ))
+        #expect(unregToolCall.statusCode == 403)
+
+        // Two-phase kernel-verified Unix socket registration: even if JSON tries to spoof clientName "SpoofedClaude",
+        // server ignores JSON identity, resolves real parent process chain + bridge start timestamp from the kernel,
+        // and immediately returns HTTP 202 with a 4-digit pairing code while the async approval hook runs!
         let goodSID = "cccccccccccccccccccccccccccccccc"
         let unixReg = try #require(LocalMCPServer.sendUnixSocketHTTP(
             socketPath: activeSock,
@@ -3590,16 +3604,38 @@ struct PrismCamStudioTests {
             headers: ["Authorization": "Bearer \(token)"],
             body: Data("{\"sessionID\":\"\(goodSID)\",\"clientName\":\"SpoofedClaude\",\"clientPath\":\"/Applications/Claude.app\",\"parentPID\":1}".utf8)
         ))
-        #expect(unixReg.statusCode == 200)
-        let approvedInfo = try #require(mcp.activeClientSession)
+        #expect(unixReg.statusCode == 202)
+        let regJSON = try #require(JSONSerialization.jsonObject(with: unixReg.body) as? [String: Any])
+        let regCode = try #require(regJSON["pairingCode"] as? String)
+        #expect(regCode.count == 4 && regCode.allSatisfy(\.isASCII) && regCode.allSatisfy(\.isNumber))
+
+        // Wait briefly for the async approval hook to complete and confirm the approved session matches the pairing code
+        var approvedOpt: MCPClientSessionInfo? = nil
+        for _ in 0..<40 {
+            if let live = mcp.activeClientSession {
+                approvedOpt = live
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        let approvedInfo = try #require(approvedOpt)
         #expect(approvedInfo.isKernelVerifiedPeer == true)
         #expect(approvedInfo.clientName != "SpoofedClaude")
+        #expect(approvedInfo.pairingCode == regCode)
         #expect(!approvedInfo.signingIdentity.isEmpty)
         #expect(!approvedInfo.processChain.isEmpty)
         #expect(approvedInfo.bridgePeerPID == getpid())
         #expect(LocalMCPServer.isProcessAlive(pid: approvedInfo.bridgePeerPID, startSec: approvedInfo.bridgeStartSec, startUsec: approvedInfo.bridgeStartUsec) == true)
         #expect(LocalMCPServer.isProcessAlive(pid: approvedInfo.bridgePeerPID, startSec: approvedInfo.bridgeStartSec &+ 1, startUsec: approvedInfo.bridgeStartUsec) == false)
         #expect(LocalMCPServer.isProcessAlive(pid: 0, startSec: 0, startUsec: 0) == false)
+
+        // Subsequent registration check for the already-approved session returns HTTP 200 `.approved`
+        #expect(LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: goodSID
+        ) == .approved)
 
         // Live session survives pruneExitedSessions() untouched — including when run on the timer queue itself (zero deadlock!)
         mcp.pruneExitedSessionsOnTimerQueue()
@@ -3643,7 +3679,7 @@ struct PrismCamStudioTests {
         ))
         #expect(overflowResp.statusCode == 400)
 
-        // Revoking sessions immediately blocks further requests with 403 Forbidden
+        // Revoking sessions immediately blocks further privileged tool calls with 403 Forbidden
         mcp.disconnectAllSessions()
         #expect(mcp.activeClientSession == nil)
         let revokedCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
@@ -3652,12 +3688,12 @@ struct PrismCamStudioTests {
             path: "/mcp",
             port: port,
             headers: ["Authorization": "Bearer \(token)", "X-PrismCam-Session": goodSID],
-            body: Data("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}".utf8)
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"prismcam_capture_snapshot\",\"arguments\":{}}}".utf8)
         ))
         #expect(revokedCall.statusCode == 403)
     }
 
-    // MARK: - 50. v1.6.2 MCP Rate Limiting (429 Outcome), Persistent Deny Across Disconnect & Bridge Reset
+    // MARK: - 50. v1.6.2/v1.6.3 Two-Phase Pairing Code, Rate Limiting (429), Persistent Deny & Reset
 
     @Test func testV162MCPRateLimitOutcomeAndPersistentDenyAcrossDisconnect() throws {
         let mcp = LocalMCPServer()
@@ -3670,8 +3706,12 @@ struct PrismCamStudioTests {
         ))
         let promptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let shouldAllow = OSAllocatedUnfairLock<Bool>(initialState: true)
+        let holdPrompt = OSAllocatedUnfairLock<Bool>(initialState: true)
         mcp.onApproveSession = { _ in
             promptCount.withLock { $0 += 1 }
+            while holdPrompt.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
             return shouldAllow.withLock { $0 }
         }
 
@@ -3680,21 +3720,37 @@ struct PrismCamStudioTests {
         let sockPath = "\(sockDir)/mcp.sock"
         defer { try? FileManager.default.removeItem(atPath: sockDir) }
         mcp.start(port: 18950, accessToken: token, unixSocketPath: sockPath)
-        defer { mcp.stop() }
+        defer {
+            holdPrompt.withLock { $0 = false }
+            mcp.stop()
+        }
         let port = try #require(mcp.activePort)
         let activeSock = try #require(mcp.activeUnixSocketPath)
 
-        // First registration prompts once and returns `.approved`
+        // First registration starts two-phase approval and returns `.pendingApproval(pairingCode:)` immediately
+        let sid1 = "11111111111111111111111111111111"
         let first = LocalMCPServer.requestSessionApprovalOverUnixSocket(
             socketPath: activeSock,
             port: port,
             token: token,
-            sessionID: "11111111111111111111111111111111"
+            sessionID: sid1
         )
-        #expect(first == .approved)
-        #expect(promptCount.withLock { $0 } == 1)
+        guard case .pendingApproval(let code1) = first else {
+            Issue.record("Expected pendingApproval, got \(first)")
+            return
+        }
+        #expect(code1.count == 4 && code1.allSatisfy(\.isNumber))
 
-        // Second fresh session ID within 60s rate limit returns `.busyOrRateLimited` (HTTP 429), not `.denied`!
+        // Re-polling the SAME pending session idempotently returns the EXACT SAME pairing code without opening a 2nd prompt
+        let samePending = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: sid1
+        )
+        #expect(samePending == .pendingApproval(pairingCode: code1))
+
+        // A DIFFERENT session ID while prompt is in flight (or within 60s rate limit) returns `.busyOrRateLimited` (HTTP 429)
         let second = LocalMCPServer.requestSessionApprovalOverUnixSocket(
             socketPath: activeSock,
             port: port,
@@ -3702,18 +3758,65 @@ struct PrismCamStudioTests {
             sessionID: "22222222222222222222222222222222"
         )
         #expect(second == .busyOrRateLimited)
+
+        // Release the held prompt so sid1 approves
+        holdPrompt.withLock { $0 = false }
+        var approved = false
+        for _ in 0..<40 {
+            if LocalMCPServer.requestSessionApprovalOverUnixSocket(
+                socketPath: activeSock,
+                port: port,
+                token: token,
+                sessionID: sid1
+            ) == .approved {
+                approved = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        #expect(approved == true)
+        #expect(promptCount.withLock { $0 } == 1)
+
+        // Still within 60s rate limit for a fresh session -> 429 `.busyOrRateLimited`
+        let rateLimited = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "22222222222222222222222222222223"
+        )
+        #expect(rateLimited == .busyOrRateLimited)
         #expect(promptCount.withLock { $0 } == 1)
 
         // Now disable rate limit, deny a session, and confirm `disconnectAllSessions()` does NOT wipe deniedClientPaths!
         mcp.approvalPromptRateLimitSeconds = 0
         shouldAllow.withLock { $0 = false }
-        let deniedFirst = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+        let sid3 = "33333333333333333333333333333333"
+        let denyStart = LocalMCPServer.requestSessionApprovalOverUnixSocket(
             socketPath: activeSock,
             port: port,
             token: token,
-            sessionID: "33333333333333333333333333333333"
+            sessionID: sid3
         )
-        #expect(deniedFirst == .denied)
+        if case .pendingApproval = denyStart {
+            // Wait for async denial hook to finish
+            for _ in 0..<40 {
+                if LocalMCPServer.requestSessionApprovalOverUnixSocket(
+                    socketPath: activeSock,
+                    port: port,
+                    token: token,
+                    sessionID: sid3
+                ) == .denied {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
+        #expect(LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: sid3
+        ) == .denied)
         #expect(promptCount.withLock { $0 } == 2)
 
         // Disconnect active sessions — remembered Deny MUST still block without re-prompting,
@@ -3732,13 +3835,183 @@ struct PrismCamStudioTests {
 
         // Turning the bridge off and back on (`stop()` + `start()`) cleanly resets the Deny list
         mcp.start(port: 18950, accessToken: token, unixSocketPath: sockPath)
-        let allowedAfterRestart = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+        let sid5 = "55555555555555555555555555555555"
+        let restarted = LocalMCPServer.requestSessionApprovalOverUnixSocket(
             socketPath: activeSock,
             port: port,
             token: token,
-            sessionID: "55555555555555555555555555555555"
+            sessionID: sid5
         )
-        #expect(allowedAfterRestart == .approved)
+        if case .pendingApproval = restarted {
+            var ok = false
+            for _ in 0..<40 {
+                if LocalMCPServer.requestSessionApprovalOverUnixSocket(
+                    socketPath: activeSock,
+                    port: port,
+                    token: token,
+                    sessionID: sid5
+                ) == .approved {
+                    ok = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+            #expect(ok == true)
+        } else {
+            Issue.record("Expected pendingApproval after restart, got \(restarted)")
+        }
         #expect(promptCount.withLock { $0 } == 3)
+    }
+
+    // MARK: - 51. v1.6.3 Live CMIO Fixes (4cc_prsc_glob_0000, signingID "unknown", NV12->BGRA) & MCP Cert/Script Hardening
+
+    @Test func testV163CMIOFixesAndMCPCertificateAndScriptHardening() throws {
+        // 1. Custom CMIO property MUST use 4-part CoreMediaIO syntax (`4cc_prsc_glob_0000`) for `'prsc'` bridging
+        #expect(PrismCamVirtualCameraConstants.activeClientsProperty.rawValue == "4cc_prsc_glob_0000")
+
+        // 2. macOS emits literal `"unknown"` for non-sandboxed CMIO sink clients — must NOT be treated as a concrete signingID
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID(nil) == false)
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID("") == false)
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID("unknown") == false)
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID("UNKNOWN") == false)
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID("dev.aimickyj.prismcam") == true)
+        #expect(PrismCamSinkStreamSource.isConcreteClientSigningID("com.attacker.sandboxed") == true)
+
+        // 3. Same-dimension `420v` NV12 sink buffers MUST trigger conversion to `32BGRA` before sending on BGRA source stream
+        #expect(PrismCamProviderSource.needsPixelFormatOrScaleConversion(
+            sourceWidth: 1920,
+            sourceHeight: 1080,
+            sourcePixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            targetWidth: 1920,
+            targetHeight: 1080
+        ) == true)
+        #expect(PrismCamProviderSource.needsPixelFormatOrScaleConversion(
+            sourceWidth: 1920,
+            sourceHeight: 1080,
+            sourcePixelFormat: kCVPixelFormatType_32BGRA,
+            targetWidth: 1920,
+            targetHeight: 1080
+        ) == false)
+
+        // Exercise real hardware VideoToolbox conversion of a 1920x1080 `420v` NV12 IOSurface buffer into `32BGRA`
+        var nv12Opt: CVPixelBuffer?
+        let nv12Attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            1920,
+            1080,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nv12Attrs as CFDictionary,
+            &nv12Opt
+        )
+        #expect(status == kCVReturnSuccess)
+        let nv12PB = try #require(nv12Opt)
+        CVPixelBufferLockBaseAddress(nv12PB, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(nv12PB, 0) {
+            let yBpr = CVPixelBufferGetBytesPerRowOfPlane(nv12PB, 0)
+            memset(yBase, 200, yBpr * 1080)
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(nv12PB, 1) {
+            let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(nv12PB, 1)
+            memset(uvBase, 128, uvBpr * 540)
+        }
+        CVPixelBufferUnlockBaseAddress(nv12PB, [])
+
+        let provider = PrismCamProviderSource()
+        let converted = try #require(provider.convertOrScaleForSourceOutput(nv12PB, width: 1920, height: 1080))
+        #expect(CVPixelBufferGetPixelFormatType(converted) == kCVPixelFormatType_32BGRA)
+        #expect(CVPixelBufferGetWidth(converted) == 1920)
+        #expect(CVPixelBufferGetHeight(converted) == 1080)
+        #expect(CVPixelBufferIsPlanar(converted) == false)
+        CVPixelBufferLockBaseAddress(converted, .readOnly)
+        let bgraBase = try #require(CVPixelBufferGetBaseAddress(converted)).assumingMemoryBound(to: UInt8.self)
+        let centerOff = (540 * CVPixelBufferGetBytesPerRow(converted)) + (960 * 4)
+        #expect(bgraBase[centerOff] > 150 && bgraBase[centerOff + 1] > 150 && bgraBase[centerOff + 2] > 150)
+        CVPixelBufferUnlockBaseAddress(converted, .readOnly)
+
+        // 4. Apple Development certs (free Xcode personal teams) MUST be `.critical` and NEVER stripped by `cleanSignerOrganization`
+        #expect(LocalMCPServer.cleanSignerOrganization(fromCertSummary: "Apple Development: Fake Anthropic (ABC1234567)").contains("Apple Development:"))
+        let devCertApp = MCPClientSessionInfo(
+            sessionID: "6666666666666666",
+            clientName: "Claude",
+            clientPath: "/Applications/Claude.app/Contents/MacOS/Claude",
+            parentPID: 8001,
+            signingIdentity: "Apple Development: Fake Anthropic (Apple Development / Non-Distribution Certificate, Team ABC1234567)",
+            signingTrust: .appleDevelopment(certSummary: "Apple Development: Fake Anthropic", teamID: "ABC1234567"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        let devPres = LocalMCPServer.approvalDialogPresentation(for: devCertApp)
+        #expect(devPres.isCritical == true)
+        #expect(devPres.headline.contains("Development certificate"))
+        #expect(devCertApp.verifiedDisplayName.contains("dev cert"))
+
+        // Mac App Store distribution cert inside an app bundle is calm (non-critical)
+        let masApp = MCPClientSessionInfo(
+            sessionID: "7777777777777777",
+            clientName: "MASApp",
+            clientPath: "/Applications/MASApp.app/Contents/MacOS/MASApp",
+            parentPID: 8002,
+            signingIdentity: "Apple Distribution: Trusted Vendor (Mac App Store, Team Q6L2SF6YDW)",
+            signingTrust: .macAppStore(signerName: "Trusted Vendor", teamID: "Q6L2SF6YDW"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        let masPres = LocalMCPServer.approvalDialogPresentation(for: masApp)
+        #expect(masPres.isCritical == false)
+        #expect(masPres.headline.contains("Trusted Vendor"))
+        #expect(masApp.verifiedDisplayName == "Trusted Vendor")
+
+        // 5. Scripts launched inside Terminal.app or Cursor/VS Code integrated terminal MUST always be `.critical`
+        let terminalScript = MCPClientSessionInfo(
+            sessionID: "8888888888888888",
+            clientName: "Terminal (via zsh)",
+            clientPath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal -> /usr/bin/login -> /bin/zsh",
+            parentPID: 8003,
+            signingIdentity: "Apple Platform Binary (com.apple.Terminal)",
+            signingTrust: .applePlatform(signingID: "com.apple.Terminal"),
+            isInsideAppBundle: true,
+            launchedViaScriptOrShell: true,
+            isKernelVerifiedPeer: true
+        )
+        let termScriptPres = LocalMCPServer.approvalDialogPresentation(for: terminalScript)
+        #expect(termScriptPres.isCritical == true)
+        #expect(termScriptPres.headline.contains("A script running in com.apple.Terminal"))
+        #expect(terminalScript.verifiedDisplayName == "Script in com.apple.Terminal")
+
+        let cursorTerminalScript = MCPClientSessionInfo(
+            sessionID: "9999999999999999",
+            clientName: "Cursor (via sh)",
+            clientPath: "/Applications/Cursor.app/Contents/MacOS/Cursor -> /bin/zsh -> /bin/sh",
+            parentPID: 8004,
+            signingIdentity: "Developer ID Application: Anysphere, Inc. (Developer ID, Team VDLQ8L6329)",
+            signingTrust: .developerID(signerName: "Anysphere, Inc.", teamID: "VDLQ8L6329"),
+            isInsideAppBundle: true,
+            launchedViaScriptOrShell: true,
+            isKernelVerifiedPeer: true
+        )
+        let cursorScriptPres = LocalMCPServer.approvalDialogPresentation(for: cursorTerminalScript)
+        #expect(cursorScriptPres.isCritical == true)
+        #expect(cursorScriptPres.headline.contains("A script running in app signed by \"Anysphere, Inc.\""))
+        #expect(cursorTerminalScript.verifiedDisplayName == "Script in Anysphere, Inc.")
+
+        // 6. Unsigned ~/Downloads/Claude.app MUST display "(unsigned)" in toolbar pill / notifications / Process line
+        let unsignedSpoof = MCPClientSessionInfo(
+            sessionID: "aaaaaaaaaaaaaaaa",
+            clientName: "Claude",
+            clientPath: "/Users/test/Downloads/Claude.app/Contents/MacOS/Claude",
+            parentPID: 8005,
+            signingIdentity: "Unsigned / Ad-hoc (not Apple or Developer ID signed)",
+            signingTrust: .untrusted(reason: "unsigned / ad-hoc"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        #expect(unsignedSpoof.verifiedDisplayName == "Claude (unsigned)")
+
+        // 7. Pairing code generator produces strictly 4 ASCII digits
+        for _ in 0..<20 {
+            let code = LocalMCPServer.generatePairingCode()
+            #expect(code.count == 4 && code.allSatisfy(\.isASCII) && code.allSatisfy(\.isNumber))
+        }
     }
 }

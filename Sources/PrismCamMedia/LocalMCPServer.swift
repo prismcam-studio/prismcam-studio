@@ -8,9 +8,13 @@ import PrismCamCore
 public enum MCPClientSigningTrust: Sendable, Equatable {
     /// Signed by Apple as a macOS platform binary (`anchor apple`), carrying its verified signing identifier.
     case applePlatform(signingID: String)
-    /// Signed with an Apple-anchored Developer ID / distribution certificate (`anchor apple generic` + Team ID).
+    /// Signed with an Apple Developer ID Application leaf certificate (OID 1.2.840.113635.100.6.1.13 + 1.2.840.113635.100.6.2.6).
     case developerID(signerName: String, teamID: String)
-    /// Signed with an Apple-anchored certificate without a separate Team ID.
+    /// Signed with a Mac App Store distribution leaf certificate (OID 1.2.840.113635.100.6.1.9).
+    case macAppStore(signerName: String, teamID: String)
+    /// Signed with a non-distribution Apple Development / personal-team certificate (never trusted for a calm headline).
+    case appleDevelopment(certSummary: String, teamID: String)
+    /// Signed with another Apple-anchored certificate that is neither Developer ID nor Mac App Store.
     case appleAnchoredOther(summary: String)
     /// Unsigned, ad-hoc signed, self-signed, modified, or unverifiable.
     case untrusted(reason: String)
@@ -28,6 +32,8 @@ public struct MCPClientSessionInfo: Sendable, Equatable {
     public let signingIdentity: String
     public let signingTrust: MCPClientSigningTrust
     public let isInsideAppBundle: Bool
+    public let launchedViaScriptOrShell: Bool
+    public let pairingCode: String?
     public let processChain: [String]
     public let bridgePeerPID: Int32
     public let bridgeStartSec: UInt64
@@ -42,6 +48,8 @@ public struct MCPClientSessionInfo: Sendable, Equatable {
         signingIdentity: String = "Unverified",
         signingTrust: MCPClientSigningTrust = .untrusted(reason: "Unverified"),
         isInsideAppBundle: Bool = false,
+        launchedViaScriptOrShell: Bool = false,
+        pairingCode: String? = nil,
         processChain: [String] = [],
         bridgePeerPID: Int32 = 0,
         bridgeStartSec: UInt64 = 0,
@@ -55,11 +63,41 @@ public struct MCPClientSessionInfo: Sendable, Equatable {
         self.signingIdentity = signingIdentity
         self.signingTrust = signingTrust
         self.isInsideAppBundle = isInsideAppBundle
+        self.launchedViaScriptOrShell = launchedViaScriptOrShell
+        self.pairingCode = pairingCode
         self.processChain = processChain
         self.bridgePeerPID = bridgePeerPID
         self.bridgeStartSec = bridgeStartSec
         self.bridgeStartUsec = bridgeStartUsec
         self.isKernelVerifiedPeer = isKernelVerifiedPeer
+    }
+
+    /// Signer-grounded display label safe for the toolbar pill, notifications, and dialog details.
+    /// Never displays an unverified folder name (such as unsigned `~/Downloads/Claude.app`) as a clean app name.
+    public var verifiedDisplayName: String {
+        guard isKernelVerifiedPeer else {
+            return "\(clientName) (unverified)"
+        }
+        switch signingTrust {
+        case .developerID(let signerName, _), .macAppStore(let signerName, _):
+            if !isInsideAppBundle {
+                return "\(signerName) (CLI)"
+            }
+            return launchedViaScriptOrShell ? "Script in \(signerName)" : signerName
+        case .applePlatform(let signingID):
+            let label = signingID.isEmpty ? "Apple System App" : signingID
+            if !isInsideAppBundle {
+                return "\(label) (CLI)"
+            }
+            return launchedViaScriptOrShell ? "Script in \(label)" : label
+        case .appleDevelopment(_, let teamID):
+            let suffix = teamID.isEmpty ? "dev cert" : "dev cert \(teamID)"
+            return "\(clientName) (\(suffix))"
+        case .appleAnchoredOther:
+            return "\(clientName) (non-distribution cert)"
+        case .untrusted:
+            return "\(clientName) (unsigned)"
+        }
     }
 }
 
@@ -94,6 +132,19 @@ public final class LocalMCPServer: @unchecked Sendable {
     private static let maxConnections = 16
     private static let maxRequestBytes = 256 * 1024
 
+    /// Read-only MCP protocol discovery methods that expose zero camera frames, project settings,
+    /// or state mutations. Allowing these over the already-authenticated (`LOCAL_PEERTOKEN` +
+    /// `SecRequirement` + Keychain Bearer) Unix socket lets desktop MCP clients connect cleanly
+    /// at startup without popup spam, while gating every `tools/call` and `prompts/get` behind
+    /// explicit two-phase pairing-code user approval.
+    public static let discoveryMethods: Set<String> = [
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "prompts/list"
+    ]
+
     private static let unixQueueKey = DispatchSpecificKey<UInt8>()
     private let unixQueue = DispatchQueue(label: "com.prismcam.mcp.unix", qos: .userInitiated)
     private let stateLock = NSLock()
@@ -113,8 +164,10 @@ public final class LocalMCPServer: @unchecked Sendable {
     private var _requestCount: UInt64 = 0
     private var handlers: ToolHandlers?
     private var approvedSessions: [String: MCPClientSessionInfo] = [:]
+    private var pendingApprovalSession: MCPClientSessionInfo?
     private var deniedClientPaths: Set<String> = []
     private var isApprovalPromptInFlight: Bool = false
+    private var activePromptToken: UInt64 = 0
     private var lastApprovalPromptTime: CFAbsoluteTime = 0
     private var _activeClientSession: MCPClientSessionInfo?
 
@@ -233,8 +286,10 @@ public final class LocalMCPServer: @unchecked Sendable {
             _activePort = nil
             _unixSocketPath = nil
             approvedSessions.removeAll()
+            pendingApprovalSession = nil
             deniedClientPaths.removeAll()
             isApprovalPromptInFlight = false
+            activePromptToken &+= 1
             _activeClientSession = nil
             return (onRunningStateChanged, onActiveSessionChanged)
         }
@@ -249,6 +304,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
             sessionGeneration &+= 1
             approvedSessions.removeAll()
+            pendingApprovalSession = nil
             _activeClientSession = nil
             return onActiveSessionChanged
         }
@@ -263,12 +319,29 @@ public final class LocalMCPServer: @unchecked Sendable {
             sessionGeneration &+= 1
             _accessToken = newToken
             approvedSessions.removeAll()
+            pendingApprovalSession = nil
             deniedClientPaths.removeAll()
             _activeClientSession = nil
             return onActiveSessionChanged
         }
         sessionCb?(nil)
         return newToken
+    }
+
+    /// Generates a uniform cryptographic 4-digit pairing code (`0000`–`9999`) displayed both in
+    /// PrismCam Studio's approval dialog and in the AI client's chat response.
+    public static func generatePairingCode() -> String {
+        var raw: UInt16 = 0
+        for _ in 0..<16 {
+            let ok = withUnsafeMutableBytes(of: &raw) { buf in
+                guard let base = buf.baseAddress else { return false }
+                return SecRandomCopyBytes(kSecRandomDefault, buf.count, base) == errSecSuccess
+            }
+            if ok && raw < 60_000 {
+                return String(format: "%04d", Int(raw % 10_000))
+            }
+        }
+        return String(format: "%04d", Int.random(in: 0..<10_000))
     }
 
     // MARK: - Bridge Process Liveness Tracking (Clears Session & Toolbar Pill When AI App Quits)
@@ -789,6 +862,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         public let signingIdentity: String
         public let signingTrust: MCPClientSigningTrust
         public let isInsideAppBundle: Bool
+        public let launchedViaScriptOrShell: Bool
         public let processChain: [String]
         public let bridgePeerPID: Int32
         public let bridgeStartSec: UInt64
@@ -797,7 +871,7 @@ public final class LocalMCPServer: @unchecked Sendable {
 
     private static let scriptInterpreterPrefixes: [String] = [
         "sh", "bash", "zsh", "dash", "csh", "tcsh", "fish", "ksh",
-        "env", "osascript", "nohup", "xargs", "script", "caffeinate",
+        "login", "env", "osascript", "nohup", "xargs", "script", "caffeinate",
         "nice", "time", "timeout", "python", "perl", "ruby", "node", "deno", "bun", "php"
     ]
 
@@ -811,9 +885,10 @@ public final class LocalMCPServer: @unchecked Sendable {
         return false
     }
 
-    /// Walks the kernel process table (`proc_pidinfo(PROC_PIDTBSDINFO)`) upward from the verified bridge peer PID
-    /// past Apple platform utilities and script interpreters until reaching an `.app` bundle (or an untrusted/non-wrapper
-    /// binary), recording the entire ancestry chain and evaluating every hop's Apple code-signing trust anchor.
+    /// Walks the kernel process table upward from the verified bridge peer PID past Apple platform
+    /// utilities (including cross-user root-owned `/usr/bin/login` via `PROC_PIDT_SHORTBSDINFO`)
+    /// and script interpreters until reaching an `.app` bundle (or an untrusted/non-wrapper binary),
+    /// recording the entire ancestry chain and evaluating every hop's Apple code-signing trust anchor.
     /// Returns `nil` (rejecting with 403) if the parent cannot be resolved or was reparented to PID 1 (`launchd`).
     public static func inspectParentProcess(ofPeerPID peerPID: pid_t) -> InspectedParentChain? {
         guard peerPID > 1 else { return nil }
@@ -834,12 +909,14 @@ public final class LocalMCPServer: @unchecked Sendable {
             let trust: MCPClientSigningTrust
             let sigText: String
             let isAppBundle: Bool
+            let isWrapper: Bool
         }
 
         var hops: [Hop] = []
         var visited: Set<pid_t> = [peerPID]
         var curPID = immediateParentPID
         let maxHops = 10
+        let shortSize = Int32(MemoryLayout<proc_bsdshortinfo>.size)
 
         while hops.count < maxHops && curPID > 1 && !visited.contains(curPID) {
             visited.insert(curPID)
@@ -870,7 +947,7 @@ public final class LocalMCPServer: @unchecked Sendable {
             } else {
                 isAppBundle = path.contains(".app/Contents/")
             }
-            let hop = Hop(pid: curPID, name: name, path: path, trust: trust, sigText: sigText, isAppBundle: isAppBundle)
+            let hop = Hop(pid: curPID, name: name, path: path, trust: trust, sigText: sigText, isAppBundle: isAppBundle, isWrapper: isWrapper)
             hops.append(hop)
 
             // Stop once we reach a real `.app` bundle
@@ -878,19 +955,21 @@ public final class LocalMCPServer: @unchecked Sendable {
                 break
             }
 
-            // Only keep walking upward through Apple Platform Binaries (e.g. /bin/sh, /usr/bin/xargs,
-            // /usr/bin/caffeinate, /usr/bin/python3) or known script interpreters; stop immediately on
-            // any untrusted/custom binary so an unsigned launcher is never hidden behind Terminal.app.
+            // Only keep walking upward through Apple Platform Binaries (e.g. /bin/sh, /usr/bin/login,
+            // /usr/bin/xargs, /usr/bin/caffeinate, /usr/bin/python3) or known script interpreters;
+            // stop immediately on any untrusted/custom binary so an unsigned launcher is never hidden behind Terminal.app.
             let shouldContinueWalk = isApplePlatform || isWrapper
             guard shouldContinueWalk else {
                 break
             }
 
-            var curBsd = proc_bsdinfo()
-            guard proc_pidinfo(curPID, PROC_PIDTBSDINFO, 0, &curBsd, expectedSize) == expectedSize else {
+            // Use `PROC_PIDT_SHORTBSDINFO` (allowed across users by XNU) so walking past root-owned
+            // `/usr/bin/login` in Terminal.app reaches Terminal.app instead of stopping early.
+            var shortBsd = proc_bsdshortinfo()
+            guard proc_pidinfo(curPID, PROC_PIDT_SHORTBSDINFO, 0, &shortBsd, shortSize) == shortSize else {
                 break
             }
-            let nextPID = pid_t(curBsd.pbi_ppid)
+            let nextPID = pid_t(shortBsd.pbsi_ppid)
             guard nextPID > 1 else {
                 // Direct parent was a shell/wrapper whose own parent was PID 1 (double-forked shell wrapper) -> reject!
                 return nil
@@ -904,16 +983,24 @@ public final class LocalMCPServer: @unchecked Sendable {
             "\(hop.name) (PID \(hop.pid)) · \(hop.path) [\(hop.sigText)]"
         }
 
-        // If any intermediate hop in the chain was untrusted (e.g. an ad-hoc script runtime),
+        // Flag if ANY hop between the bridge and the hosting app was a shell, script interpreter,
+        // or non-bundle wrapper utility (e.g. Terminal.app zsh/login or VS Code / Cursor integrated terminal).
+        let launchedViaScript = hops.contains(where: { $0.isWrapper }) || hops.dropLast().contains(where: { !$0.isAppBundle })
+
+        // If any intermediate hop in the chain was untrusted or signed with a non-distribution cert,
         // propagate untrusted status so the approval alert displays a critical warning.
         var effectiveTrust = attributed.trust
         var effectiveSig = attributed.sigText
-        if hops.count > 1, let untrustedHop = hops.first(where: {
-            if case .untrusted = $0.trust { return true }
-            return false
-        }), case .untrusted(let reason) = untrustedHop.trust {
-            effectiveTrust = .untrusted(reason: "Intermediate launcher '\(untrustedHop.name)' is \(reason)")
-            effectiveSig = "\(attributed.sigText) (via untrusted \(untrustedHop.name): \(reason))"
+        if hops.count > 1, let weakHop = hops.dropLast().first(where: { hop in
+            switch hop.trust {
+            case .untrusted, .appleDevelopment, .appleAnchoredOther:
+                return true
+            case .applePlatform, .developerID, .macAppStore:
+                return false
+            }
+        }) {
+            effectiveTrust = .untrusted(reason: "Intermediate launcher '\(weakHop.name)' is \(weakHop.sigText)")
+            effectiveSig = "\(attributed.sigText) (via \(weakHop.name): \(weakHop.sigText))"
         }
 
         // Build deny-cache key from the attributed launcher path (and full chain when wrapped)
@@ -931,6 +1018,7 @@ public final class LocalMCPServer: @unchecked Sendable {
             signingIdentity: effectiveSig,
             signingTrust: effectiveTrust,
             isInsideAppBundle: attributed.isAppBundle,
+            launchedViaScriptOrShell: launchedViaScript,
             processChain: chainLines,
             bridgePeerPID: Int32(peerPID),
             bridgeStartSec: bridgeStartSec,
@@ -938,15 +1026,14 @@ public final class LocalMCPServer: @unchecked Sendable {
         )
     }
 
-    /// Strips standard Apple certificate prefixes ("Developer ID Application: ", "Apple Distribution: ", etc.)
-    /// and trailing " (TEAMID)" suffixes to surface a concise, verified signer organization name.
+    /// Strips official Apple distribution certificate prefixes ("Developer ID Application: ",
+    /// "Apple Distribution: ", "3rd Party Mac Developer Application: ") and trailing " (TEAMID)"
+    /// suffixes to surface a concise, verified organization name. Never strips "Apple Development:".
     public static func cleanSignerOrganization(fromCertSummary summary: String) -> String {
         var s = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         for prefix in [
             "Developer ID Application: ",
             "Apple Distribution: ",
-            "Apple Development: ",
-            "Mac Developer: ",
             "3rd Party Mac Developer Application: "
         ] {
             if s.hasPrefix(prefix) {
@@ -964,11 +1051,33 @@ public final class LocalMCPServer: @unchecked Sendable {
     }
 
     /// Computes a safe, anti-spoofing headline and alert severity for the native MCP approval dialog.
-    /// The headline is built from the **verified Apple code signer** — never from an arbitrary folder name
-    /// like `~/Downloads/Claude.app`. Unsigned, ad-hoc, invalid, or non-`.app` launchers trigger a `.critical` warning.
+    /// Only an app bundle signed with a verified Apple Developer ID, Mac App Store, or Apple Platform
+    /// certificate — launched directly without an intervening shell/script hop — receives a calm headline.
+    /// Scripts, free Apple Development certificates, unbundled tools, and unsigned apps ALWAYS trigger `.critical`.
     public static func approvalDialogPresentation(for info: MCPClientSessionInfo) -> (headline: String, isCritical: Bool) {
         guard info.isKernelVerifiedPeer else {
             return ("Warning: Allow an unverified client to control PrismCam Studio?", true)
+        }
+        if info.launchedViaScriptOrShell {
+            switch info.signingTrust {
+            case .developerID(let signerName, _), .macAppStore(let signerName, _):
+                if info.isInsideAppBundle {
+                    return ("Warning: A script running in app signed by \"\(signerName)\" wants to control PrismCam Studio?", true)
+                }
+                return ("Warning: A script running outside an app bundle (signed by \"\(signerName)\") wants to control PrismCam Studio?", true)
+            case .applePlatform(let signingID):
+                let verifiedLabel = signingID.isEmpty ? "Apple System App" : signingID
+                if info.isInsideAppBundle {
+                    return ("Warning: A script running in \(verifiedLabel) wants to control PrismCam Studio?", true)
+                }
+                return ("Warning: A script launched via \(verifiedLabel) wants to control PrismCam Studio?", true)
+            case .appleDevelopment(let certSummary, _):
+                return ("Warning: A script running in a Development-signed app (\(certSummary)) wants to control PrismCam Studio?", true)
+            case .appleAnchoredOther(let summary):
+                return ("Warning: A script running in a non-distribution app (\(summary)) wants to control PrismCam Studio?", true)
+            case .untrusted:
+                return ("Warning: An UNSIGNED or UNVERIFIED script wants to control PrismCam Studio?", true)
+            }
         }
         switch info.signingTrust {
         case .developerID(let signerName, _):
@@ -976,24 +1085,31 @@ public final class LocalMCPServer: @unchecked Sendable {
                 return ("Allow app signed by \"\(signerName)\" to control PrismCam Studio?", false)
             }
             return ("Warning: Allow a command-line tool signed by \"\(signerName)\" (outside an app bundle) to control PrismCam Studio?", true)
+        case .macAppStore(let signerName, _):
+            if info.isInsideAppBundle {
+                return ("Allow Mac App Store app signed by \"\(signerName)\" to control PrismCam Studio?", false)
+            }
+            return ("Warning: Allow an unbundled Mac App Store tool signed by \"\(signerName)\" to control PrismCam Studio?", true)
         case .applePlatform(let signingID):
             let verifiedLabel = signingID.isEmpty ? "Apple Platform Binary" : signingID
             if info.isInsideAppBundle {
                 return ("Allow Apple system app (\(verifiedLabel)) to control PrismCam Studio?", false)
             }
             return ("Warning: Allow an Apple command-line tool (\(verifiedLabel), outside a system app bundle) to control PrismCam Studio?", true)
+        case .appleDevelopment(let certSummary, _):
+            return ("Warning: Allow an app signed with a Development certificate (\(certSummary), not Developer ID) to control PrismCam Studio?", true)
         case .appleAnchoredOther(let summary):
-            if info.isInsideAppBundle {
-                return ("Allow Apple-signed app (\(summary)) to control PrismCam Studio?", false)
-            }
-            return ("Warning: Allow an unbundled binary (\(summary)) to control PrismCam Studio?", true)
+            return ("Warning: Allow an app with a non-distribution Apple certificate (\(summary)) to control PrismCam Studio?", true)
         case .untrusted:
             return ("Warning: Allow an UNSIGNED or UNVERIFIED program to control PrismCam Studio?", true)
         }
     }
 
-    /// Evaluates a process's macOS code signature using explicit Apple `SecRequirement` trust anchors
-    /// (`anchor apple` for Apple Platform Binaries, `anchor apple generic` for Developer ID / Mac App Store).
+    /// Evaluates a process's macOS code signature using explicit Apple `SecRequirement` leaf OIDs:
+    /// - `anchor apple` -> `.applePlatform`
+    /// - Developer ID Application (`1.2.840.113635.100.6.1.13` + `1.2.840.113635.100.6.2.6`) -> `.developerID`
+    /// - Mac App Store (`1.2.840.113635.100.6.1.9`) -> `.macAppStore`
+    /// - Any other `anchor apple generic` (including free Xcode Apple Development certs) -> `.appleDevelopment` / `.appleAnchoredOther`
     public static func inspectCodeSigningDetails(pid: pid_t) -> (trust: MCPClientSigningTrust, description: String) {
         guard pid > 1 else {
             return (.untrusted(reason: "invalid PID"), "Rejected / invalid PID")
@@ -1008,19 +1124,21 @@ public final class LocalMCPServer: @unchecked Sendable {
             return (.untrusted(reason: "invalid or modified signature"), "Invalid or modified signature")
         }
 
-        var appleReq: SecRequirement?
-        var devIDReq: SecRequirement?
-        let isAppleAnchored: Bool = {
-            guard SecRequirementCreateWithString("anchor apple" as CFString, [], &appleReq) == errSecSuccess,
-                  let req = appleReq else { return false }
-            return SecCodeCheckValidity(code, [], req) == errSecSuccess
-        }()
-        let isAppleGenericAnchored: Bool = {
-            if isAppleAnchored { return true }
-            guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &devIDReq) == errSecSuccess,
-                  let req = devIDReq else { return false }
-            return SecCodeCheckValidity(code, [], req) == errSecSuccess
-        }()
+        func satisfies(_ reqString: String) -> Bool {
+            var req: SecRequirement?
+            guard SecRequirementCreateWithString(reqString as CFString, [], &req) == errSecSuccess,
+                  let requirement = req else { return false }
+            return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+        }
+
+        let isAppleAnchored = satisfies("anchor apple")
+        let isDeveloperID = !isAppleAnchored && satisfies(
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
+        )
+        let isMacAppStore = !isAppleAnchored && !isDeveloperID && satisfies(
+            "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */"
+        )
+        let isAppleGenericAnchored = isAppleAnchored || isDeveloperID || isMacAppStore || satisfies("anchor apple generic")
 
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
@@ -1042,18 +1160,33 @@ public final class LocalMCPServer: @unchecked Sendable {
             let desc = signingID.isEmpty ? "Apple Platform Binary" : "Apple Platform Binary (\(signingID))"
             return (.applePlatform(signingID: signingID), desc)
         }
+        if isDeveloperID && !teamID.isEmpty {
+            let signerOrg = certSummary.isEmpty ? signingID : cleanSignerOrganization(fromCertSummary: certSummary)
+            let desc = certSummary.isEmpty
+                ? "Developer ID Application: \(signingID) (Team \(teamID))"
+                : "\(certSummary) (Developer ID, Team \(teamID))"
+            return (.developerID(signerName: signerOrg, teamID: teamID), desc)
+        }
+        if isMacAppStore {
+            let signerOrg = certSummary.isEmpty ? signingID : cleanSignerOrganization(fromCertSummary: certSummary)
+            let teamSuffix = teamID.isEmpty ? "" : ", Team \(teamID)"
+            let desc = certSummary.isEmpty
+                ? "Mac App Store: \(signingID)\(teamSuffix)"
+                : "\(certSummary) (Mac App Store\(teamSuffix))"
+            return (.macAppStore(signerName: signerOrg, teamID: teamID), desc)
+        }
         if isAppleGenericAnchored {
+            let label = certSummary.isEmpty ? signingID : certSummary
             if !teamID.isEmpty {
-                let signerOrg = certSummary.isEmpty ? signingID : cleanSignerOrganization(fromCertSummary: certSummary)
-                let desc = certSummary.isEmpty
-                    ? "Apple-Anchored Signed: \(signingID) (Team \(teamID))"
-                    : "\(certSummary) (Team \(teamID))"
-                return (.developerID(signerName: signerOrg, teamID: teamID), desc)
+                return (
+                    .appleDevelopment(certSummary: label, teamID: teamID),
+                    "\(label) (Apple Development / Non-Distribution Certificate, Team \(teamID))"
+                )
             }
-            if !certSummary.isEmpty {
-                return (.appleAnchoredOther(summary: certSummary), "Apple-Anchored Signed: \(certSummary)")
-            }
-            return (.appleAnchoredOther(summary: signingID), "Apple-Anchored Signed (\(signingID))")
+            return (
+                .appleAnchoredOther(summary: label),
+                "\(label) (Non-Distribution Apple Certificate)"
+            )
         }
         return (.untrusted(reason: "unsigned / ad-hoc"), "Unsigned / Ad-hoc (not Apple or Developer ID signed)")
     }
@@ -1133,6 +1266,9 @@ public final class LocalMCPServer: @unchecked Sendable {
         // Session registration (`POST /prismcam-session`):
         // Client-supplied name/path/PID fields are NEVER trusted; every metadata field comes
         // from PrismCam's own kernel process-chain & Apple SecRequirement inspection.
+        // Uses two-phase pairing-code approval when an interactive `onApproveSession` hook is configured:
+        // returns HTTP 202 with a 4-digit `pairingCode` immediately while PrismCam displays the exact
+        // same code in its native approval alert so spoofed/exec-swapped callers cannot match the chat code.
         if method == "POST", path == "/prismcam-session" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let rawSessionID = (obj["sessionID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1141,79 +1277,120 @@ public final class LocalMCPServer: @unchecked Sendable {
                 respond("400 Bad Request", Data("{\"error\":\"Invalid sessionID\"}".utf8))
                 return
             }
-            let info = MCPClientSessionInfo(
-                sessionID: rawSessionID,
-                clientName: kernelPeerParent.name,
-                clientPath: kernelPeerParent.path,
-                parentPID: kernelPeerParent.pid,
-                signingIdentity: kernelPeerParent.signingIdentity,
-                signingTrust: kernelPeerParent.signingTrust,
-                isInsideAppBundle: kernelPeerParent.isInsideAppBundle,
-                processChain: kernelPeerParent.processChain,
-                bridgePeerPID: kernelPeerParent.bridgePeerPID,
-                bridgeStartSec: kernelPeerParent.bridgeStartSec,
-                bridgeStartUsec: kernelPeerParent.bridgeStartUsec,
-                isKernelVerifiedPeer: true
-            )
 
             enum RegDecision {
                 case alreadyApproved
+                case alreadyPending(code: String)
                 case deniedByPath
                 case busyOrRateLimited
-                case prompt(hook: (@Sendable (MCPClientSessionInfo) async -> Bool)?, generation: UInt64)
+                case autoApprove(info: MCPClientSessionInfo)
+                case startTwoPhase(info: MCPClientSessionInfo, code: String, hook: (@Sendable (MCPClientSessionInfo) async -> Bool), generation: UInt64, promptToken: UInt64)
             }
             let now = CFAbsoluteTimeGetCurrent()
             let decision: RegDecision = stateLock.withLock {
                 if let existing = approvedSessions[rawSessionID],
-                   existing.clientPath == info.clientPath,
-                   existing.bridgePeerPID == info.bridgePeerPID,
-                   existing.bridgeStartSec == info.bridgeStartSec,
-                   existing.bridgeStartUsec == info.bridgeStartUsec {
+                   existing.clientPath == kernelPeerParent.path,
+                   existing.bridgePeerPID == kernelPeerParent.bridgePeerPID,
+                   existing.bridgeStartSec == kernelPeerParent.bridgeStartSec,
+                   existing.bridgeStartUsec == kernelPeerParent.bridgeStartUsec {
                     return .alreadyApproved
                 }
-                if deniedClientPaths.contains(info.clientPath) { return .deniedByPath }
-                guard let hook = onApproveSession else { return .prompt(hook: nil, generation: sessionGeneration) }
+                if deniedClientPaths.contains(kernelPeerParent.path) { return .deniedByPath }
+                if let pending = pendingApprovalSession,
+                   pending.sessionID == rawSessionID,
+                   pending.clientPath == kernelPeerParent.path,
+                   pending.bridgePeerPID == kernelPeerParent.bridgePeerPID,
+                   pending.bridgeStartSec == kernelPeerParent.bridgeStartSec,
+                   pending.bridgeStartUsec == kernelPeerParent.bridgeStartUsec,
+                   let existingCode = pending.pairingCode {
+                    return .alreadyPending(code: existingCode)
+                }
+                guard let hook = onApproveSession else {
+                    let info = MCPClientSessionInfo(
+                        sessionID: rawSessionID,
+                        clientName: kernelPeerParent.name,
+                        clientPath: kernelPeerParent.path,
+                        parentPID: kernelPeerParent.pid,
+                        signingIdentity: kernelPeerParent.signingIdentity,
+                        signingTrust: kernelPeerParent.signingTrust,
+                        isInsideAppBundle: kernelPeerParent.isInsideAppBundle,
+                        launchedViaScriptOrShell: kernelPeerParent.launchedViaScriptOrShell,
+                        pairingCode: nil,
+                        processChain: kernelPeerParent.processChain,
+                        bridgePeerPID: kernelPeerParent.bridgePeerPID,
+                        bridgeStartSec: kernelPeerParent.bridgeStartSec,
+                        bridgeStartUsec: kernelPeerParent.bridgeStartUsec,
+                        isKernelVerifiedPeer: true
+                    )
+                    approvedSessions[rawSessionID] = info
+                    _activeClientSession = info
+                    return .autoApprove(info: info)
+                }
                 if isApprovalPromptInFlight { return .busyOrRateLimited }
                 if approvalPromptRateLimitSeconds > 0 && lastApprovalPromptTime > 0 && (now - lastApprovalPromptTime) < approvalPromptRateLimitSeconds {
                     return .busyOrRateLimited
                 }
+                let code = Self.generatePairingCode()
+                let info = MCPClientSessionInfo(
+                    sessionID: rawSessionID,
+                    clientName: kernelPeerParent.name,
+                    clientPath: kernelPeerParent.path,
+                    parentPID: kernelPeerParent.pid,
+                    signingIdentity: kernelPeerParent.signingIdentity,
+                    signingTrust: kernelPeerParent.signingTrust,
+                    isInsideAppBundle: kernelPeerParent.isInsideAppBundle,
+                    launchedViaScriptOrShell: kernelPeerParent.launchedViaScriptOrShell,
+                    pairingCode: code,
+                    processChain: kernelPeerParent.processChain,
+                    bridgePeerPID: kernelPeerParent.bridgePeerPID,
+                    bridgeStartSec: kernelPeerParent.bridgeStartSec,
+                    bridgeStartUsec: kernelPeerParent.bridgeStartUsec,
+                    isKernelVerifiedPeer: true
+                )
                 isApprovalPromptInFlight = true
+                activePromptToken &+= 1
+                let pTok = activePromptToken
+                pendingApprovalSession = info
                 lastApprovalPromptTime = now
-                return .prompt(hook: hook, generation: sessionGeneration)
+                return .startTwoPhase(info: info, code: code, hook: hook, generation: sessionGeneration, promptToken: pTok)
             }
 
             switch decision {
             case .alreadyApproved:
-                respond("200 OK", Data("{\"approved\":true}".utf8))
+                respond("200 OK", Data("{\"status\":\"approved\",\"approved\":true}".utf8))
+                return
+            case .alreadyPending(let code):
+                respond("202 Accepted", Data("{\"status\":\"pending\",\"approved\":false,\"pairingCode\":\"\(code)\"}".utf8))
                 return
             case .deniedByPath:
-                respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Client path denied for this session\"}".utf8))
+                respond("403 Forbidden", Data("{\"status\":\"denied\",\"approved\":false,\"error\":\"Client path denied for this session\"}".utf8))
                 return
             case .busyOrRateLimited:
-                respond("429 Too Many Requests", Data("{\"approved\":false,\"error\":\"Approval prompt busy or rate-limited\"}".utf8))
+                respond("429 Too Many Requests", Data("{\"status\":\"busy\",\"approved\":false,\"error\":\"Approval prompt busy or rate-limited\"}".utf8))
                 return
-            case .prompt(let hook, let gen):
+            case .autoApprove(let info):
+                let (activeCb, activityCb) = stateLock.withLock { (onActiveSessionChanged, onActivity) }
+                startLivenessTimerIfNeeded()
+                activeCb?(info)
+                activityCb?()
+                respond("200 OK", Data("{\"status\":\"approved\",\"approved\":true}".utf8))
+                return
+            case .startTwoPhase(let info, let code, let hook, let gen, let pTok):
+                // Return the 4-digit pairing code immediately so the AI chat can show it BEFORE the user clicks Allow.
+                respond("202 Accepted", Data("{\"status\":\"pending\",\"approved\":false,\"pairingCode\":\"\(code)\"}".utf8))
                 Task { [weak self] in
-                    guard let self else {
-                        respond("503 Service Unavailable", Data("{\"approved\":false,\"error\":\"Server stopped\"}".utf8))
-                        return
+                    guard let self else { return }
+                    let stillActiveBeforePrompt = self.stateLock.withLock {
+                        self.sessionGeneration == gen && self._isRunning && self.activePromptToken == pTok
                     }
-                    let didPrompt = (hook != nil)
-                    defer {
-                        if didPrompt {
-                            self.stateLock.withLock {
-                                self.isApprovalPromptInFlight = false
-                                self.lastApprovalPromptTime = CFAbsoluteTimeGetCurrent()
-                            }
-                        }
-                    }
-                    let allowed: Bool
-                    if let hook {
-                        allowed = await hook(info)
-                    } else {
-                        allowed = true
-                    }
+                    guard stillActiveBeforePrompt else { return }
+                    let allowed = await hook(info)
                     let (stillValid, activeCb, activityCb) = self.stateLock.withLock { () -> (Bool, (@Sendable (MCPClientSessionInfo?) -> Void)?, (@Sendable () -> Void)?) in
+                        if self.activePromptToken == pTok {
+                            self.isApprovalPromptInFlight = false
+                            self.pendingApprovalSession = nil
+                            self.lastApprovalPromptTime = CFAbsoluteTimeGetCurrent()
+                        }
                         guard self.sessionGeneration == gen, self._isRunning else {
                             return (false, nil, nil)
                         }
@@ -1226,18 +1403,10 @@ public final class LocalMCPServer: @unchecked Sendable {
                             return (true, nil, nil)
                         }
                     }
-                    guard stillValid else {
-                        respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Session invalidated while awaiting approval\"}".utf8))
-                        return
-                    }
-                    if allowed {
-                        self.startLivenessTimerIfNeeded()
-                        activeCb?(info)
-                        activityCb?()
-                        respond("200 OK", Data("{\"approved\":true}".utf8))
-                    } else {
-                        respond("403 Forbidden", Data("{\"approved\":false,\"error\":\"Session denied by user\"}".utf8))
-                    }
+                    guard stillValid, allowed else { return }
+                    self.startLivenessTimerIfNeeded()
+                    activeCb?(info)
+                    activityCb?()
                 }
                 return
             }
@@ -1251,30 +1420,56 @@ public final class LocalMCPServer: @unchecked Sendable {
         // Prune any dead bridge processes before checking active sessions
         pruneExitedSessions()
 
+        // Inspect JSON-RPC method to allow read-only schema discovery (`initialize`, `tools/list`,
+        // `prompts/list`, `ping`, `notifications/initialized`) without prompting, while strictly gating
+        // every tool execution, snapshot, setting mutation, and prompt fetch behind an approved session.
+        let rpcMethod: String? = {
+            guard let req = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] else { return nil }
+            return req["method"] as? String
+        }()
+        let isDiscoveryOnly = rpcMethod.map { Self.discoveryMethods.contains($0) } ?? false
+
         // Enforce approved session bound to this exact kernel-verified bridge process (PID + start time + parent path)
         let sessionHeader = (headers["x-prismcam-session"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         enum CallApproval {
             case allowed(MCPClientSessionInfo?)
+            case discoveryAllowed
             case denied
         }
         let callDecision: CallApproval = stateLock.withLock {
             guard onApproveSession != nil else { return .allowed(nil) }
-            guard !sessionHeader.isEmpty,
-                  let approved = approvedSessions[sessionHeader],
-                  approved.isKernelVerifiedPeer,
-                  approved.clientPath == kernelPeerParent.path,
-                  approved.bridgePeerPID == kernelPeerParent.bridgePeerPID,
-                  approved.bridgeStartSec == kernelPeerParent.bridgeStartSec,
-                  approved.bridgeStartUsec == kernelPeerParent.bridgeStartUsec else {
-                return .denied
+            if !sessionHeader.isEmpty,
+               let approved = approvedSessions[sessionHeader],
+               approved.isKernelVerifiedPeer,
+               approved.clientPath == kernelPeerParent.path,
+               approved.bridgePeerPID == kernelPeerParent.bridgePeerPID,
+               approved.bridgeStartSec == kernelPeerParent.bridgeStartSec,
+               approved.bridgeStartUsec == kernelPeerParent.bridgeStartUsec {
+                return .allowed(approved)
             }
-            return .allowed(approved)
+            if isDiscoveryOnly {
+                return .discoveryAllowed
+            }
+            return .denied
         }
 
         switch callDecision {
         case .denied:
             respond("403 Forbidden", Data("{\"error\":\"Session approval required\"}".utf8))
             return
+        case .discoveryAllowed:
+            Task { [weak self] in
+                guard let self else {
+                    respond("503 Service Unavailable", Data("{\"error\":\"Server stopped\"}".utf8))
+                    return
+                }
+                let respData = await self.handleJSONRPC(bodyData: bodyData)
+                if let respData {
+                    respond("200 OK", respData)
+                } else {
+                    respond("202 Accepted", Data())
+                }
+            }
         case .allowed(let approvedSession):
             let (changedCb, activityCb) = stateLock.withLock { () -> ((@Sendable (MCPClientSessionInfo?) -> Void)?, (@Sendable () -> Void)?) in
                 _requestCount &+= 1
@@ -1324,7 +1519,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "prismcam-studio",
-                    "version": "1.6.2"
+                    "version": "1.6.3"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)
@@ -1440,8 +1635,9 @@ public final class LocalMCPServer: @unchecked Sendable {
     }
 
     /// Sends a single HTTP/1.1 request over the private `0600` Unix domain socket and returns `(statusCode, responseBody)`.
-    /// Verifies the server's kernel peer identity via `LOCAL_PEERTOKEN` + `LOCAL_PEERPID` BOTH before sending any bytes
-    /// (including any Bearer token) AND after receiving response bytes (closing XNU `last_pid` fd-passing races).
+    /// Verifies the server's kernel peer identity via `LOCAL_PEERTOKEN` + `LOCAL_PEERPID` BEFORE sending any bytes
+    /// (including any Bearer token), and performs a best-effort live-peer re-check if the peer socket is still open
+    /// when response bytes arrive (the channel-bound HMAC handshake independently authenticates the server).
     public static func sendUnixSocketHTTP(
         socketPath: String,
         method: String,
@@ -1563,7 +1759,13 @@ public final class LocalMCPServer: @unchecked Sendable {
         return (code, rawBody)
     }
 
-    private static func verifyServerIdentityOverUnixSocket(socketPath: String, port: UInt16, token: String) -> Bool {
+    private enum HandshakeOutcome {
+        case verified
+        case orphanedParent
+        case failed
+    }
+
+    private static func verifyServerIdentityOverUnixSocket(socketPath: String, port: UInt16, token: String) -> HandshakeOutcome {
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         if SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) != errSecSuccess {
             for i in nonceBytes.indices { nonceBytes[i] = UInt8.random(in: 0...255) }
@@ -1576,12 +1778,20 @@ public final class LocalMCPServer: @unchecked Sendable {
             path: "/prismcam-handshake?nonce=\(nonce)",
             port: port,
             timeoutSeconds: 3
-        ), resp.statusCode == 200,
+        ) else {
+            return .failed
+        }
+        if resp.statusCode == 403,
+           let bodyText = String(data: resp.body, encoding: .utf8),
+           bodyText.contains("Orphaned or unverifiable parent process") {
+            return .orphanedParent
+        }
+        guard resp.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
               let proof = obj["proof"] as? String else {
-            return false
+            return .failed
         }
-        return constantTimeEquals(proof, expectedProof)
+        return constantTimeEquals(proof, expectedProof) ? .verified : .failed
     }
 
     private static func extractQueryParam(_ name: String, from path: String) -> String {
@@ -1610,8 +1820,10 @@ public final class LocalMCPServer: @unchecked Sendable {
 
     public enum SessionApprovalOutcome: Sendable, Equatable {
         case approved
+        case pendingApproval(pairingCode: String)
         case busyOrRateLimited
         case denied
+        case orphanedParent
         case unreachable
     }
 
@@ -1630,12 +1842,22 @@ public final class LocalMCPServer: @unchecked Sendable {
             port: port,
             headers: ["Authorization": "Bearer \(token)"],
             body: payload,
-            timeoutSeconds: 65
+            timeoutSeconds: 15
         ) else {
             return .unreachable
         }
         if resp.statusCode == 429 {
             return .busyOrRateLimited
+        }
+        if resp.statusCode == 403,
+           let bodyText = String(data: resp.body, encoding: .utf8),
+           bodyText.contains("Orphaned or unverifiable parent process") {
+            return .orphanedParent
+        }
+        if resp.statusCode == 202,
+           let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+           let code = obj["pairingCode"] as? String, !code.isEmpty {
+            return .pendingApproval(pairingCode: code)
         }
         if resp.statusCode == 200,
            let obj = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
@@ -1649,7 +1871,8 @@ public final class LocalMCPServer: @unchecked Sendable {
     /// (Claude Desktop, Cursor, Windsurf, Antigravity). Connects strictly over PrismCam Studio's
     /// private `0600` Unix domain socket (mutual `LOCAL_PEERTOKEN` + `SecRequirement` verification),
     /// verifies channel-bound HMAC-SHA256 challenge-response BEFORE transmitting the Keychain token,
-    /// obtains explicit user approval, and transparently retries once if a session needs re-approval.
+    /// allows read-only schema discovery (`initialize` / `tools/list`) cleanly at startup, and uses
+    /// two-phase 4-digit pairing-code approval before executing any privileged tool or prompt call.
     public static func runStdioBridge(port: UInt16 = LocalMCPServer.defaultPort) -> Never {
         let token = KeychainSecretStore.loadOrCreateMCPBridgeToken()
         let socketPath = defaultUnixSocketPath(port: port)
@@ -1661,13 +1884,31 @@ public final class LocalMCPServer: @unchecked Sendable {
         var serverVerified = false
         var sessionApproved = false
 
+        func emitJSON(_ data: Data?) {
+            guard let data, let text = String(data: data, encoding: .utf8) else { return }
+            print(text.replacingOccurrences(of: "\n", with: ""))
+            fflush(stdout)
+        }
+
         func emitError(for body: Data, code: Int, message: String) {
             if let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               let idVal = parsed["id"], !(idVal is NSNull),
-               let errData = jsonRPCError(id: idVal, code: code, message: message),
-               let errText = String(data: errData, encoding: .utf8) {
-                print(errText.replacingOccurrences(of: "\n", with: ""))
-                fflush(stdout)
+               let idVal = parsed["id"], !(idVal is NSNull) {
+                emitJSON(jsonRPCError(id: idVal, code: code, message: message))
+            }
+        }
+
+        func emitPairingRequired(for body: Data, method: String?, pairingCode: String) {
+            let text = "PrismCam Studio approval required — Pairing Code: \(pairingCode). Please ask the user to verify that the PrismCam Studio approval dialog displays pairing code \(pairingCode) and click 'Allow for This Session', then retry this request once they confirm."
+            guard let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let idVal = parsed["id"], !(idVal is NSNull) else { return }
+            if method == "tools/call" {
+                let toolPayload: [String: Any] = [
+                    "isError": true,
+                    "content": [["type": "text", "text": text]]
+                ]
+                emitJSON(jsonRPCResult(id: idVal, result: toolPayload))
+            } else {
+                emitJSON(jsonRPCError(id: idVal, code: -32003, message: text))
             }
         }
 
@@ -1675,21 +1916,31 @@ public final class LocalMCPServer: @unchecked Sendable {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             guard let body = trimmed.data(using: .utf8) else { continue }
+            let rpcMethod = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["method"] as? String
+            let isDiscovery = rpcMethod.map { Self.discoveryMethods.contains($0) } ?? false
 
             var retriedAfter403 = false
             while true {
                 // 1. Never transmit the Bearer token until the server proves Unix-channel HMAC possession.
                 if !serverVerified {
-                    serverVerified = verifyServerIdentityOverUnixSocket(socketPath: socketPath, port: port, token: token)
-                    sessionApproved = false
-                }
-                if !serverVerified {
-                    emitError(for: body, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed verified handshake (channel \(port)).")
-                    break
+                    let hs = verifyServerIdentityOverUnixSocket(socketPath: socketPath, port: port, token: token)
+                    switch hs {
+                    case .verified:
+                        serverVerified = true
+                    case .orphanedParent:
+                        sessionApproved = false
+                        emitError(for: body, code: -32001, message: "PrismCam Studio rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
+                        break
+                    case .failed:
+                        sessionApproved = false
+                        emitError(for: body, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed verified handshake (channel \(port)).")
+                        break
+                    }
+                    if !serverVerified { break }
                 }
 
-                // 2. Obtain explicit one-time user approval via kernel-inspected launcher chain.
-                if !sessionApproved {
+                // 2. For privileged calls (tools/call, prompts/get, etc.), require two-phase pairing-code approval.
+                if !isDiscovery && !sessionApproved {
                     let outcome = requestSessionApprovalOverUnixSocket(
                         socketPath: socketPath,
                         port: port,
@@ -1699,8 +1950,15 @@ public final class LocalMCPServer: @unchecked Sendable {
                     switch outcome {
                     case .approved:
                         sessionApproved = true
+                    case .pendingApproval(let pairingCode):
+                        emitPairingRequired(for: body, method: rpcMethod, pairingCode: pairingCode)
+                        break
                     case .busyOrRateLimited:
                         emitError(for: body, code: -32002, message: "PrismCam Studio approval dialog is busy or rate-limited — please try again in a few seconds.")
+                        break
+                    case .orphanedParent:
+                        serverVerified = false
+                        emitError(for: body, code: -32001, message: "PrismCam Studio rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
                         break
                     case .unreachable:
                         serverVerified = false
@@ -1713,15 +1971,17 @@ public final class LocalMCPServer: @unchecked Sendable {
                     if !sessionApproved { break }
                 }
 
+                var reqHeaders = ["Authorization": "Bearer \(token)"]
+                if sessionApproved {
+                    reqHeaders["X-PrismCam-Session"] = sessionID
+                }
+
                 if let resp = sendUnixSocketHTTP(
                     socketPath: socketPath,
                     method: "POST",
                     path: "/mcp",
                     port: port,
-                    headers: [
-                        "Authorization": "Bearer \(token)",
-                        "X-PrismCam-Session": sessionID
-                    ],
+                    headers: reqHeaders,
                     body: body,
                     timeoutSeconds: 20
                 ) {
@@ -1731,8 +1991,8 @@ public final class LocalMCPServer: @unchecked Sendable {
                             fflush(stdout)
                         }
                         break
-                    } else if resp.statusCode == 403 && !retriedAfter403 {
-                        // Session was revoked (e.g. user clicked Disconnect earlier): re-register & retry this message once.
+                    } else if resp.statusCode == 403 && !isDiscovery && !retriedAfter403 {
+                        // Session was revoked (e.g. user clicked Disconnect earlier): re-register (emitting fresh pairing code) once.
                         retriedAfter403 = true
                         serverVerified = false
                         sessionApproved = false

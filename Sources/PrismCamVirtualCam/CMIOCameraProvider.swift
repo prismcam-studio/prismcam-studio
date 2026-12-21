@@ -35,9 +35,10 @@ public enum PrismCamVirtualCameraConstants {
         (3840, 2160)
     ]
 
-    /// Custom CMIO device property (`4cc_prsc`) reporting active external streaming client count
-    /// so PrismCam Studio can drop XPC/GPU sink transfers to 0 fps when no video app is watching.
-    public static let activeClientsProperty = CMIOExtensionProperty(rawValue: "4cc_prsc")
+    /// Custom CMIO device property (`4cc_prsc_glob_0000` -> FourCC `'prsc'`, global scope, element 0)
+    /// reporting active external streaming client count so PrismCam Studio can drop XPC/GPU sink
+    /// transfers to 0 fps when no video app is watching.
+    public static let activeClientsProperty = CMIOExtensionProperty(rawValue: "4cc_prsc_glob_0000")
 }
 
 // MARK: - Stream Source
@@ -503,61 +504,86 @@ public final class PrismCamSinkStreamSource: NSObject, CMIOExtensionStreamSource
         return teamID
     }()
 
-    /// Verifies that a connecting client's code signature carries the same Apple Developer Team ID
-    /// as this extension (blocking ad-hoc-signed spoofs with a forged bundle identifier).
-    /// Note: `CMIOExtensionClient` exposes `pid` (not `auditToken`), and macOS's `_cmiodalassistants`
-    /// sandbox may restrict cross-process `SecCode` inspection on some OS versions; when inspection
-    /// succeeds we strictly require an exact Team ID match, and only fall back to `signingID` when
-    /// the OS sandbox itself denies guest PID lookup.
-    private static func verifyClientTeamIdentifier(for client: CMIOExtensionClient) -> Bool {
+    /// Returns `true` only when macOS populated a concrete `CMIOExtensionClient.signingID`
+    /// (not `nil`, empty, or the literal `"unknown"` placeholder CoreMediaIO emits for non-sandboxed apps).
+    public static func isConcreteClientSigningID(_ signingID: String?) -> Bool {
+        guard let raw = signingID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        return raw.lowercased() != "unknown"
+    }
+
+    /// Verifies a connecting sink client's code signature when macOS's `_cmiodalassistants`
+    /// App Sandbox permits cross-process `SecCode` inspection.
+    /// - Rejects (`false`) whenever `SecCode` inspection succeeds and finds an unsigned/invalid
+    ///   binary, unauthorized bundle identifier, or mismatched Apple Developer Team ID.
+    /// - Falls back (`true`) only when macOS's `_cmiodalassistants` sandbox itself denies
+    ///   cross-process `SecCode` lookup (standard macOS Camera Extension constraint).
+    private static func verifyClientCodeSignatureIfInspectable(for client: CMIOExtensionClient) -> Bool {
         guard let expectedTeam = selfTeamIdentifier else {
-            // Unsigned local development build has no Team ID; fall back to signingID check only.
+            // Unsigned local development build has no Team ID.
             return true
         }
         let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: client.pid)]
         var guestCode: SecCode?
         let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode)
         guard copyStatus == errSecSuccess, let code = guestCode else {
-            Self.logger.debug("CMIO sandbox restricted SecCode PID inspection (status=\(copyStatus)); relying on CMIO signingID")
+            Self.logger.info("CMIO sandbox restricted SecCode guest lookup pid=\(client.pid) status=\(copyStatus)")
             return true
         }
-        guard SecCodeCheckValidity(code, [], nil) == errSecSuccess else {
-            return false
-        }
         var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
-              let sCode = staticCode else {
-            return false
+        let staticStatus = SecCodeCopyStaticCode(code, [], &staticCode)
+        guard staticStatus == errSecSuccess, let sCode = staticCode else {
+            Self.logger.info("CMIO sandbox restricted SecCodeCopyStaticCode pid=\(client.pid) status=\(staticStatus)")
+            return true
         }
         var infoCF: CFDictionary?
-        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-              let info = infoCF as? [String: Any],
-              let clientTeam = info[kSecCodeInfoTeamIdentifier as String] as? String,
-              !clientTeam.isEmpty else {
-            // Code signature was readable, and process is ad-hoc / missing Team ID -> reject spoof.
+        let infoStatus = SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF)
+        guard infoStatus == errSecSuccess, let info = infoCF as? [String: Any] else {
+            if infoStatus == errSecCSUnsigned {
+                Self.logger.warning("Rejected unsigned CMIO sink client pid=\(client.pid)")
+                return false
+            }
+            Self.logger.info("CMIO sandbox restricted SecCodeCopySigningInformation pid=\(client.pid) status=\(infoStatus)")
+            return true
+        }
+        let validStatus = SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil)
+        if validStatus != errSecSuccess {
+            if validStatus == errSecCSUnsigned || validStatus == errSecCSSignatureFailed || validStatus == errSecCSSignatureInvalid {
+                Self.logger.warning("Rejected CMIO sink client with invalid signature pid=\(client.pid) status=\(validStatus)")
+                return false
+            }
+            Self.logger.info("CMIO sandbox restricted SecCodeCheckValidity pid=\(client.pid) status=\(validStatus)")
+            return true
+        }
+        let clientSID = (info[kSecCodeInfoIdentifier as String] as? String) ?? ""
+        let clientTeam = (info[kSecCodeInfoTeamIdentifier as String] as? String) ?? ""
+        if !clientSID.isEmpty && !authorizedHostSigningIdentifiers.contains(clientSID) {
+            Self.logger.warning("Rejected CMIO sink client with unauthorized identifier pid=\(client.pid) id=\(clientSID, privacy: .public)")
             return false
         }
-        return clientTeam == expectedTeam
+        guard !clientTeam.isEmpty && clientTeam == expectedTeam else {
+            Self.logger.warning("Rejected CMIO sink client with mismatched Team ID pid=\(client.pid) team=\(clientTeam, privacy: .public)")
+            return false
+        }
+        Self.logger.info("Verified CMIO sink client signature pid=\(client.pid) id=\(clientSID, privacy: .public) team=\(clientTeam, privacy: .public)")
+        return true
     }
 
     public func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
-        if let signingID = client.signingID, !signingID.isEmpty {
+        if Self.isConcreteClientSigningID(client.signingID), let signingID = client.signingID {
             guard Self.authorizedHostSigningIdentifiers.contains(signingID) else {
                 Self.logger.warning("Rejected unauthorized CMIO sink client pid=\(client.pid) signingID=\(signingID, privacy: .public)")
                 return false
             }
-            guard Self.verifyClientTeamIdentifier(for: client) else {
-                Self.logger.warning("Rejected CMIO sink client with mismatched Team ID pid=\(client.pid) signingID=\(signingID, privacy: .public)")
-                return false
-            }
-        } else {
-            Self.logger.warning("Rejected unsigned CMIO sink client pid=\(client.pid)")
+        }
+        guard Self.verifyClientCodeSignatureIfInspectable(for: client) else {
             return false
         }
         stateLock.lock()
         _activeClient = client
         stateLock.unlock()
-        Self.logger.info("Authorized CMIO sink client pid=\(client.pid) signingID=\(client.signingID ?? "", privacy: .public)")
+        Self.logger.info("Authorized CMIO sink client pid=\(client.pid) signingID=\(client.signingID ?? "nil", privacy: .public)")
         return true
     }
 
@@ -943,6 +969,27 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         }
     }
 
+    /// Returns `true` when an incoming sink frame requires hardware format conversion (e.g. `420v` NV12 -> `32BGRA`)
+    /// or dimension scaling before being sent over the `32BGRA` CoreMediaIO source stream.
+    public static func needsPixelFormatOrScaleConversion(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        sourcePixelFormat: OSType,
+        targetWidth: Int,
+        targetHeight: Int,
+        targetPixelFormat: OSType = kCVPixelFormatType_32BGRA
+    ) -> Bool {
+        sourceWidth != targetWidth || sourceHeight != targetHeight || sourcePixelFormat != targetPixelFormat
+    }
+
+    /// Converts and/or scales an arbitrary `CVPixelBuffer` (including planar `420v` NV12) into a
+    /// `kCVPixelFormatType_32BGRA` buffer matching `(width, height)` via hardware VideoToolbox.
+    public func convertOrScaleForSourceOutput(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+        pumpQueue.sync {
+            scalePixelBufferLocked(source, toWidth: width, height: height)
+        }
+    }
+
     // MARK: Per-Tick Frame Delivery
 
     /// Zero-latency direct forward of a live sink frame straight to `CMIOExtensionStream.send`.
@@ -954,11 +1001,24 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         let targetHeight = targetDims.height
         let pumpFPS = max(1, activeFPS)
 
+        let liveW = CVPixelBufferGetWidth(liveBuffer)
+        let liveH = CVPixelBufferGetHeight(liveBuffer)
+        let liveFmt = CVPixelBufferGetPixelFormatType(liveBuffer)
         let outputBuffer: CVPixelBuffer
-        if CVPixelBufferGetWidth(liveBuffer) == targetWidth && CVPixelBufferGetHeight(liveBuffer) == targetHeight {
+        if !Self.needsPixelFormatOrScaleConversion(
+            sourceWidth: liveW,
+            sourceHeight: liveH,
+            sourcePixelFormat: liveFmt,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        ) {
             outputBuffer = liveBuffer
+        } else if let converted = scalePixelBufferLocked(liveBuffer, toWidth: targetWidth, height: targetHeight) {
+            outputBuffer = converted
         } else {
-            outputBuffer = scalePixelBufferLocked(liveBuffer, toWidth: targetWidth, height: targetHeight) ?? liveBuffer
+            // Never forward a non-BGRA frame onto a BGRA-only source stream.
+            guard liveFmt == kCVPixelFormatType_32BGRA else { return }
+            outputBuffer = liveBuffer
         }
 
         let frameDuration = CMTime(value: 1, timescale: CMTimeScale(pumpFPS))
@@ -1035,10 +1095,19 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         if hasFreshLiveFrame, let liveBuffer = lastLivePixelBuffer {
             let liveW = CVPixelBufferGetWidth(liveBuffer)
             let liveH = CVPixelBufferGetHeight(liveBuffer)
-            if liveW == targetWidth && liveH == targetHeight {
+            let liveFmt = CVPixelBufferGetPixelFormatType(liveBuffer)
+            if !Self.needsPixelFormatOrScaleConversion(
+                sourceWidth: liveW,
+                sourceHeight: liveH,
+                sourcePixelFormat: liveFmt,
+                targetWidth: targetWidth,
+                targetHeight: targetHeight
+            ) {
                 outputBuffer = liveBuffer
+            } else if let converted = scalePixelBufferLocked(liveBuffer, toWidth: targetWidth, height: targetHeight) {
+                outputBuffer = converted
             } else {
-                outputBuffer = scalePixelBufferLocked(liveBuffer, toWidth: targetWidth, height: targetHeight) ?? liveBuffer
+                outputBuffer = (liveFmt == kCVPixelFormatType_32BGRA) ? liveBuffer : nil
             }
         } else {
             outputBuffer = standbyPixelBufferLocked(width: targetWidth, height: targetHeight, fps: pumpFPS)
@@ -1114,7 +1183,11 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
             return dst
         }
 
-        // CoreGraphics software fallback if hardware transfer session is unavailable.
+        // CoreGraphics software fallback if hardware transfer session is unavailable (non-planar BGRA only).
+        guard !CVPixelBufferIsPlanar(source),
+              CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA else {
+            return nil
+        }
         CVPixelBufferLockBaseAddress(source, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
         CVPixelBufferLockBaseAddress(dst, [])

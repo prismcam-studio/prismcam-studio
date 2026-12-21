@@ -1860,14 +1860,14 @@ public final class StudioEngine: ObservableObject {
         mcpServer.onActiveSessionChanged = { [weak self] session in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.activeMCPClientName = session?.clientName
+                self.activeMCPClientName = session?.verifiedDisplayName
             }
         }
         mcpServer.onActivity = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.activeMCPClientName == nil, let live = self.mcpServer.activeClientSession {
-                    self.activeMCPClientName = live.clientName
+                    self.activeMCPClientName = live.verifiedDisplayName
                 }
             }
         }
@@ -1880,12 +1880,16 @@ public final class StudioEngine: ObservableObject {
                 alert.alertStyle = isCritical ? .critical : .warning
                 alert.messageText = headline
                 let pidLine = info.parentPID > 0 ? " (PID \(info.parentPID))" : ""
-                var detailLines: [String] = [
-                    "Started by (as reported by macOS):",
-                    "• Process: \(info.clientName)\(pidLine)",
-                    "• Path: \(info.clientPath)",
-                    "• Signature: \(info.signingIdentity)"
-                ]
+                var detailLines: [String] = []
+                if let code = info.pairingCode, !code.isEmpty {
+                    detailLines.append("Pairing Code: \(code)")
+                    detailLines.append("Only click Allow if your AI chat just displayed code \(code).")
+                    detailLines.append("")
+                }
+                detailLines.append("Started by (as reported by macOS):")
+                detailLines.append("• Process: \(info.verifiedDisplayName)\(pidLine)")
+                detailLines.append("• Path: \(info.clientPath)")
+                detailLines.append("• Signature: \(info.signingIdentity)")
                 if info.processChain.count > 1 {
                     detailLines.append("• Launcher chain:")
                     for hop in info.processChain {
@@ -1907,9 +1911,9 @@ public final class StudioEngine: ObservableObject {
 
                 let approved = alert.runModal() == .alertSecondButtonReturn
                 if approved {
-                    engine.notify("AI client approved: \(info.clientName)")
+                    engine.notify("AI client approved: \(info.verifiedDisplayName)")
                 } else {
-                    engine.notify("Blocked MCP connection from \(info.clientName) (toggle Local AI Bridge off/on to reset).")
+                    engine.notify("Blocked MCP connection from \(info.verifiedDisplayName) (toggle Local AI Bridge off/on to reset).")
                 }
                 return approved
             }
