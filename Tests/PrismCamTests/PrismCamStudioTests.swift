@@ -3143,7 +3143,7 @@ struct PrismCamStudioTests {
         #expect((tuned.temperature ?? 0.0) < -0.10)
         #expect(!tuned.coachingTips.isEmpty)
 
-        // 4. Local MCP Server loopback auth (401/403) + JSON-RPC 2.0 tools & built-in Director prompts
+        // 4. Local MCP Server private Unix-socket auth (401/403), zero open TCP ports, JSON-RPC 2.0 tools & Director prompts
         let mcp = LocalMCPServer()
         mcp.configure(handlers: LocalMCPServer.ToolHandlers(
             captureSnapshotJPEG: { Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]) },
@@ -3154,64 +3154,112 @@ struct PrismCamStudioTests {
         let testToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
         let sockDir = "/private/tmp/pc_t45_\(UInt32.random(in: 10000...99999))"
         defer { try? FileManager.default.removeItem(atPath: sockDir) }
-        mcp.start(port: 0, accessToken: testToken, unixSocketPath: "\(sockDir)/mcp.sock")
+        let testChannel: UInt16 = 18945
+        mcp.start(port: testChannel, accessToken: testToken, unixSocketPath: "\(sockDir)/mcp.sock")
         defer { mcp.stop() }
 
-        let deadline = Date().addingTimeInterval(3.0)
-        while mcp.activePort == nil && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
+        #expect(mcp.isRunning)
         let port = try #require(mcp.activePort)
+        let activeSock = try #require(mcp.activeUnixSocketPath)
+        #expect(mcp.endpointURL == "unix://\(activeSock)")
 
-        func sendMCPHTTP(host: String, auth: String?, body: String) -> String {
-            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard sock >= 0 else { return "" }
-            defer { Darwin.close(sock) }
-            var tv = timeval(tv_sec: 2, tv_usec: 0)
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // Confirm ZERO TCP port is listening on 127.0.0.1:<testChannel>
+        let tcpCheck = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        if tcpCheck >= 0 {
+            defer { Darwin.close(tcpCheck) }
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
+            addr.sin_port = testChannel.bigEndian
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+            let tcpOpen = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(tcpCheck, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            #expect(!tcpOpen)
+        }
+
+        let noAuth = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}".utf8)
+        ))
+        #expect(noAuth.statusCode == 401)
+
+        // Raw Unix request with forged Host header must still return 403 Forbidden
+        func sendRawUnixWithHost(_ host: String) -> String {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return "" }
+            defer { Darwin.close(fd) }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(activeSock.utf8)
+            withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+                for i in 0..<min(bytes.count, rawBuf.count - 1) { rawBuf[i] = bytes[i] }
+                rawBuf[min(bytes.count, rawBuf.count - 1)] = 0
+            }
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
             let ok = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
                 }
             }
             guard ok else { return "" }
-            let authLine = auth.map { "Authorization: Bearer \($0)\r\n" } ?? ""
-            let req = "POST /mcp HTTP/1.1\r\nHost: \(host)\r\n\(authLine)Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+            let req = "POST /mcp HTTP/1.1\r\nHost: \(host)\r\nAuthorization: Bearer \(testToken)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            _ = req.withCString { Darwin.send(fd, $0, strlen($0), 0) }
             var out = Data()
-            var buf = [UInt8](repeating: 0, count: 8192)
+            var buf = [UInt8](repeating: 0, count: 4096)
             while true {
-                let n = Darwin.recv(sock, &buf, buf.count, 0)
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
                 if n <= 0 { break }
                 out.append(buf, count: n)
             }
             return String(data: out, encoding: .utf8) ?? ""
         }
-
-        let noAuth = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: nil, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
-        #expect(noAuth.contains("401 Unauthorized"))
-        #expect(!noAuth.contains("Access-Control-Allow-Origin"))
-
-        let badHost = sendMCPHTTP(host: "evil.example:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        let badHost = sendRawUnixWithHost("evil.example:\(port)")
         #expect(badHost.contains("403 Forbidden"))
+        #expect(!badHost.contains("Access-Control-Allow-Origin"))
 
-        let toolsResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
-        #expect(toolsResp.contains("200 OK"))
-        #expect(toolsResp.contains("prismcam_capture_snapshot"))
-        #expect(toolsResp.contains("prismcam_apply_picture_look"))
+        let toolsResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(testToken)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}".utf8)
+        ))
+        let toolsText = String(data: toolsResp.body, encoding: .utf8) ?? ""
+        #expect(toolsResp.statusCode == 200)
+        #expect(toolsText.contains("prismcam_capture_snapshot"))
+        #expect(toolsText.contains("prismcam_apply_picture_look"))
 
-        let promptsResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}")
-        #expect(promptsResp.contains("200 OK"))
-        #expect(promptsResp.contains("studio_picture_director"))
+        let promptsResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(testToken)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}".utf8)
+        ))
+        let promptsText = String(data: promptsResp.body, encoding: .utf8) ?? ""
+        #expect(promptsResp.statusCode == 200)
+        #expect(promptsText.contains("studio_picture_director"))
 
-        let snapResp = sendMCPHTTP(host: "127.0.0.1:\(port)", auth: testToken, body: "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"prismcam_capture_snapshot\",\"arguments\":{}}}")
-        #expect(snapResp.contains("200 OK"))
-        #expect(snapResp.contains("image/jpeg"))
+        let snapResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(testToken)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"prismcam_capture_snapshot\",\"arguments\":{}}}".utf8)
+        ))
+        let snapText = String(data: snapResp.body, encoding: .utf8) ?? ""
+        #expect(snapResp.statusCode == 200)
+        #expect(snapText.contains("image/jpeg"))
     }
 
     // MARK: - 46. Webcam Capture Frame Rate Drift Detection (Cold-Start 60fps Lock)
@@ -3337,57 +3385,20 @@ struct PrismCamStudioTests {
         #expect(legacySrc.autoFit1080p == false)
 
         // 5. LocalMCPServer mutual HMAC-SHA256 handshake (`GET /prismcam-handshake?nonce=...`)
-        //    with distinct transport ("unix" vs "tcp") and port domain separation.
+        //    over private Unix domain socket with channel & transport domain separation.
         let mcp = LocalMCPServer()
         let token = "fedcba9876543210fedcba9876543210"
         let sockDir = "/private/tmp/pc_t48_\(UInt32.random(in: 10000...99999))"
         defer { try? FileManager.default.removeItem(atPath: sockDir) }
-        mcp.start(port: 0, accessToken: token, unixSocketPath: "\(sockDir)/mcp.sock")
+        mcp.start(port: 18948, accessToken: token, unixSocketPath: "\(sockDir)/mcp.sock")
         defer { mcp.stop() }
-        let deadline = Date().addingTimeInterval(3.0)
-        while (!mcp.isRunning || mcp.activePort == nil || mcp.activeUnixSocketPath == nil) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
         let port = try #require(mcp.activePort)
         let activeSock = try #require(mcp.activeUnixSocketPath)
 
-        func getHandshake(path: String) -> String {
-            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard sock >= 0 else { return "" }
-            defer { Darwin.close(sock) }
-            var tv = timeval(tv_sec: 2, tv_usec: 0)
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-            let ok = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-                }
-            }
-            guard ok else { return "" }
-            let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
-            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
-            var out = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = Darwin.recv(sock, &buf, buf.count, 0)
-                if n <= 0 { break }
-                out.append(buf, count: n)
-            }
-            return String(data: out, encoding: .utf8) ?? ""
-        }
-
         let nonce = "0123456789abcdef0123456789abcdef"
-        let tcpResp = getHandshake(path: "/prismcam-handshake?nonce=\(nonce)")
         let expectedTCPProof = LocalMCPServer.computeHandshakeProof(port: port, nonce: nonce, token: token, transport: "tcp")
         let expectedUnixProof = LocalMCPServer.computeHandshakeProof(port: port, nonce: nonce, token: token, transport: "unix")
         let wrongPortProof = LocalMCPServer.computeHandshakeProof(port: port &+ 1, nonce: nonce, token: token, transport: "unix")
-        #expect(tcpResp.contains("200 OK"))
-        #expect(tcpResp.contains("\"transport\":\"tcp\""))
-        #expect(tcpResp.contains("\"proof\":\"\(expectedTCPProof)\""))
         #expect(expectedTCPProof != expectedUnixProof)
         #expect(expectedUnixProof != wrongPortProof)
 
@@ -3402,8 +3413,13 @@ struct PrismCamStudioTests {
         #expect(unixHandshakeText.contains("\"transport\":\"unix\""))
         #expect(unixHandshakeText.contains("\"proof\":\"\(expectedUnixProof)\""))
 
-        let badNonceResp = getHandshake(path: "/prismcam-handshake?nonce=short")
-        #expect(badNonceResp.contains("400 Bad Request"))
+        let badNonceResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "GET",
+            path: "/prismcam-handshake?nonce=short",
+            port: port
+        ))
+        #expect(badNonceResp.statusCode == 400)
     }
 
     // MARK: - 49. v1.6.0 Hardening (CMIO Stall Disconnect, Ext Version Detection, MCP Per-Session Approval, URL Query @ & Lazy Overlays)
@@ -3435,16 +3451,93 @@ struct PrismCamStudioTests {
         ov.clock.enabled = true
         #expect(ovRenderer.hasActiveOverlay(ov, elapsedTime: 0.0) == true)
 
-        // 5. MCP parent app friendly name parsing, PID 0/1 rejection, kernel-verified Unix socket approval,
+        // 5. MCP anti-spoofing headline, signer extraction, PID 0/1 rejection, kernel-verified Unix socket approval,
         //    >96 KB large snapshot transfer (verifying O_NONBLOCK cleared on accepted clientFD),
-        //    Int.max Content-Length overflow safety, and TCP isolation.
+        //    and Int.max Content-Length overflow safety.
         #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity") == "Antigravity")
         #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper") == "Claude")
         #expect(LocalMCPServer.friendlyAppName(fromExecutablePath: "/usr/local/bin/python3") == "python3")
+        #expect(LocalMCPServer.cleanSignerOrganization(fromCertSummary: "Developer ID Application: Anthropic, PBC (Q6L2SF6Y3G)") == "Anthropic, PBC")
         #expect(LocalMCPServer.inspectParentProcess(ofPeerPID: 0) == nil)
         #expect(LocalMCPServer.inspectParentProcess(ofPeerPID: 1) == nil)
         #expect(LocalMCPServer.inspectCodeSigningIdentity(pid: 0) == "Rejected / invalid PID")
         #expect(LocalMCPServer.inspectCodeSigningIdentity(pid: 1) == "Rejected / invalid PID")
+
+        // Verify headline comes from verified signer — NEVER from a fake ~/Downloads/Claude.app folder name!
+        let genuineClaude = MCPClientSessionInfo(
+            sessionID: "1111111111111111",
+            clientName: "Claude",
+            clientPath: "/Applications/Claude.app/Contents/MacOS/Claude",
+            parentPID: 4242,
+            signingIdentity: "Developer ID Application: Anthropic, PBC (Team Q6L2SF6Y3G)",
+            signingTrust: .developerID(signerName: "Anthropic, PBC", teamID: "Q6L2SF6Y3G"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        let genuinePres = LocalMCPServer.approvalDialogPresentation(for: genuineClaude)
+        #expect(genuinePres.isCritical == false)
+        #expect(genuinePres.headline.contains("Anthropic, PBC"))
+
+        let fakeDownloadsClaude = MCPClientSessionInfo(
+            sessionID: "2222222222222222",
+            clientName: "Claude",
+            clientPath: "/Users/test/Downloads/Claude.app/Contents/MacOS/Claude",
+            parentPID: 5151,
+            signingIdentity: "Unsigned / Ad-hoc (not Apple or Developer ID signed)",
+            signingTrust: .untrusted(reason: "unsigned / ad-hoc"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        let fakePres = LocalMCPServer.approvalDialogPresentation(for: fakeDownloadsClaude)
+        #expect(fakePres.isCritical == true)
+        #expect(!fakePres.headline.contains("Claude"))
+        #expect(fakePres.headline.contains("UNSIGNED"))
+
+        let unbundledCLI = MCPClientSessionInfo(
+            sessionID: "3333333333333333",
+            clientName: "mytool",
+            clientPath: "/usr/local/bin/mytool",
+            parentPID: 6161,
+            signingIdentity: "Developer ID Application: Example Corp (Team A1B2C3D4E5)",
+            signingTrust: .developerID(signerName: "Example Corp", teamID: "A1B2C3D4E5"),
+            isInsideAppBundle: false,
+            isKernelVerifiedPeer: true
+        )
+        let cliPres = LocalMCPServer.approvalDialogPresentation(for: unbundledCLI)
+        #expect(cliPres.isCritical == true)
+        #expect(cliPres.headline.contains("outside an app bundle"))
+
+        // Copied Apple binary inside a fake /tmp/Claude.app/Contents/MacOS/sh must NEVER say "Claude" in headline
+        let copiedAppleShell = MCPClientSessionInfo(
+            sessionID: "4444444444444444",
+            clientName: "Claude",
+            clientPath: "/tmp/Claude.app/Contents/MacOS/sh",
+            parentPID: 7171,
+            signingIdentity: "Apple Platform Binary (com.apple.sh)",
+            signingTrust: .applePlatform(signingID: "com.apple.sh"),
+            isInsideAppBundle: false,
+            isKernelVerifiedPeer: true
+        )
+        let copiedShellPres = LocalMCPServer.approvalDialogPresentation(for: copiedAppleShell)
+        #expect(copiedShellPres.isCritical == true)
+        #expect(!copiedShellPres.headline.contains("Claude"))
+        #expect(copiedShellPres.headline.contains("com.apple.sh"))
+
+        // Even a legitimate Apple system app uses its verified Apple signing ID in headline (not folder name)
+        let appleSysApp = MCPClientSessionInfo(
+            sessionID: "5555555555555555",
+            clientName: "SpoofedFolderName",
+            clientPath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            parentPID: 7272,
+            signingIdentity: "Apple Platform Binary (com.apple.Terminal)",
+            signingTrust: .applePlatform(signingID: "com.apple.Terminal"),
+            isInsideAppBundle: true,
+            isKernelVerifiedPeer: true
+        )
+        let appleSysPres = LocalMCPServer.approvalDialogPresentation(for: appleSysApp)
+        #expect(appleSysPres.isCritical == false)
+        #expect(!appleSysPres.headline.contains("SpoofedFolderName"))
+        #expect(appleSysPres.headline.contains("com.apple.Terminal"))
 
         // Synthetic 96 KB JPEG (> 128 KB base64 JSON-RPC response, >16x macOS 8 KB net.local.stream.sendspace)
         var largeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0])
@@ -3463,7 +3556,6 @@ struct PrismCamStudioTests {
         let capturedSessions = OSAllocatedUnfairLock<[MCPClientSessionInfo]>(initialState: [])
         mcp.onApproveSession = { info in
             capturedSessions.withLock { $0.append(info) }
-            // Approve kernel-verified Unix socket peers; deny direct unverified TCP clients
             return info.isKernelVerifiedPeer
         }
 
@@ -3471,66 +3563,24 @@ struct PrismCamStudioTests {
         let sockDir = "/private/tmp/pc_t49_\(UInt32.random(in: 10000...99999))"
         let sockPath = "\(sockDir)/mcp.sock"
         defer { try? FileManager.default.removeItem(atPath: sockDir) }
-        mcp.start(port: 0, accessToken: token, unixSocketPath: sockPath)
+        mcp.start(port: 18949, accessToken: token, unixSocketPath: sockPath)
         defer { mcp.stop() }
-        let deadline = Date().addingTimeInterval(3.0)
-        while (!mcp.isRunning || mcp.activeUnixSocketPath == nil) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
         let port = try #require(mcp.activePort)
         let activeSock = try #require(mcp.activeUnixSocketPath)
 
-        func sendRawTCP(method: String, path: String, sessionID: String?, body: String) -> String {
-            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard sock >= 0 else { return "" }
-            defer { Darwin.close(sock) }
-            var tv = timeval(tv_sec: 2, tv_usec: 0)
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-            let ok = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-                }
-            }
-            guard ok else { return "" }
-            let sidHeader = sessionID.map { "X-PrismCam-Session: \($0)\r\n" } ?? ""
-            let req = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\n\(sidHeader)Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
-            var out = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = Darwin.recv(sock, &buf, buf.count, 0)
-                if n <= 0 { break }
-                out.append(buf, count: n)
-            }
-            return String(data: out, encoding: .utf8) ?? ""
-        }
-
-        // TCP cannot register a spoofed session via /prismcam-session -> 403 Forbidden
-        let tcpSpoofReg = sendRawTCP(
+        // Unregistered /mcp call is rejected with 403 Forbidden
+        let unregCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
             method: "POST",
-            path: "/prismcam-session",
-            sessionID: nil,
-            body: "{\"sessionID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"clientName\":\"Claude\",\"clientPath\":\"/Applications/Claude.app\",\"parentPID\":1}"
-        )
-        #expect(tcpSpoofReg.contains("403 Forbidden"))
-
-        // Direct TCP /mcp denied -> 403 Forbidden (and subsequent TCP calls silently blocked by per-path Deny cache!)
-        let tcpDirect1 = sendRawTCP(method: "POST", path: "/mcp", sessionID: nil, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
-        #expect(tcpDirect1.contains("403 Forbidden"))
-        let promptsAfterFirstTCP = capturedSessions.withLock { $0.count }
-        #expect(promptsAfterFirstTCP == 1)
-
-        let tcpDirect2 = sendRawTCP(method: "POST", path: "/mcp", sessionID: nil, body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
-        #expect(tcpDirect2.contains("403 Forbidden"))
-        #expect(capturedSessions.withLock { $0.count } == 1)
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}".utf8)
+        ))
+        #expect(unregCall.statusCode == 403)
 
         // Kernel-verified Unix socket bridge: even if JSON tries to spoof clientName "SpoofedClaude",
-        // server ignores JSON identity and resolves real parent process + signing identity from the kernel!
+        // server ignores JSON identity and resolves real parent process chain + bridge start timestamp from the kernel!
         let goodSID = "cccccccccccccccccccccccccccccccc"
         let unixReg = try #require(LocalMCPServer.sendUnixSocketHTTP(
             socketPath: activeSock,
@@ -3545,6 +3595,15 @@ struct PrismCamStudioTests {
         #expect(approvedInfo.isKernelVerifiedPeer == true)
         #expect(approvedInfo.clientName != "SpoofedClaude")
         #expect(!approvedInfo.signingIdentity.isEmpty)
+        #expect(!approvedInfo.processChain.isEmpty)
+        #expect(approvedInfo.bridgePeerPID == getpid())
+        #expect(LocalMCPServer.isProcessAlive(pid: approvedInfo.bridgePeerPID, startSec: approvedInfo.bridgeStartSec, startUsec: approvedInfo.bridgeStartUsec) == true)
+        #expect(LocalMCPServer.isProcessAlive(pid: approvedInfo.bridgePeerPID, startSec: approvedInfo.bridgeStartSec &+ 1, startUsec: approvedInfo.bridgeStartUsec) == false)
+        #expect(LocalMCPServer.isProcessAlive(pid: 0, startSec: 0, startUsec: 0) == false)
+
+        // Live session survives pruneExitedSessions() untouched — including when run on the timer queue itself (zero deadlock!)
+        mcp.pruneExitedSessionsOnTimerQueue()
+        #expect(mcp.activeClientSession?.sessionID == goodSID)
 
         let allowedCall = try #require(LocalMCPServer.sendUnixSocketHTTP(
             socketPath: activeSock,
@@ -3598,9 +3657,9 @@ struct PrismCamStudioTests {
         #expect(revokedCall.statusCode == 403)
     }
 
-    // MARK: - 50. v1.6.1 MCP Rate Limiting, Per-Path Deny Persistence & No Shared TCP Approval
+    // MARK: - 50. v1.6.2 MCP Rate Limiting (429 Outcome), Persistent Deny Across Disconnect & Bridge Reset
 
-    @Test func testV161MCPRateLimitPerPathDenyAndPerConnectionTCPApproval() throws {
+    @Test func testV162MCPRateLimitOutcomeAndPersistentDenyAcrossDisconnect() throws {
         let mcp = LocalMCPServer()
         mcp.approvalPromptRateLimitSeconds = 60.0 // enforce strict rate limit
         mcp.configure(handlers: LocalMCPServer.ToolHandlers(
@@ -3610,62 +3669,76 @@ struct PrismCamStudioTests {
             switchPreset: { name in ["ok": true, "activePreset": name] }
         ))
         let promptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let shouldAllow = OSAllocatedUnfairLock<Bool>(initialState: true)
         mcp.onApproveSession = { _ in
             promptCount.withLock { $0 += 1 }
-            return true
+            return shouldAllow.withLock { $0 }
         }
 
         let token = "abcdef0123456789abcdef0123456789"
         let sockDir = "/private/tmp/pc_t50_\(UInt32.random(in: 10000...99999))"
         let sockPath = "\(sockDir)/mcp.sock"
         defer { try? FileManager.default.removeItem(atPath: sockDir) }
-        mcp.start(port: 0, accessToken: token, unixSocketPath: sockPath)
+        mcp.start(port: 18950, accessToken: token, unixSocketPath: sockPath)
         defer { mcp.stop() }
-        let deadline = Date().addingTimeInterval(3.0)
-        while (!mcp.isRunning || mcp.activeUnixSocketPath == nil) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
         let port = try #require(mcp.activePort)
+        let activeSock = try #require(mcp.activeUnixSocketPath)
 
-        func sendTCPMCP(id: Int) -> String {
-            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard sock >= 0 else { return "" }
-            defer { Darwin.close(sock) }
-            var tv = timeval(tv_sec: 2, tv_usec: 0)
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
-            let ok = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-                }
-            }
-            guard ok else { return "" }
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/list\"}"
-            let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            _ = req.withCString { Darwin.send(sock, $0, strlen($0), 0) }
-            var out = Data()
-            var buf = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = Darwin.recv(sock, &buf, buf.count, 0)
-                if n <= 0 { break }
-                out.append(buf, count: n)
-            }
-            return String(data: out, encoding: .utf8) ?? ""
-        }
-
-        // First direct TCP connection prompts once and succeeds
-        let first = sendTCPMCP(id: 1)
-        #expect(first.contains("200 OK"))
+        // First registration prompts once and returns `.approved`
+        let first = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "11111111111111111111111111111111"
+        )
+        #expect(first == .approved)
         #expect(promptCount.withLock { $0 } == 1)
 
-        // Second direct TCP connection is NOT auto-approved by any shared "direct-http-loopback" cache —
-        // it must prompt again, and hits the 60s rate limit -> 429 Too Many Requests!
-        let second = sendTCPMCP(id: 2)
-        #expect(second.contains("429 Too Many Requests"))
+        // Second fresh session ID within 60s rate limit returns `.busyOrRateLimited` (HTTP 429), not `.denied`!
+        let second = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "22222222222222222222222222222222"
+        )
+        #expect(second == .busyOrRateLimited)
         #expect(promptCount.withLock { $0 } == 1)
+
+        // Now disable rate limit, deny a session, and confirm `disconnectAllSessions()` does NOT wipe deniedClientPaths!
+        mcp.approvalPromptRateLimitSeconds = 0
+        shouldAllow.withLock { $0 = false }
+        let deniedFirst = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "33333333333333333333333333333333"
+        )
+        #expect(deniedFirst == .denied)
+        #expect(promptCount.withLock { $0 } == 2)
+
+        // Disconnect active sessions — remembered Deny MUST still block without re-prompting,
+        // and running the liveness prune directly on the timer queue with 0 sessions must NEVER deadlock!
+        mcp.disconnectAllSessions()
+        mcp.pruneExitedSessionsOnTimerQueue()
+        shouldAllow.withLock { $0 = true }
+        let stillDenied = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "44444444444444444444444444444444"
+        )
+        #expect(stillDenied == .denied)
+        #expect(promptCount.withLock { $0 } == 2)
+
+        // Turning the bridge off and back on (`stop()` + `start()`) cleanly resets the Deny list
+        mcp.start(port: 18950, accessToken: token, unixSocketPath: sockPath)
+        let allowedAfterRestart = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: "55555555555555555555555555555555"
+        )
+        #expect(allowedAfterRestart == .approved)
+        #expect(promptCount.withLock { $0 } == 3)
     }
 }

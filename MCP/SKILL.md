@@ -9,7 +9,7 @@ Use this skill when the user asks you to optimize their camera picture, lighting
 
 ## Prerequisites
 1. Enable **Local AI Bridge (MCP)** inside PrismCam Studio (**Layers & FX → AI Studio Director → Optimize → Enable Local AI Bridge**).
-2. Connect the local stdio MCP server (zero secrets in config — authenticates strictly over `127.0.0.1` using macOS Keychain):
+2. Connect the local stdio MCP server (zero secrets in config — authenticates strictly over PrismCam Studio's private `0600` Unix domain socket using macOS Keychain):
    ```json
    {
      "mcpServers": {

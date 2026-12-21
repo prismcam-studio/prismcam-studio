@@ -7,8 +7,8 @@ It provides the full feature set of paid webcam studios like **ManyCam Studio** 
 
 - **Website**: https://prismcam-studio.github.io/
 - **Source Code**: https://github.com/prismcam-studio/prismcam-studio
-- **Latest Release (v1.6.1)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.6.1
-- **Direct Notarized DMG (~4 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.6.1/PrismCamStudio-1.6.1-arm64.dmg
+- **Latest Release (v1.6.2)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.6.2
+- **Direct Notarized DMG (~4 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.6.2/PrismCamStudio-1.6.2-arm64.dmg
 - **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
 - **License**: GNU General Public License v3.0 (GPLv3) — 100% free and open source forever
 - **Creator**: AI-MickyJ & PrismCam Studio Contributors
@@ -65,7 +65,7 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 
 ## Installation & macOS Camera Permissions
 1. **Install**:
-   - Download `PrismCamStudio-1.6.1-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
+   - Download `PrismCamStudio-1.6.2-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
    - Or install via Homebrew: `brew install --cask prismcam-studio/tap/prismcam-studio`
 2. **Approve the Virtual Camera System Extension (one-time)**:
    - Open PrismCam Studio -> **Output** tab -> click **Install Virtual Camera**.

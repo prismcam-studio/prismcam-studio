@@ -177,7 +177,6 @@ public final class StudioEngine: ObservableObject {
     @Published public var isMCPServerRunning: Bool = false
     @Published public var activeMCPClientName: String? = nil
     @Published public var mcpSnapshotPulseActive: Bool = false
-    private var mcpIdleClearTask: Task<Void, Never>?
 
     // Lightweight GitHub Releases update checker state
     @Published public var availableUpdate: AppReleaseInfo?
@@ -1771,10 +1770,8 @@ public final class StudioEngine: ObservableObject {
         if enabled {
             configureMCPServerHandlers()
             mcpServer.start(port: project.mcpServerPort)
-            notify("Starting Local AI Bridge (MCP) on 127.0.0.1:\(project.mcpServerPort)…")
+            notify("Starting Local AI Bridge (MCP) over private local socket…")
         } else {
-            mcpIdleClearTask?.cancel()
-            mcpIdleClearTask = nil
             mcpServer.stop()
             isMCPServerRunning = false
             activeMCPClientName = nil
@@ -1784,24 +1781,9 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func disconnectActiveMCPSessions() {
-        mcpIdleClearTask?.cancel()
-        mcpIdleClearTask = nil
         mcpServer.disconnectAllSessions()
         activeMCPClientName = nil
         notify("Disconnected active AI (MCP) session — next client will require approval.")
-    }
-
-    /// Revokes idle MCP sessions and clears the toolbar "AI: <App>" indicator cleanly after 5 minutes
-    /// of inactivity (for example after Claude Desktop or Antigravity quits) so no background session
-    /// can ever remain silently approved once the toolbar indicator disappears.
-    private func scheduleMCPActivePillIdleClear() {
-        mcpIdleClearTask?.cancel()
-        mcpIdleClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.mcpServer.disconnectAllSessions()
-            self.activeMCPClientName = nil
-        }
     }
 
     /// Safely adds or updates ONLY the `"prismcam-studio"` entry inside Claude Desktop's config
@@ -1822,7 +1804,7 @@ public final class StudioEngine: ObservableObject {
         This adds a "prismcam-studio" MCP entry to:
         \(configURL.path)
 
-        Zero secrets or tokens are written to the file — PrismCam authenticates locally via macOS Keychain over 127.0.0.1 only when Local AI Bridge is enabled.
+        Zero secrets or tokens are written to the file — PrismCam authenticates locally via macOS Keychain over a private local Unix socket only when Local AI Bridge is enabled.
         """
         alert.addButton(withTitle: "Connect Claude Desktop")
         alert.addButton(withTitle: "Cancel")
@@ -1870,7 +1852,7 @@ public final class StudioEngine: ObservableObject {
                 if !running {
                     self.activeMCPClientName = nil
                     if self.project.mcpServerEnabled, let err = self.mcpServer.lastError, !err.isEmpty {
-                        self.notify("Local AI Bridge failed to bind port \(self.project.mcpServerPort): \(err)")
+                        self.notify("Local AI Bridge failed to start: \(err)")
                     }
                 }
             }
@@ -1879,12 +1861,6 @@ public final class StudioEngine: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.activeMCPClientName = session?.clientName
-                if session != nil {
-                    self.scheduleMCPActivePillIdleClear()
-                } else {
-                    self.mcpIdleClearTask?.cancel()
-                    self.mcpIdleClearTask = nil
-                }
             }
         }
         mcpServer.onActivity = { [weak self] in
@@ -1893,41 +1869,47 @@ public final class StudioEngine: ObservableObject {
                 if self.activeMCPClientName == nil, let live = self.mcpServer.activeClientSession {
                     self.activeMCPClientName = live.clientName
                 }
-                if self.activeMCPClientName != nil {
-                    self.scheduleMCPActivePillIdleClear()
-                }
             }
         }
         mcpServer.onApproveSession = { [weak self] info in
             guard let engine = self else { return false }
             return await MainActor.run {
                 NSApp.activate(ignoringOtherApps: true)
+                let (headline, isCritical) = LocalMCPServer.approvalDialogPresentation(for: info)
                 let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "Allow \"\(info.clientName)\" to control PrismCam Studio?"
+                alert.alertStyle = isCritical ? .critical : .warning
+                alert.messageText = headline
                 let pidLine = info.parentPID > 0 ? " (PID \(info.parentPID))" : ""
-                let sourceNote = info.isKernelVerifiedPeer
-                    ? "Verified via macOS kernel Unix socket peer inspection:"
-                    : "Unverified direct TCP connection (process identity unavailable):"
-                alert.informativeText = """
-                \(sourceNote)
-                • App: \(info.clientName)\(pidLine)
-                • Path: \(info.clientPath)
-                • Signature: \(info.signingIdentity)
+                var detailLines: [String] = [
+                    "Started by (as reported by macOS):",
+                    "• Process: \(info.clientName)\(pidLine)",
+                    "• Path: \(info.clientPath)",
+                    "• Signature: \(info.signingIdentity)"
+                ]
+                if info.processChain.count > 1 {
+                    detailLines.append("• Launcher chain:")
+                    for hop in info.processChain {
+                        detailLines.append("    ↳ \(hop)")
+                    }
+                }
+                detailLines.append("")
+                detailLines.append("While connected, it can capture snapshots of your full program output (including any shared screen), tune picture & camera settings, and switch presets until the AI app exits, you click Disconnect, or you turn off Local AI Bridge.")
+                alert.informativeText = detailLines.joined(separator: "\n")
 
-                While connected, it can capture snapshots of your full program output (including any shared screen), tune picture & camera settings, and switch presets until you disconnect or turn off Local AI Bridge.
-                """
-                // Default button (Return) is strictly "Deny"; "Allow for This Session" has no key equivalent
-                // so accidental Return/Escape keypresses can never approve a connection.
+                // Default button (Return) AND initial keyboard focus (Spacebar when Keyboard Navigation is enabled)
+                // are strictly on "Deny"; "Allow for This Session" has no key equivalent so accidental keypresses never approve.
                 let denyBtn = alert.addButton(withTitle: "Deny")
                 denyBtn.keyEquivalent = "\r"
                 let allowBtn = alert.addButton(withTitle: "Allow for This Session")
                 allowBtn.keyEquivalent = ""
+                alert.layout()
+                alert.window.initialFirstResponder = denyBtn
+
                 let approved = alert.runModal() == .alertSecondButtonReturn
                 if approved {
                     engine.notify("AI client approved: \(info.clientName)")
                 } else {
-                    engine.notify("Blocked MCP connection from \(info.clientName) for this session (toggle Local AI Bridge off/on to reset).")
+                    engine.notify("Blocked MCP connection from \(info.clientName) (toggle Local AI Bridge off/on to reset).")
                 }
                 return approved
             }

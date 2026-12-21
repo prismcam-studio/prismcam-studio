@@ -60,8 +60,8 @@ public struct SimpleStudioInspectorView: View {
                     .padding(.vertical, 2)
                     .background((engine.activeMCPClientName != nil ? Color.cyan : Color.green).opacity(0.16), in: Capsule())
                     .help(
-                        engine.activeMCPClientName.map { "\($0) is connected on 127.0.0.1:\(engine.project.mcpServerPort)" }
-                            ?? "Local MCP server listening on 127.0.0.1:\(engine.project.mcpServerPort)"
+                        engine.activeMCPClientName.map { "\($0) is connected over the private local MCP socket" }
+                            ?? "Local MCP server listening on private local Unix socket"
                     )
                 } else if engine.project.mcpServerEnabled {
                     Text("MCP ERROR")
@@ -70,7 +70,7 @@ public struct SimpleStudioInspectorView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.16), in: Capsule())
-                        .help(engine.mcpServer.lastError ?? "Local MCP server failed to bind port \(engine.project.mcpServerPort)")
+                        .help(engine.mcpServer.lastError ?? "Local MCP server failed to bind private local socket")
                 } else {
                     Text("ON-DEVICE")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))

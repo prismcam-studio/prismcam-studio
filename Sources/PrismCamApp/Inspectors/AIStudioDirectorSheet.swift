@@ -231,8 +231,8 @@ public struct AIStudioDirectorSheet: View {
                 Spacer()
                 Text(
                     engine.isMCPServerRunning
-                        ? (engine.activeMCPClientName.map { "Connected: \($0)" } ?? "Live on 127.0.0.1:\(engine.project.mcpServerPort)")
-                        : (engine.project.mcpServerEnabled ? "Port Bind Error" : "Off by Default")
+                        ? (engine.activeMCPClientName.map { "Connected: \($0)" } ?? "Private Local Socket")
+                        : (engine.project.mcpServerEnabled ? "Socket Bind Error" : "Off by Default")
                 )
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(
@@ -260,7 +260,7 @@ public struct AIStudioDirectorSheet: View {
                 }
             }
 
-            Toggle("Enable Local AI Bridge (Loopback 127.0.0.1 · Keychain Auth)", isOn: Binding(
+            Toggle("Enable Local AI Bridge (Private Unix Socket · Keychain Auth)", isOn: Binding(
                 get: { engine.project.mcpServerEnabled },
                 set: { engine.setMCPServerEnabled($0) }
             ))

@@ -2,6 +2,13 @@
 
 All notable changes to **PrismCam Studio** are documented here.
 
+## [1.6.2] — 2026-12-21
+
+### MCP Security & UX Polish
+- **Zero Open TCP Ports for Local AI Bridge**: Removed the legacy `127.0.0.1:8901` TCP listener from `LocalMCPServer`. The Local AI Bridge now runs exclusively over PrismCam Studio’s private per-user `0600` Unix domain socket with mutual `LOCAL_PEERTOKEN` + `LOCAL_PEERPID` + Apple `SecRequirement` verification (strict server-side pre- and post-recv checks, plus client-side pre-send and live-peer re-verification).
+- **Signer-Driven Approval Headline, Full Launcher Chain & Keyboard Focus Hardening**: Built the approval alert headline from the launcher’s Apple-anchored code signer organization (never from an arbitrary `.app` folder name), switched to a `.critical` warning whenever the launcher is unsigned, ad-hoc, invalid, or outside an `.app` bundle, replaced the subtitle with *"Started by (as reported by macOS):"* while walking past Apple platform utilities and script interpreters (`python`, `perl`, `xargs`, `caffeinate`, shells, etc.) to display the full process chain, and locked `alert.window.initialFirstResponder` onto **Deny** so Spacebar (with macOS Keyboard Navigation) and Return both default safely to Deny.
+- **Process-Liveness Session Lifetime & Seamless Bridge Retries**: Replaced the 5-minute idle revocation timer with kernel process-liveness tracking (`proc_pidinfo` bridge PID + start timestamp checked on requests and every 30s), so pausing a chat never breaks your next AI request while the toolbar **`✦ AI: <App>`** pill still clears automatically after the AI app quits. Remembered **Deny** paths now persist until you toggle Local AI Bridge off and back on, `--mcp-bridge` transparently re-registers and retries once on `403`, and `429` busy/rate-limit responses report a clear retry message instead of "user denied".
+
 ## [1.6.1] — 2026-12-20
 
 ### MCP Security Hardening & Reliability Polish
