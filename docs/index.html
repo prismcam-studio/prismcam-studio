@@ -35,12 +35,12 @@
         "applicationSubCategory": "Virtual Webcam & Live Video Production Studio",
         "operatingSystem": "macOS 14.0+ (Apple Silicon M1, M2, M3, M4, M5)",
         "processorRequirements": "Apple Silicon (arm64)",
-        "softwareVersion": "1.6.3",
+        "softwareVersion": "1.6.4",
         "fileSize": "4.4MB",
         "license": "https://www.gnu.org/licenses/gpl-3.0.en.html",
         "isAccessibleForFree": true,
         "url": "https://prismcam-studio.github.io/",
-        "downloadUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.6.3/PrismCamStudio-1.6.3-arm64.dmg",
+        "downloadUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.6.4/PrismCamStudio-1.6.4-arm64.dmg",
         "installUrl": "https://github.com/prismcam-studio/prismcam-studio/releases/latest",
         "softwareHelp": "https://prismcam-studio.github.io/#install",
         "image": "https://prismcam-studio.github.io/assets/social-banner.png",
@@ -294,9 +294,13 @@
           <div class="arch-row">
             <dt>Private by design &amp; verifiable builds</dt>
             <dd>
-              Zero telemetry and zero third-party dependencies. Local/LAN, MCP, and mobile companion feeds are off by default
-              and Keychain token-authenticated; RTMP keys and camera passwords live in macOS Keychain and are stripped from
-              project exports; Hardened Runtime with full library validation; CI-built, Developer ID signed, Apple-notarized,
+              Zero telemetry and zero third-party dependencies. Local/LAN, MCP, and mobile companion feeds are off by default;
+              the Local AI Bridge uses a private 0600 Unix socket (zero open TCP ports) with Keychain HMAC auth, Apple
+              code-signing inspection, and two-phase 4-digit pairing-code approval (blocking exec-swap / dev-cert spoofing
+              in desktop AI apps, with critical script-hop warnings for terminal CLIs); CMIO sink verification is
+              best-effort within macOS’s extension sandbox; RTMP keys and camera passwords live in macOS Keychain and are
+              stripped from project exports; Hardened Runtime with full library validation; CI-built, Developer ID signed,
+              Apple-notarized,
               and verifiable against public source via SLSA Build Provenance Attestations and SHA-256 checksums.
             </dd>
           </div>

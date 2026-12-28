@@ -513,16 +513,37 @@ public final class PrismCamSinkStreamSource: NSObject, CMIOExtensionStreamSource
         return raw.lowercased() != "unknown"
     }
 
-    /// Verifies a connecting sink client's code signature when macOS's `_cmiodalassistants`
-    /// App Sandbox permits cross-process `SecCode` inspection.
-    /// - Rejects (`false`) whenever `SecCode` inspection succeeds and finds an unsigned/invalid
-    ///   binary, unauthorized bundle identifier, or mismatched Apple Developer Team ID.
+    /// Builds a strict Apple-anchored `SecRequirement` matching our own Team ID and any allowed host identifier.
+    public static func buildAuthorizedSinkRequirementString(teamID: String, signingIdentifiers: Set<String> = authorizedHostSigningIdentifiers) -> String? {
+        guard !teamID.isEmpty,
+              teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return nil
+        }
+        let validIDs = signingIdentifiers.sorted().filter {
+            !$0.isEmpty && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") })
+        }
+        guard !validIDs.isEmpty else { return nil }
+        let idClause = validIDs.map { "identifier \"\($0)\"" }.joined(separator: " or ")
+        return "anchor apple generic and (\(idClause)) and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+
+    /// Best-effort verification of a connecting sink client's Apple-anchored code signature
+    /// (`anchor apple generic` + allowed `identifier` + exact `subject.OU` Team ID) when macOS's
+    /// `_cmiodalassistants` App Sandbox permits cross-process `SecCode` inspection.
+    /// - Rejects (`false`) whenever `SecCode` inspection succeeds and the peer fails the Apple-anchored
+    ///   `SecRequirement` (unsigned, ad-hoc, self-signed, wrong bundle ID, or mismatched Team ID).
     /// - Falls back (`true`) only when macOS's `_cmiodalassistants` sandbox itself denies
     ///   cross-process `SecCode` lookup (standard macOS Camera Extension constraint).
     private static func verifyClientCodeSignatureIfInspectable(for client: CMIOExtensionClient) -> Bool {
-        guard let expectedTeam = selfTeamIdentifier else {
+        guard let expectedTeam = selfTeamIdentifier,
+              let reqStr = buildAuthorizedSinkRequirementString(teamID: expectedTeam) else {
             // Unsigned local development build has no Team ID.
             return true
+        }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(reqStr as CFString, [], &req) == errSecSuccess,
+              let requirement = req else {
+            return false
         }
         let attrs: [String: Any] = [kSecGuestAttributePid as String: NSNumber(value: client.pid)]
         var guestCode: SecCode?
@@ -531,42 +552,21 @@ public final class PrismCamSinkStreamSource: NSObject, CMIOExtensionStreamSource
             Self.logger.info("CMIO sandbox restricted SecCode guest lookup pid=\(client.pid) status=\(copyStatus)")
             return true
         }
-        var staticCode: SecStaticCode?
-        let staticStatus = SecCodeCopyStaticCode(code, [], &staticCode)
-        guard staticStatus == errSecSuccess, let sCode = staticCode else {
-            Self.logger.info("CMIO sandbox restricted SecCodeCopyStaticCode pid=\(client.pid) status=\(staticStatus)")
+        // Evaluate explicit Apple-anchored requirement without requiring sandbox disk reads of sealed resource files.
+        let reqStatus = SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), requirement)
+        if reqStatus == errSecSuccess {
+            Self.logger.info("Verified CMIO sink client signature pid=\(client.pid) team=\(expectedTeam, privacy: .public)")
             return true
         }
-        var infoCF: CFDictionary?
-        let infoStatus = SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF)
-        guard infoStatus == errSecSuccess, let info = infoCF as? [String: Any] else {
-            if infoStatus == errSecCSUnsigned {
-                Self.logger.warning("Rejected unsigned CMIO sink client pid=\(client.pid)")
-                return false
-            }
-            Self.logger.info("CMIO sandbox restricted SecCodeCopySigningInformation pid=\(client.pid) status=\(infoStatus)")
-            return true
-        }
-        let validStatus = SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil)
-        if validStatus != errSecSuccess {
-            if validStatus == errSecCSUnsigned || validStatus == errSecCSSignatureFailed || validStatus == errSecCSSignatureInvalid {
-                Self.logger.warning("Rejected CMIO sink client with invalid signature pid=\(client.pid) status=\(validStatus)")
-                return false
-            }
-            Self.logger.info("CMIO sandbox restricted SecCodeCheckValidity pid=\(client.pid) status=\(validStatus)")
-            return true
-        }
-        let clientSID = (info[kSecCodeInfoIdentifier as String] as? String) ?? ""
-        let clientTeam = (info[kSecCodeInfoTeamIdentifier as String] as? String) ?? ""
-        if !clientSID.isEmpty && !authorizedHostSigningIdentifiers.contains(clientSID) {
-            Self.logger.warning("Rejected CMIO sink client with unauthorized identifier pid=\(client.pid) id=\(clientSID, privacy: .public)")
+        if reqStatus == errSecCSReqFailed ||
+            reqStatus == errSecCSUnsigned ||
+            reqStatus == errSecCSSignatureFailed ||
+            reqStatus == errSecCSSignatureInvalid ||
+            reqStatus == errSecCSBadObjectFormat {
+            Self.logger.warning("Rejected CMIO sink client failing Apple SecRequirement pid=\(client.pid) status=\(reqStatus)")
             return false
         }
-        guard !clientTeam.isEmpty && clientTeam == expectedTeam else {
-            Self.logger.warning("Rejected CMIO sink client with mismatched Team ID pid=\(client.pid) team=\(clientTeam, privacy: .public)")
-            return false
-        }
-        Self.logger.info("Verified CMIO sink client signature pid=\(client.pid) id=\(clientSID, privacy: .public) team=\(clientTeam, privacy: .public)")
+        Self.logger.info("CMIO sandbox restricted SecCodeCheckValidity pid=\(client.pid) status=\(reqStatus)")
         return true
     }
 

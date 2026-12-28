@@ -3946,21 +3946,43 @@ struct PrismCamStudioTests {
         #expect(devPres.headline.contains("Development certificate"))
         #expect(devCertApp.verifiedDisplayName.contains("dev cert"))
 
-        // Mac App Store distribution cert inside an app bundle is calm (non-critical)
+        // Mac App Store distribution cert inside an app bundle is calm and uses signingID + Team ID
+        // (because MAS leaf certificates always have generic subject "Apple Mac OS Application Signing").
         let masApp = MCPClientSessionInfo(
             sessionID: "7777777777777777",
-            clientName: "MASApp",
-            clientPath: "/Applications/MASApp.app/Contents/MacOS/MASApp",
+            clientName: "Bulletin",
+            clientPath: "/Applications/Bulletin.app/Contents/MacOS/Bulletin",
             parentPID: 8002,
-            signingIdentity: "Apple Distribution: Trusted Vendor (Mac App Store, Team Q6L2SF6YDW)",
-            signingTrust: .macAppStore(signerName: "Trusted Vendor", teamID: "Q6L2SF6YDW"),
+            signingIdentity: "Mac App Store: com.shi.Bulletin, Team F4L9UNNM25",
+            signingTrust: .macAppStore(signingID: "com.shi.Bulletin", teamID: "F4L9UNNM25"),
             isInsideAppBundle: true,
             isKernelVerifiedPeer: true
         )
         let masPres = LocalMCPServer.approvalDialogPresentation(for: masApp)
         #expect(masPres.isCritical == false)
-        #expect(masPres.headline.contains("Trusted Vendor"))
-        #expect(masApp.verifiedDisplayName == "Trusted Vendor")
+        #expect(masPres.headline.contains("com.shi.Bulletin"))
+        #expect(masPres.headline.contains("F4L9UNNM25"))
+        #expect(!masPres.headline.contains("Apple Mac OS Application Signing"))
+        #expect(masApp.verifiedDisplayName == "com.shi.Bulletin (MAS)")
+
+        // Non-wrapper intermediate helper binary uses distinct helper wording rather than calling it "a script"
+        let helperApp = MCPClientSessionInfo(
+            sessionID: "7777777777777778",
+            clientName: "Editor (via Helper)",
+            clientPath: "/Applications/Editor.app/Contents/MacOS/Editor -> /usr/local/bin/helper",
+            parentPID: 8006,
+            signingIdentity: "Developer ID Application: Example Corp (Developer ID, Team A1B2C3D4E5)",
+            signingTrust: .developerID(signerName: "Example Corp", teamID: "A1B2C3D4E5"),
+            isInsideAppBundle: true,
+            launchedViaScriptOrShell: false,
+            launchedViaNonBundleHelper: true,
+            isKernelVerifiedPeer: true
+        )
+        let helperPres = LocalMCPServer.approvalDialogPresentation(for: helperApp)
+        #expect(helperPres.isCritical == true)
+        #expect(helperPres.headline.contains("launched through another process"))
+        #expect(!helperPres.headline.contains("A script running"))
+        #expect(helperApp.verifiedDisplayName == "Helper in Example Corp")
 
         // 5. Scripts launched inside Terminal.app or Cursor/VS Code integrated terminal MUST always be `.critical`
         let terminalScript = MCPClientSessionInfo(
@@ -4013,5 +4035,128 @@ struct PrismCamStudioTests {
             let code = LocalMCPServer.generatePairingCode()
             #expect(code.count == 4 && code.allSatisfy(\.isASCII) && code.allSatisfy(\.isNumber))
         }
+    }
+
+    // MARK: - 52. v1.6.4 CMIO SecRequirement, No Code-Less Pairing Popups, GetPromptResult & Prompt-Reset Safety
+
+    @Test func testV164MCPSilentNotificationsUnimplementedMethodsPromptResultAndDisconnectReset() throws {
+        // 1. CMIO sink SecRequirement compiles cleanly with Apple anchor + allowed identifiers + Team ID
+        let reqStr = try #require(PrismCamSinkStreamSource.buildAuthorizedSinkRequirementString(teamID: "L3XC98XR3R"))
+        #expect(reqStr.contains("anchor apple generic"))
+        #expect(reqStr.contains("identifier \"dev.aimickyj.prismcam\""))
+        #expect(reqStr.contains("certificate leaf[subject.OU] = \"L3XC98XR3R\""))
+        var parsedReq: SecRequirement?
+        #expect(SecRequirementCreateWithString(reqStr as CFString, [], &parsedReq) == errSecSuccess)
+        #expect(PrismCamSinkStreamSource.buildAuthorizedSinkRequirementString(teamID: "BAD;TEAM") == nil)
+
+        // 2. Pending `prompts/get` returns a normal `GetPromptResult` addressed to the user (NOT JSON-RPC -32003)
+        let pendingPromptData = try #require(LocalMCPServer.buildPendingApprovalResponse(id: 9, method: "prompts/get", pairingCode: "4821"))
+        let pendingPromptObj = try #require(JSONSerialization.jsonObject(with: pendingPromptData) as? [String: Any])
+        #expect(pendingPromptObj["error"] == nil)
+        let promptRes = try #require(pendingPromptObj["result"] as? [String: Any])
+        let promptDesc = try #require(promptRes["description"] as? String)
+        #expect(promptDesc.contains("4821"))
+        let promptMsgs = try #require(promptRes["messages"] as? [[String: Any]])
+        #expect(promptMsgs.first?["role"] as? String == "user")
+        let promptContent = try #require(promptMsgs.first?["content"] as? [String: Any])
+        #expect((promptContent["text"] as? String ?? "").contains("4821"))
+
+        // 3. Server-side `/mcp`: unimplemented methods (`resources/list`) return `-32601` without prompting,
+        //    and notifications (`notifications/cancelled`) return `202` silently without prompting!
+        let mcp = LocalMCPServer()
+        mcp.approvalPromptRateLimitSeconds = 0
+        let promptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let holdPrompt = OSAllocatedUnfairLock<Bool>(initialState: true)
+        mcp.onApproveSession = { _ in
+            promptCount.withLock { $0 += 1 }
+            while holdPrompt.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            return true
+        }
+        mcp.configure(handlers: LocalMCPServer.ToolHandlers(
+            captureSnapshotJPEG: { Data([0xFF, 0xD8, 0xFF, 0xE0]) },
+            getPictureStateJSON: { ["activePreset": "Main"] },
+            applyPictureLook: { _ in ["ok": true] },
+            switchPreset: { name in ["ok": true, "activePreset": name] }
+        ))
+
+        let token = "1234567890abcdef1234567890abcdef"
+        let sockDir = "/private/tmp/pc_t52_\(UInt32.random(in: 10000...99999))"
+        let sockPath = "\(sockDir)/mcp.sock"
+        defer { try? FileManager.default.removeItem(atPath: sockDir) }
+        mcp.start(port: 18952, accessToken: token, unixSocketPath: sockPath)
+        defer {
+            holdPrompt.withLock { $0 = false }
+            mcp.stop()
+        }
+        let port = try #require(mcp.activePort)
+        let activeSock = try #require(mcp.activeUnixSocketPath)
+
+        // Unimplemented method with id -> -32601 (never 403, never prompts)
+        let resourcesResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/list\",\"params\":{}}".utf8)
+        ))
+        #expect(resourcesResp.statusCode == 200)
+        let resourcesJSON = try #require(JSONSerialization.jsonObject(with: resourcesResp.body) as? [String: Any])
+        let resourcesErr = try #require(resourcesJSON["error"] as? [String: Any])
+        #expect(resourcesErr["code"] as? Int == -32601)
+
+        // Notification without id -> 202 Accepted empty body (never 403, never prompts)
+        let notifResp = try #require(LocalMCPServer.sendUnixSocketHTTP(
+            socketPath: activeSock,
+            method: "POST",
+            path: "/mcp",
+            port: port,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}".utf8)
+        ))
+        #expect(notifResp.statusCode == 202)
+        #expect(promptCount.withLock { $0 } == 0)
+
+        // 4. `disconnectAllSessions()` and `rotateToken()` right after HTTP 202 must NEVER leave `isApprovalPromptInFlight` stuck on 429!
+        let sidA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+        let regA = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: sidA
+        )
+        guard case .pendingApproval = regA else {
+            Issue.record("Expected pendingApproval for sidA, got \(regA)")
+            return
+        }
+        // Immediately disconnect while sidA's prompt is in flight
+        mcp.disconnectAllSessions()
+        let sidB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+        let regB = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: token,
+            sessionID: sidB
+        )
+        guard case .pendingApproval = regB else {
+            Issue.record("Expected pendingApproval (NOT stuck 429) after disconnectAllSessions(), got \(regB)")
+            return
+        }
+        // Immediately rotate token while sidB's prompt is in flight
+        let rotatedToken = mcp.rotateToken()
+        let sidC = "ccccccccccccccccccccccccccccccc3"
+        let regC = LocalMCPServer.requestSessionApprovalOverUnixSocket(
+            socketPath: activeSock,
+            port: port,
+            token: rotatedToken,
+            sessionID: sidC
+        )
+        guard case .pendingApproval = regC else {
+            Issue.record("Expected pendingApproval (NOT stuck 429) after rotateToken(), got \(regC)")
+            return
+        }
+        holdPrompt.withLock { $0 = false }
     }
 }
