@@ -4,6 +4,7 @@
   <p><strong>Free, Open-Source, Apple Silicon–Native Virtual Camera &amp; Live Production Studio for macOS</strong></p>
   <p>
     <a href="https://prismcam-studio.github.io"><strong>Website &amp; Download</strong></a> ·
+    <a href="https://prismcam-studio.github.io/#demo"><strong>Watch 58s Demo</strong></a> ·
     <a href="#why-prismcam-studio-exists">Why It Exists</a> ·
     <a href="#optimized-for-apple-silicon">Apple Silicon Performance</a> ·
     <a href="#features">Features</a> ·
@@ -27,6 +28,16 @@
 **PrismCam Studio** is a clean-room, 100% native macOS virtual webcam controller, scene switcher, and live video production studio built from the ground up exclusively for **Apple Silicon (`arm64`)**.
 
 Plug in your webcam, screen, slides, mobile phone, or browser source, polish your look with Neural Engine virtual backgrounds, green screen chroma key, custom `.cube` 3D LUTs, lower thirds, and live drawing—and send a crisp, watermark-free virtual camera directly into **Zoom, Microsoft Teams, Google Meet, Slack, FaceTime, Discord, Safari, Chrome, and Firefox**, while recording locally in up to **4K60** or multistreaming to **YouTube, Twitch, Kick, and custom RTMP**.
+
+### 58-Second Walkthrough (Benefits → Live Simple & Pro Demo → Apple Silicon Metal Pipeline)
+
+<p align="center">
+  <a href="https://prismcam-studio.github.io/#demo">
+    <img src="https://prismcam-studio.github.io/assets/prismcam-launch-poster.jpg" alt="Watch the 58-second PrismCam Studio walkthrough video" width="100%" />
+  </a>
+  <br />
+  <a href="https://prismcam-studio.github.io/#demo"><strong>▶ Watch the 1080p60 walkthrough on prismcam-studio.github.io (zero trackers)</strong></a>
+</p>
 
 ---
 
