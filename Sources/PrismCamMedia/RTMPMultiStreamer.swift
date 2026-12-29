@@ -35,44 +35,60 @@ public enum RTMPStreamerError: LocalizedError {
 
 // MARK: - Thread-Safe Interleaved Stereo PCM Ring Buffer
 
-/// Bounded, real-time-safe stereo 48 kHz Float32 interleaved PCM ring buffer used to feed
-/// FFmpeg's named audio FIFO at a constant 20 ms cadence without ever stalling or overflowing.
-private final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
+/// Bounded, real-time-safe stereo 48 kHz Float32 interleaved PCM ring buffer with explicit
+/// overflow accounting (`overwrittenFrameCount`) so lost audio samples are never silent (FIX-04).
+public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
     private struct Storage {
         var samples: [Float] // interleaved [L0, R0, L1, R1, ...]
         var readFrame: Int = 0
         var writeFrame: Int = 0
         var availableFrames: Int = 0
+        var overwrittenFrames: Int64 = 0
     }
 
-    private let capacityFrames: Int
+    public let capacityFrames: Int
     private let state: OSAllocatedUnfairLock<Storage>
 
-    init(capacityFrames: Int = 48_000) {
+    public init(capacityFrames: Int = 96_000) {
         let cap = max(4096, capacityFrames)
         self.capacityFrames = cap
         self.state = OSAllocatedUnfairLock(initialState: Storage(samples: [Float](repeating: 0, count: cap * 2)))
     }
 
-    func clear() {
+    public var availableFrameCount: Int {
+        state.withLock { $0.availableFrames }
+    }
+
+    public var overwrittenFrameCount: Int64 {
+        state.withLock { $0.overwrittenFrames }
+    }
+
+    public func clear(resetCounters: Bool = false) {
         state.withLock { s in
             s.readFrame = 0
             s.writeFrame = 0
             s.availableFrames = 0
+            if resetCounters {
+                s.overwrittenFrames = 0
+            }
         }
     }
 
-    func writePlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
+    public func writePlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0 else { return }
         let cap = capacityFrames
         state.withLockUnchecked { s in
             let framesToWrite = min(frameCount, cap)
             let sourceOffset = frameCount - framesToWrite
+            if sourceOffset > 0 {
+                s.overwrittenFrames += Int64(sourceOffset)
+            }
 
             if s.availableFrames + framesToWrite > cap {
                 let overflow = (s.availableFrames + framesToWrite) - cap
                 s.readFrame = (s.readFrame + overflow) % cap
                 s.availableFrames -= overflow
+                s.overwrittenFrames += Int64(overflow)
             }
 
             let startWrite = s.writeFrame
@@ -96,17 +112,21 @@ private final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
         }
     }
 
-    func writeInterleaved(samples: UnsafePointer<Float>, frameCount: Int) {
+    public func writeInterleaved(samples: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0 else { return }
         let cap = capacityFrames
         state.withLockUnchecked { s in
             let framesToWrite = min(frameCount, cap)
             let sourceOffsetFrames = frameCount - framesToWrite
+            if sourceOffsetFrames > 0 {
+                s.overwrittenFrames += Int64(sourceOffsetFrames)
+            }
 
             if s.availableFrames + framesToWrite > cap {
                 let overflow = (s.availableFrames + framesToWrite) - cap
                 s.readFrame = (s.readFrame + overflow) % cap
                 s.availableFrames -= overflow
+                s.overwrittenFrames += Int64(overflow)
             }
 
             let startWrite = s.writeFrame
@@ -130,10 +150,14 @@ private final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// Reads exactly `frameCount` stereo frames (`frameCount * 2` Float32 samples) into `destination`,
-    /// padding any shortfall with zero silence so FFmpeg always receives steady real-time PCM.
+    /// Reads up to `frameCount` stereo frames into `destination`.
+    /// When `padSilenceIfShort` is true, pads any shortfall with silence so real-time FFmpeg never starves.
     @discardableResult
-    func readInterleaved(into destination: UnsafeMutablePointer<Float>, frameCount: Int) -> Int {
+    public func readInterleaved(
+        into destination: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        padSilenceIfShort: Bool = true
+    ) -> Int {
         guard frameCount > 0 else { return 0 }
         let cap = capacityFrames
 
@@ -159,7 +183,7 @@ private final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
             return count
         }
 
-        if toRead < frameCount {
+        if padSilenceIfShort && toRead < frameCount {
             let silentFloats = (frameCount - toRead) * 2
             memset(destination.advanced(by: toRead * 2), 0, silentFloats * MemoryLayout<Float>.size)
         }
@@ -168,11 +192,11 @@ private final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
     }
 }
 
-// MARK: - Per-Stream Named Audio FIFO Session
+// MARK: - Per-Destination Named Audio FIFO Session
 
-/// Owns the lifecycle of a single streaming session's temporary POSIX named FIFO (`/tmp/prismcam_rtmp_audio_<uuid>.fifo`)
-/// and its 20 ms `DispatchSourceTimer` PCM pump, ensuring safe non-blocking open, frame-aligned writes,
-/// and deterministic fd close + `unlink` cleanup even across rapid restart or `deinit`.
+/// Owns the lifecycle of one destination's POSIX named audio FIFO and its 20 ms PCM pump.
+/// Preserves unwritten bytes on `EAGAIN` even when `totalWritten == 0` (FIX-04) and performs a
+/// bounded drain on Stop so final audio markers are delivered before EOF.
 private final class RTMPAudioFIFOSession: @unchecked Sendable {
     static let chunkStereoFrames: Int = 960 // 20 ms @ 48 kHz
     static let chunkByteCount: Int = chunkStereoFrames * 2 * MemoryLayout<Float>.size // 7680 bytes
@@ -227,6 +251,25 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
         }
     }
 
+    /// Bounded drain of pending writes + queued PCM frames before closing the FIFO on graceful Stop (FIX-04).
+    func drainAndStop(maxWaitSeconds: TimeInterval = 0.75, completion: (() -> Void)? = nil) {
+        let shouldReportInactive: Bool = lock.withLock {
+            isStopped = true
+            let wasLive = liveReported
+            liveReported = false
+            return wasLive
+        }
+        if shouldReportInactive {
+            onLiveStateChanged(false)
+        }
+
+        audioQueue.async { [self] in
+            self.drainBeforeTeardownOnAudioQueue(maxWaitSeconds: maxWaitSeconds)
+            self.teardownOnAudioQueue()
+            completion?()
+        }
+    }
+
     func stopAndCleanup() {
         let shouldReportInactive: Bool = lock.withLock {
             isStopped = true
@@ -243,6 +286,49 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
         }
     }
 
+    private func drainBeforeTeardownOnAudioQueue(maxWaitSeconds: TimeInterval) {
+        let timerToCancel: DispatchSourceTimer? = lock.withLock {
+            let t = audioPumpTimer
+            audioPumpTimer = nil
+            return t
+        }
+        timerToCancel?.cancel()
+
+        guard fd >= 0, maxWaitSeconds > 0 else { return }
+        let deadline = Date().addingTimeInterval(maxWaitSeconds)
+
+        while Date() < deadline {
+            if !pendingBytes.isEmpty {
+                let copy = pendingBytes
+                let ok = writeAllOrQueueTail(copy)
+                if !ok { return }
+                if !pendingBytes.isEmpty {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    continue
+                }
+            }
+            let remainingFrames = ringBuffer.availableFrameCount
+            if remainingFrames <= 0 {
+                break
+            }
+            let toPull = min(remainingFrames, Self.chunkStereoFrames)
+            let pulled = chunkFloats.withUnsafeMutableBufferPointer { buf -> Int in
+                guard let base = buf.baseAddress else { return 0 }
+                return ringBuffer.readInterleaved(into: base, frameCount: toPull, padSilenceIfShort: false)
+            }
+            guard pulled > 0 else { break }
+            let byteCount = pulled * 2 * MemoryLayout<Float>.size
+            let ok = chunkFloats.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }
+                return writeRawChunk(base: base, byteCount: byteCount)
+            }
+            if !ok { return }
+            if !pendingBytes.isEmpty {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+    }
+
     private func pumpTick(process: Process?) {
         let stopped = lock.withLock { isStopped }
         guard !stopped else {
@@ -255,7 +341,6 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
             return
         }
 
-        // Open FIFO non-blocking once FFmpeg has opened the read side (avoids deadlock!)
         if fd < 0 {
             openAttempts += 1
             let openedFD = Darwin.open(fifoPath, O_WRONLY | O_NONBLOCK)
@@ -272,7 +357,6 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
             } else {
                 let err = errno
                 if err == ENXIO && openAttempts < 500 {
-                    // FFmpeg has not opened the read end yet; retry on next 20 ms tick
                     return
                 }
                 teardownOnAudioQueue()
@@ -280,14 +364,14 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
             }
         }
 
-        // Flush any frame-alignment remainder from a prior EAGAIN partial write first
+        // Flush any pending bytes from a prior EAGAIN (including zero-byte EAGAIN!) BEFORE reading new PCM.
         if !pendingBytes.isEmpty {
-            let writeOK = writeAllOrQueueTail(pendingBytes)
+            let copy = pendingBytes
+            let writeOK = writeAllOrQueueTail(copy)
             if !writeOK {
                 return
             }
             if !pendingBytes.isEmpty {
-                // Still backpressured; wait until next tick without growing backlog
                 return
             }
         }
@@ -295,7 +379,7 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
         // Pull 960 stereo frames (7680 bytes) from the ring buffer, zero-padded with silence when empty
         chunkFloats.withUnsafeMutableBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
-            _ = ringBuffer.readInterleaved(into: base, frameCount: Self.chunkStereoFrames)
+            _ = ringBuffer.readInterleaved(into: base, frameCount: Self.chunkStereoFrames, padSilenceIfShort: true)
         }
 
         let writeOK = chunkFloats.withUnsafeBytes { rawBuf -> Bool in
@@ -324,15 +408,15 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
             } else if written == -1 && errno == EINTR {
                 continue
             } else if written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if totalWritten > 0 {
-                    // Preserve exact unwritten tail to keep 8-byte f32le stereo frame alignment intact
-                    let remainingCount = byteCount - totalWritten
-                    let tailPtr = base.advanced(by: totalWritten).assumingMemoryBound(to: UInt8.self)
-                    pendingBytes = Array(UnsafeBufferPointer(start: tailPtr, count: remainingCount))
-                }
+                // FIX-04: Retain unwritten bytes EVEN when totalWritten == 0 so EAGAIN never silently drops PCM!
+                let remaining = RTMPMultiStreamer.retainUnwrittenBytes(
+                    from: base,
+                    byteCount: byteCount,
+                    totalWritten: totalWritten
+                )
+                pendingBytes = remaining
                 return true
             } else {
-                // EPIPE or closed reader: stop pumping cleanly
                 teardownOnAudioQueue()
                 return false
             }
@@ -377,11 +461,627 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
     }
 }
 
+// MARK: - Encoded H.264 Packet (Shared Across All Destination Workers)
+
+private struct EncodedFLVVideoPacket: Sendable {
+    let timestampMs: UInt32
+    let isKeyframe: Bool
+    let avcBody: Data // 5-byte AVC header + AVCC NALU payload (re-timestamped per worker!)
+    let sequenceHeaderTag: Data?
+}
+
+// MARK: - Per-Destination Isolated RTMP Muxer Worker (FIX-05)
+
+/// Runs one lightweight `-c:v copy` FFmpeg muxer process for a single RTMP destination,
+/// with its own bounded video queue, its own stereo PCM ring buffer + FIFO, independent reconnect
+/// state machine, and accurate output-verified delivery status (`.connecting` → `.sending` / `.retrying` / `.failed`).
+private final class RTMPDestinationWorker: @unchecked Sendable {
+    static let maxQueuedVideoPackets: Int = 90 // ~1.5–3s bounded queue so a stalled receiver never blocks others
+
+    let destination: RTMPDestination
+    private let ffmpegPath: String
+    private let resolution: OutputResolution
+    private let fps: Int
+    private let usePreEncodedH264: Bool
+    private let requestKeyframe: () -> Void
+    private let onStatusChanged: (StreamDestinationStatus) -> Void
+    private let onLiveAudioChanged: () -> Void
+    private let onFrameDropped: () -> Void
+
+    private let lock = NSLock()
+    private let writerQueue: DispatchQueue
+    private let audioQueue: DispatchQueue
+    private let statsQueue: DispatchQueue
+    private let reconnectQueue: DispatchQueue
+
+    let audioRingBuffer = InterleavedStereoPCMRingBuffer(capacityFrames: 96_000)
+    private var audioFIFOSession: RTMPAudioFIFOSession?
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var stderrPipe: Pipe?
+    private var stderrLineBuffer: String = ""
+
+    private var status: StreamDestinationStatus
+    private var workerGeneration: UInt64 = 0
+    private var isStoppedByUser: Bool = false
+    private var isStopping: Bool = false
+    private var isLiveAudio: Bool = false
+    private var hasSentHeader: Bool = false
+    private var baseTimestampMs: UInt32? = nil
+    private var lastSentTimestampMs: UInt32 = 0
+    private var queuedVideoCount: Int = 0
+    private var isWritingRawFrame: Bool = false
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var healthResetWorkItem: DispatchWorkItem?
+    private var connectedAtDate: Date?
+
+    init(
+        destination: RTMPDestination,
+        ffmpegPath: String,
+        resolution: OutputResolution,
+        fps: Int,
+        usePreEncodedH264: Bool,
+        requestKeyframe: @escaping () -> Void,
+        onStatusChanged: @escaping (StreamDestinationStatus) -> Void,
+        onLiveAudioChanged: @escaping () -> Void,
+        onFrameDropped: @escaping () -> Void = {}
+    ) {
+        self.destination = destination
+        self.ffmpegPath = ffmpegPath
+        self.resolution = resolution
+        self.fps = fps
+        self.usePreEncodedH264 = usePreEncodedH264
+        self.requestKeyframe = requestKeyframe
+        self.onStatusChanged = onStatusChanged
+        self.onLiveAudioChanged = onLiveAudioChanged
+        self.onFrameDropped = onFrameDropped
+        self.writerQueue = DispatchQueue(label: "com.prismcam.rtmp.worker.\(destination.id.uuidString).video", qos: .userInitiated)
+        self.audioQueue = DispatchQueue(label: "com.prismcam.rtmp.worker.\(destination.id.uuidString).audio", qos: .userInitiated)
+        self.statsQueue = DispatchQueue(label: "com.prismcam.rtmp.worker.\(destination.id.uuidString).stats", qos: .utility)
+        self.reconnectQueue = DispatchQueue(label: "com.prismcam.rtmp.worker.\(destination.id.uuidString).reconnect", qos: .utility)
+        self.status = StreamDestinationStatus(
+            destinationID: destination.id,
+            isLive: false,
+            phase: .connecting,
+            bitrateKbps: 0,
+            uptimeSeconds: 0,
+            lastError: nil,
+            reconnectAttempt: 0,
+            maxReconnectAttempts: RTMPMultiStreamer.maxReconnectAttempts
+        )
+    }
+
+    var currentStatus: StreamDestinationStatus {
+        lock.withLock {
+            var snap = status
+            snap.droppedAudioFrames = audioRingBuffer.overwrittenFrameCount
+            if snap.phase == .sending, let start = connectedAtDate {
+                snap.uptimeSeconds = max(snap.uptimeSeconds, max(0, Date().timeIntervalSince(start)))
+            }
+            return snap
+        }
+    }
+
+    var isAudioActive: Bool {
+        lock.withLock { isLiveAudio && status.phase != .failed && !isStoppedByUser }
+    }
+
+    func start(resetRetries: Bool = true) throws {
+        lock.withLock {
+            workerGeneration &+= 1
+            isStoppedByUser = false
+            isStopping = false
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            healthResetWorkItem?.cancel()
+            healthResetWorkItem = nil
+            if resetRetries {
+                status.reconnectAttempt = 0
+                audioRingBuffer.clear(resetCounters: true)
+            }
+            status.isLive = false
+            status.phase = .connecting
+            status.bitrateKbps = 0
+            status.uptimeSeconds = 0
+            status.lastError = nil
+            connectedAtDate = nil
+        }
+        notifyStatus()
+        try launchProcess()
+    }
+
+    /// Serializes old FFmpeg teardown BEFORE launching the replacement process so two FFmpeg
+    /// instances can never connect concurrently to the same RTMP ingest key (`FIX-05`).
+    func restartManually() {
+        let gen: UInt64 = lock.withLock {
+            workerGeneration &+= 1
+            isStoppedByUser = false
+            isStopping = true
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            healthResetWorkItem?.cancel()
+            healthResetWorkItem = nil
+            status.isLive = false
+            status.phase = .connecting
+            status.bitrateKbps = 0
+            status.uptimeSeconds = 0
+            status.lastError = nil
+            status.reconnectAttempt = 0
+            connectedAtDate = nil
+            return workerGeneration
+        }
+        notifyStatus()
+
+        stopProcessOnly(gracefulDrain: false, generation: gen) { [weak self] in
+            guard let self else { return }
+            let stillCurrent = self.lock.withLock {
+                guard !self.isStoppedByUser && self.workerGeneration == gen else { return false }
+                self.isStopping = false
+                self.audioRingBuffer.clear(resetCounters: true)
+                return true
+            }
+            guard stillCurrent else { return }
+            do {
+                try self.launchProcess()
+                self.requestKeyframe()
+            } catch {
+                self.lock.withLock {
+                    guard self.workerGeneration == gen else { return }
+                    self.status.isLive = false
+                    self.status.phase = .failed
+                    self.status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
+                }
+                self.notifyStatus()
+            }
+        }
+    }
+
+    func enqueueEncodedVideo(_ packet: EncodedFLVVideoPacket, fallbackSequenceHeader: Data?) {
+        let (shouldQueue, didDrop): (Bool, Bool) = lock.withLock {
+            guard !isStoppedByUser, !isStopping, process != nil else { return (false, false) }
+            if queuedVideoCount >= Self.maxQueuedVideoPackets {
+                // This destination is severely backpressured/stalled — drop cleanly rather than blocking encoder!
+                return (false, true)
+            }
+            queuedVideoCount += 1
+            return (true, false)
+        }
+        if didDrop {
+            onFrameDropped()
+        }
+        guard shouldQueue else { return }
+
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.withLock {
+                    self.queuedVideoCount = max(0, self.queuedVideoCount - 1)
+                }
+            }
+
+            let writeCtx: (handle: FileHandle, needHeader: Bool, baseMs: UInt32?)? = self.lock.withLock {
+                guard !self.isStoppedByUser, !self.isStopping,
+                      let handle = self.stdinPipe?.fileHandleForWriting else {
+                    return nil
+                }
+                if !self.hasSentHeader {
+                    // Always start/reconnect a destination cleanly on an IDR keyframe!
+                    guard packet.isKeyframe else { return nil }
+                    self.hasSentHeader = true
+                    self.baseTimestampMs = packet.timestampMs
+                    self.lastSentTimestampMs = 0
+                    // Re-align audio buffer to this exact keyframe start so video & audio share t=0
+                    self.audioRingBuffer.clear(resetCounters: false)
+                    return (handle, true, packet.timestampMs)
+                }
+                return (handle, false, self.baseTimestampMs)
+            }
+            guard let ctx = writeCtx else { return }
+
+            let relMs: UInt32 = self.lock.withLock {
+                let raw = packet.timestampMs >= (ctx.baseMs ?? 0) ? (packet.timestampMs - (ctx.baseMs ?? 0)) : 0
+                let monotonic = ctx.needHeader ? 0 : max(raw, self.lastSentTimestampMs &+ 1)
+                self.lastSentTimestampMs = monotonic
+                return monotonic
+            }
+
+            let tag = RTMPMultiStreamer.wrapFLVTag(tagType: 0x09, timestampMs: relMs, payload: packet.avcBody)
+            do {
+                var totalBytes = 0
+                if ctx.needHeader {
+                    var preamble = RTMPMultiStreamer.makeFLVHeader()
+                    if let seq = packet.sequenceHeaderTag ?? fallbackSequenceHeader {
+                        preamble.append(seq)
+                    }
+                    try ctx.handle.write(contentsOf: preamble)
+                    totalBytes += preamble.count
+                }
+                try ctx.handle.write(contentsOf: tag)
+                totalBytes += tag.count
+                self.lock.withLock {
+                    self.status.bytesSent += Int64(totalBytes)
+                }
+            } catch {
+                self.handlePipeWriteFailure(error)
+            }
+        }
+    }
+
+    func enqueueRawBGRA(_ data: Data) {
+        let (shouldQueue, didDrop): (Bool, Bool) = lock.withLock {
+            guard !isStoppedByUser, !isStopping, process != nil else { return (false, false) }
+            if isWritingRawFrame { return (false, true) }
+            isWritingRawFrame = true
+            return (true, false)
+        }
+        if didDrop {
+            onFrameDropped()
+        }
+        guard shouldQueue else { return }
+
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.withLock { self.isWritingRawFrame = false }
+            }
+            let handle: FileHandle? = self.lock.withLock {
+                guard !self.isStoppedByUser, !self.isStopping else { return nil }
+                return self.stdinPipe?.fileHandleForWriting
+            }
+            guard let handle else { return }
+            do {
+                try handle.write(contentsOf: data)
+                self.lock.withLock { self.status.bytesSent += Int64(data.count) }
+            } catch {
+                self.handlePipeWriteFailure(error)
+            }
+        }
+    }
+
+    func stopGracefully(completion: (() -> Void)? = nil) {
+        let gen: UInt64 = lock.withLock {
+            workerGeneration &+= 1
+            isStoppedByUser = true
+            isStopping = true
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            healthResetWorkItem?.cancel()
+            healthResetWorkItem = nil
+            status.isLive = false
+            status.phase = .idle
+            isLiveAudio = false
+            return workerGeneration
+        }
+        notifyStatus()
+        onLiveAudioChanged()
+        stopProcessOnly(gracefulDrain: true, generation: gen, completion: completion)
+    }
+
+    private func launchProcess() throws {
+        let candidateFIFOPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prismcam_rtmp_audio_\(destination.id.uuidString)_\(UUID().uuidString).fifo").path
+        Darwin.unlink(candidateFIFOPath)
+        let fifoCreated = Darwin.mkfifo(candidateFIFOPath, 0o600) == 0
+        let activeFIFOPath: String? = fifoCreated ? candidateFIFOPath : nil
+
+        let arguments = RTMPMultiStreamer.buildFFmpegArguments(
+            width: resolution.width,
+            height: resolution.height,
+            fps: fps,
+            destinations: [destination],
+            audioInputPath: activeFIFOPath,
+            usePreEncodedH264: usePreEncodedH264
+        )
+        guard !arguments.isEmpty else {
+            if let path = activeFIFOPath { Darwin.unlink(path) }
+            throw RTMPStreamerError.invalidDestinationURL(destination.name)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+        proc.arguments = arguments
+
+        let inPipe = Pipe()
+        let errPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardError = errPipe
+        proc.standardOutput = outPipe
+
+        audioRingBuffer.clear(resetCounters: false)
+        let fifoSession: RTMPAudioFIFOSession? = activeFIFOPath.map { path in
+            RTMPAudioFIFOSession(
+                fifoPath: path,
+                audioQueue: audioQueue,
+                ringBuffer: audioRingBuffer,
+                onLiveStateChanged: { [weak self] active in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self.isLiveAudio = active && !self.isStoppedByUser
+                    }
+                    self.onLiveAudioChanged()
+                }
+            )
+        }
+
+        lock.withLock {
+            self.process = proc
+            self.stdinPipe = inPipe
+            self.stderrPipe = errPipe
+            self.stderrLineBuffer = ""
+            self.audioFIFOSession = fifoSession
+            self.hasSentHeader = false
+            self.baseTimestampMs = nil
+            self.lastSentTimestampMs = 0
+            self.queuedVideoCount = 0
+            self.isWritingRawFrame = false
+        }
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let self, let chunk = String(data: data, encoding: .utf8) else { return }
+            self.statsQueue.async { [weak self] in
+                self?.consumeStderrChunk(chunk)
+            }
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            if handle.availableData.isEmpty {
+                handle.readabilityHandler = nil
+            }
+        }
+
+        proc.terminationHandler = { [weak self] terminatedProc in
+            guard let self else { return }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            self.handleProcessTerminated(terminatedProc)
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            lock.withLock {
+                self.process = nil
+                self.stdinPipe = nil
+                self.stderrPipe = nil
+                self.audioFIFOSession = nil
+                self.status.isLive = false
+                self.status.phase = .failed
+                self.status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
+            }
+            fifoSession?.stopAndCleanup()
+            notifyStatus()
+            throw RTMPStreamerError.failedToLaunchFFmpeg(error.localizedDescription)
+        }
+
+        fifoSession?.start(process: proc)
+        requestKeyframe()
+    }
+
+    private func handlePipeWriteFailure(_ error: Error) {
+        let shouldTerminate: Process? = lock.withLock {
+            guard !isStoppedByUser, !isStopping else { return nil }
+            status.lastError = StudioProject.redactCredentialsInLogLine("Pipe write error: \(error.localizedDescription)")
+            status.isLive = false
+            return process
+        }
+        notifyStatus()
+        if let proc = shouldTerminate, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func handleProcessTerminated(_ terminatedProc: Process) {
+        let exitCode = terminatedProc.terminationStatus
+        var nextRetry: (DispatchWorkItem, TimeInterval)?
+        let fifoToClose: RTMPAudioFIFOSession? = lock.withLock {
+            guard self.process === terminatedProc else { return nil }
+            self.process = nil
+            self.stdinPipe = nil
+            self.stderrPipe = nil
+            self.isLiveAudio = false
+            self.healthResetWorkItem?.cancel()
+            self.healthResetWorkItem = nil
+            let fifo = self.audioFIFOSession
+            self.audioFIFOSession = nil
+
+            if isStoppedByUser || isStopping {
+                status.isLive = false
+                status.phase = .idle
+                return fifo
+            }
+
+            if status.reconnectAttempt < RTMPMultiStreamer.maxReconnectAttempts {
+                status.reconnectAttempt += 1
+                let attempt = status.reconnectAttempt
+                let delay = RTMPMultiStreamer.reconnectBackoffSeconds(attempt: attempt)
+                status.isLive = false
+                status.phase = .retrying
+                status.bitrateKbps = 0
+                status.lastError = "Disconnected (exit \(exitCode)) — retrying (\(attempt)/\(RTMPMultiStreamer.maxReconnectAttempts)) in \(Int(delay))s"
+                reconnectWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.attemptReconnect()
+                }
+                reconnectWorkItem = item
+                nextRetry = (item, delay)
+            } else {
+                status.isLive = false
+                status.phase = .failed
+                status.bitrateKbps = 0
+                status.lastError = "Failed after \(RTMPMultiStreamer.maxReconnectAttempts) reconnect attempts (exit \(exitCode))."
+            }
+            return fifo
+        }
+
+        fifoToClose?.stopAndCleanup()
+        notifyStatus()
+        onLiveAudioChanged()
+
+        if let (item, delay) = nextRetry {
+            reconnectQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func attemptReconnect() {
+        let shouldProceed: Bool = lock.withLock {
+            guard !isStoppedByUser, !isStopping else { return false }
+            reconnectWorkItem = nil
+            status.phase = .connecting
+            status.isLive = false
+            return true
+        }
+        guard shouldProceed else { return }
+        notifyStatus()
+
+        do {
+            try launchProcess()
+            // Reset retry counter only after staying in `.sending` for 30 continuous seconds
+            let resetItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.withLock {
+                    if !self.isStoppedByUser && self.status.phase == .sending {
+                        self.status.reconnectAttempt = 0
+                    }
+                }
+                self.notifyStatus()
+            }
+            lock.withLock {
+                healthResetWorkItem?.cancel()
+                healthResetWorkItem = resetItem
+            }
+            reconnectQueue.asyncAfter(deadline: .now() + 30.0, execute: resetItem)
+        } catch {
+            var nextRetry: (DispatchWorkItem, TimeInterval)?
+            lock.withLock {
+                guard !isStoppedByUser, !isStopping else { return }
+                if status.reconnectAttempt < RTMPMultiStreamer.maxReconnectAttempts {
+                    status.reconnectAttempt += 1
+                    let attempt = status.reconnectAttempt
+                    let delay = RTMPMultiStreamer.reconnectBackoffSeconds(attempt: attempt)
+                    status.phase = .retrying
+                    status.isLive = false
+                    status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
+                    let item = DispatchWorkItem { [weak self] in self?.attemptReconnect() }
+                    reconnectWorkItem = item
+                    nextRetry = (item, delay)
+                } else {
+                    status.phase = .failed
+                    status.isLive = false
+                    status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
+                }
+            }
+            notifyStatus()
+            if let (item, delay) = nextRetry {
+                reconnectQueue.asyncAfter(deadline: .now() + delay, execute: item)
+            }
+        }
+    }
+
+    private func stopProcessOnly(gracefulDrain: Bool, generation: UInt64, completion: (() -> Void)? = nil) {
+        let snap: (proc: Process?, inPipe: Pipe?, errPipe: Pipe?, fifo: RTMPAudioFIFOSession?) = lock.withLock {
+            let result = (process, stdinPipe, stderrPipe, audioFIFOSession)
+            audioFIFOSession = nil
+            return result
+        }
+        snap.errPipe?.fileHandleForReading.readabilityHandler = nil
+
+        let closeAndWaitVideoPipe = {
+            self.writerQueue.async {
+                try? snap.inPipe?.fileHandleForWriting.close()
+                if let proc = snap.proc, proc.isRunning {
+                    let deadline = Date().addingTimeInterval(gracefulDrain ? 0.90 : 0.25)
+                    while proc.isRunning && Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.02)
+                    }
+                    if proc.isRunning {
+                        proc.terminate()
+                        let termDeadline = Date().addingTimeInterval(0.25)
+                        while proc.isRunning && Date() < termDeadline {
+                            Thread.sleep(forTimeInterval: 0.02)
+                        }
+                    }
+                }
+                self.lock.withLock {
+                    if self.process === snap.proc {
+                        self.process = nil
+                        self.stdinPipe = nil
+                        self.stderrPipe = nil
+                    }
+                    // Only clear isStopping if no newer restart/start generation superseded this teardown.
+                    if self.workerGeneration == generation {
+                        self.isStopping = false
+                    }
+                }
+                completion?()
+            }
+        }
+
+        if gracefulDrain, let fifo = snap.fifo {
+            // Drain queued PCM to FFmpeg before closing video EOF so the final audio tail is muxed cleanly (FIX-04).
+            fifo.drainAndStop(maxWaitSeconds: 0.75) {
+                closeAndWaitVideoPipe()
+            }
+        } else {
+            snap.fifo?.stopAndCleanup()
+            closeAndWaitVideoPipe()
+        }
+    }
+
+    private func consumeStderrChunk(_ chunk: String) {
+        let normalized = chunk.replacingOccurrences(of: "\r", with: "\n")
+        stderrLineBuffer.append(normalized)
+        var lines = stderrLineBuffer.components(separatedBy: "\n")
+        if !stderrLineBuffer.hasSuffix("\n") {
+            stderrLineBuffer = lines.popLast() ?? ""
+        } else {
+            stderrLineBuffer = ""
+        }
+
+        var didChange = false
+        for line in lines where !line.isEmpty {
+            let parsed = RTMPMultiStreamer.parseFFmpegStatsLine(line)
+            if parsed.bitrateKbps == nil && parsed.uptimeSeconds == nil && parsed.errorMessage == nil {
+                continue
+            }
+            lock.withLock {
+                guard !isStoppedByUser, !isStopping else { return }
+                let updated = RTMPMultiStreamer.applyParsedStats(
+                    to: status,
+                    bitrateKbps: parsed.bitrateKbps,
+                    uptimeSeconds: parsed.uptimeSeconds,
+                    errorMessage: parsed.errorMessage
+                )
+                if updated != status {
+                    if updated.phase == .sending && connectedAtDate == nil {
+                        connectedAtDate = Date()
+                    }
+                    status = updated
+                    didChange = true
+                }
+            }
+        }
+        if didChange {
+            notifyStatus()
+        }
+    }
+
+    private func notifyStatus() {
+        onStatusChanged(currentStatus)
+    }
+}
+
 // MARK: - RTMP Multi-Destination Streamer
 
-/// Hardware-accelerated Apple Silicon (`h264_videotoolbox`) simultaneous multi-destination RTMP/RTMPS streamer.
-/// Uses FFmpeg's native `-f flv` output for single destinations and `-f tee` muxer (with `onfail=ignore`)
-/// for simultaneous streaming to unlimited destinations (YouTube, Twitch, Facebook, Kick, LinkedIn, Custom).
+/// Hardware-accelerated Apple Silicon (`VTCompressionSession` H.264) simultaneous multi-destination
+/// RTMP/RTMPS streamer with per-destination isolated `-c:v copy` muxer workers (FIX-04 & FIX-05).
 public final class RTMPMultiStreamer: @unchecked Sendable {
 
     /// Standard Homebrew Apple Silicon and fallback search paths for FFmpeg.
@@ -401,16 +1101,32 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
     /// Custom FFmpeg executable path override (defaults to locating `/opt/homebrew/bin/ffmpeg`).
     public var ffmpegExecutablePath: String?
 
-    /// Whether an FFmpeg streaming process is currently active.
+    /// Whether an RTMP streaming session is currently active.
     public var isStreaming: Bool {
         stateLock.withLock { _isStreaming }
     }
 
-    /// Number of currently live RTMP destinations.
+    /// Number of RTMP destinations actually verified as `.sending` (FIX-05: never counts connecting/failed outputs!).
     public var activeStreamCount: Int {
         stateLock.withLock {
-            destinationStatuses.values.filter(\.isLive).count
+            destinationStatuses.values.filter { $0.phase == .sending }.count
         }
+    }
+
+    /// Total number of enabled RTMP destinations in the active session.
+    public var enabledDestinationCount: Int {
+        stateLock.withLock { activeDestinations.count }
+    }
+
+    /// Effective shared video bitrate (kbps) used by the single hardware encoder across all destinations.
+    public var effectiveSharedVideoBitrateKbps: Int {
+        stateLock.withLock { _effectiveSharedVideoBitrateKbps }
+    }
+
+    /// Total PCM audio frames overwritten across destination ring buffers since stream start (0 = zero audio loss).
+    public var totalOverwrittenAudioFrames: Int64 {
+        let workerList = stateLock.withLock { Array(workers.values) }
+        return workerList.reduce(0) { $0 + $1.audioRingBuffer.overwrittenFrameCount }
     }
 
     /// Number of video frames dropped due to pipe backpressure since stream start.
@@ -418,14 +1134,14 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         stateLock.withLock { _droppedFrameCount }
     }
 
-    /// Whether live mixed stereo 48 kHz PCM audio is actively streaming into FFmpeg via the named FIFO.
+    /// Whether live mixed stereo 48 kHz PCM audio is actively streaming into at least one FFmpeg worker.
     public var isLiveAudioActive: Bool {
         stateLock.withLock { _isLiveAudioActive }
     }
 
     // MARK: - Private State
 
-    /// Maximum number of automatic reconnect attempts after an unexpected FFmpeg disconnect.
+    /// Maximum number of automatic reconnect attempts per destination after an unexpected disconnect.
     public static let maxReconnectAttempts: Int = 5
 
     /// Exponential backoff schedule (in seconds) for RTMP auto-reconnect attempts `1...5`.
@@ -442,44 +1158,26 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let converterLock = NSLock()
-    private let writerQueue = DispatchQueue(label: "com.prismcam.rtmp.writer", qos: .userInitiated)
-    private let audioQueue = DispatchQueue(label: "com.prismcam.rtmp.audio", qos: .userInitiated)
-    private let statsQueue = DispatchQueue(label: "com.prismcam.rtmp.stats", qos: .utility)
-    private let reconnectQueue = DispatchQueue(label: "com.prismcam.rtmp.reconnect", qos: .utility)
 
     private var _isStreaming: Bool = false
     private var _isStopping: Bool = false
-    private var _isWritingFrame: Bool = false
     private var _isLiveAudioActive: Bool = false
     private var _droppedFrameCount: Int64 = 0
-    private var userRequestedStop: Bool = false
-    private var reconnectAttemptCount: Int = 0
-    private var reconnectWorkItem: DispatchWorkItem?
-    private var healthResetWorkItem: DispatchWorkItem?
-    private var lastStreamDestinations: [RTMPDestination] = []
-    private var lastStreamResolution: OutputResolution?
-    private var lastStreamFPS: Int = 30
-    private var streamStartDate: Date?
+    private var _effectiveSharedVideoBitrateKbps: Int = 6000
     private var targetWidth: Int = 0
     private var targetHeight: Int = 0
     private var activeDestinations: [RTMPDestination] = []
     private var destinationStatuses: [UUID: StreamDestinationStatus] = [:]
+    private var workers: [UUID: RTMPDestinationWorker] = [:]
 
-    private var process: Process?
-    private var stdinPipe: Pipe?
-    private var stderrPipe: Pipe?
-    private var stderrLineBuffer: String = ""
-    private var packedFrameBuffer: [UInt8] = []
-
-    private let audioRingBuffer = InterleavedStereoPCMRingBuffer(capacityFrames: 48_000)
-    private var audioFIFOSession: RTMPAudioFIFOSession?
     private var compressionSession: VTCompressionSession?
     private var isUsingPreEncodedH264: Bool = false
-    private var vtFrameIndex: Int64 = 0
     private var vtFPS: Int = 30
     private var vtFirstFrameHostTime: CFTimeInterval = 0
     private var vtLastFLVTimestampMs: UInt32 = 0
-    private var hasSentFLVHeader: Bool = false
+    private var forceNextKeyframe: Bool = false
+    private var latestSequenceHeaderTag: Data?
+    private var packedFrameBuffer: [UInt8] = []
     private var cachedAudioConverter: AVAudioConverter?
     private var cachedAudioConverterSourceFormat: AVAudioFormat?
 
@@ -493,15 +1191,56 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         stopStreaming()
     }
 
-    // MARK: - Pure, Unit-Testable FFmpeg Argument Builder
+    // MARK: - Pure, Unit-Testable Helpers
 
-    /// Builds hardware-accelerated Apple Silicon (`h264_videotoolbox`) FFmpeg CLI arguments
-    /// for 1 destination (`-f flv`) or 2+ simultaneous destinations (`-f tee` with `onfail=ignore`).
-    /// When `audioInputPath` is provided, ingests live interleaved stereo 48 kHz `f32le` PCM from that FIFO;
-    /// otherwise falls back to a compliant silent stereo `anullsrc` stream.
-    /// When `usePreEncodedH264` is `true`, FFmpeg ingests an Annex-B H.264 bitstream pre-encoded
-    /// in-process on Apple Silicon's hardware Media Engine (`VTCompressionSession`) and stream-copies
-    /// with `-c:v copy` (330x less pipe bandwidth than raw BGRA).
+    /// Preserves all unwritten bytes on `EAGAIN` — including when `totalWritten == 0` (FIX-04).
+    public static func retainUnwrittenBytes(
+        from base: UnsafeRawPointer,
+        byteCount: Int,
+        totalWritten: Int
+    ) -> [UInt8] {
+        let clampedWritten = max(0, min(byteCount, totalWritten))
+        let remaining = byteCount - clampedWritten
+        guard remaining > 0 else { return [] }
+        let tailPtr = base.advanced(by: clampedWritten).assumingMemoryBound(to: UInt8.self)
+        return Array(UnsafeBufferPointer(start: tailPtr, count: remaining))
+    }
+
+    /// Updates a single destination's delivery status strictly from FFmpeg progress/error telemetry (FIX-05).
+    public static func applyParsedStats(
+        to current: StreamDestinationStatus,
+        bitrateKbps: Double?,
+        uptimeSeconds: Double?,
+        errorMessage: String?
+    ) -> StreamDestinationStatus {
+        var next = current
+        if let kbps = bitrateKbps {
+            next.bitrateKbps = kbps
+        }
+        if let uptime = uptimeSeconds {
+            next.uptimeSeconds = uptime
+        }
+        let hasVerifiedProgress = (bitrateKbps ?? 0) > 0 || (uptimeSeconds ?? 0) > 0
+        if hasVerifiedProgress {
+            next.phase = .sending
+            next.isLive = true
+            next.lastError = nil
+        }
+        if let err = errorMessage {
+            next.lastError = StudioProject.redactCredentialsInLogLine(err)
+            if !hasVerifiedProgress {
+                next.isLive = false
+                if next.phase == .sending {
+                    next.phase = .retrying
+                }
+            }
+        }
+        return next
+    }
+
+    /// Builds hardware-accelerated Apple Silicon (`h264_videotoolbox` or `-c:v copy`) FFmpeg CLI arguments.
+    /// Includes `-analyzeduration 100000 -probesize 32768` before the known FLV pipe (FIX-04) so audio
+    /// FIFO reading starts immediately without 4+ seconds of startup PCM overflow.
     public static func buildFFmpegArguments(
         width: Int,
         height: Int,
@@ -520,7 +1259,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         let safeFPS = max(1, min(120, fps))
         let gopSize = safeFPS * 2
 
-        // Use the highest requested video/audio bitrate among enabled destinations for the shared encode pass.
         let videoBitrateKbps = max(500, enabled.map(\.videoBitrateKbps).max() ?? 6000)
         let audioBitrateKbps = max(64, min(320, enabled.map(\.audioBitrateKbps).max() ?? 160))
 
@@ -531,14 +1269,16 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         ]
 
         if usePreEncodedH264 {
-            // In-process VideoToolbox AVCC H.264 muxed into lightweight FLV tags with exact ms PTS
+            // FIX-04: Known FLV H.264 pipe — keep startup analysis brief (100 ms / 32 KB) so FFmpeg
+            // opens and drains the audio FIFO immediately instead of overflowing 4+ seconds of PCM.
             args.append(contentsOf: [
+                "-analyzeduration", "100000",
+                "-probesize", "32768",
                 "-f", "flv",
                 "-i", "pipe:0"
             ])
         } else {
             args.append(contentsOf: [
-                // Raw BGRA video input piped from PrismCam render engine
                 "-f", "rawvideo",
                 "-pix_fmt", "bgra",
                 "-s", "\(safeWidth)x\(safeHeight)",
@@ -549,7 +1289,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
 
         if let audioPath = audioInputPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !audioPath.isEmpty {
-            // Live mixed stereo 48 kHz Float32 PCM audio piped from AudioMixerEngine via named FIFO
             args.append(contentsOf: [
                 "-thread_queue_size", "512",
                 "-f", "f32le",
@@ -558,7 +1297,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
                 "-i", audioPath
             ])
         } else {
-            // Compliant stereo 48 kHz silent audio fallback stream so RTMP platforms never reject video-only FLV
             args.append(contentsOf: [
                 "-f", "lavfi",
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"
@@ -568,7 +1306,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         if usePreEncodedH264 {
             args.append(contentsOf: [
                 "-c:v", "copy",
-                // AAC broadcast audio
                 "-c:a", "aac",
                 "-b:a", "\(audioBitrateKbps)k",
                 "-ar", "48000",
@@ -577,7 +1314,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             ])
         } else {
             args.append(contentsOf: [
-                // Apple Silicon hardware H.264 encoder (VideoToolbox)
                 "-c:v", "h264_videotoolbox",
                 "-realtime", "true",
                 "-allow_sw", "1",
@@ -587,12 +1323,10 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
                 "-maxrate", "\(videoBitrateKbps)k",
                 "-bufsize", "\(videoBitrateKbps * 2)k",
                 "-g", "\(gopSize)",
-                // AAC broadcast audio
                 "-c:a", "aac",
                 "-b:a", "\(audioBitrateKbps)k",
                 "-ar", "48000",
                 "-ac", "2",
-                // Terminate cleanly once stdin video pipe closes
                 "-shortest"
             ])
         }
@@ -633,7 +1367,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         var uptimeSeconds: Double?
         var errorMessage: String?
 
-        // Example: "frame=  180 fps= 30 q=-0.0 size= 2560KiB time=00:00:06.00 bitrate=3495.3kbits/s speed=1.00x"
         if let bitrateRange = trimmed.range(of: #"bitrate=\s*([0-9]+(?:\.[0-9]+)?)\s*kbits/s"#, options: .regularExpression) {
             let match = String(trimmed[bitrateRange])
             if let numRange = match.range(of: #"[0-9]+(?:\.[0-9]+)?"#, options: .regularExpression),
@@ -655,7 +1388,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             }
         }
 
-        // Detect FFmpeg RTMP/network/encoder error diagnostics
         let lower = trimmed.lowercased()
         let errorIndicators = [
             "connection refused",
@@ -724,7 +1456,8 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
 
     // MARK: - Streaming Control
 
-    /// Starts streaming simultaneously to all enabled `destinations` at `resolution` and `fps`.
+    /// Starts streaming simultaneously to all enabled `destinations` using one shared hardware H.264
+    /// `VTCompressionSession` feeding an isolated `-c:v copy` FFmpeg muxer worker per destination (FIX-05).
     public func startStreaming(
         destinations: [RTMPDestination],
         resolution: OutputResolution,
@@ -755,396 +1488,160 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             )
         }
 
-        stateLock.withLock {
-            self.reconnectWorkItem?.cancel()
-            self.reconnectWorkItem = nil
-            self.healthResetWorkItem?.cancel()
-            self.healthResetWorkItem = nil
-            self.userRequestedStop = false
-            self.reconnectAttemptCount = 0
-            self.lastStreamDestinations = destinations
-            self.lastStreamResolution = resolution
-            self.lastStreamFPS = fps
-        }
-
-        try launchFFmpegSession(
-            destinations: destinations,
-            resolution: resolution,
-            fps: fps,
-            ffmpegPath: ffmpegPath
-        )
-    }
-
-    private func launchFFmpegSession(
-        destinations: [RTMPDestination],
-        resolution: OutputResolution,
-        fps: Int,
-        ffmpegPath: String
-    ) throws {
-        let enabled = destinations.filter(\.enabled)
-        guard !enabled.isEmpty else {
-            throw RTMPStreamerError.noEnabledDestinations
-        }
-
-        // Create temporary named FIFO in per-user private temp directory for live stereo 48 kHz Float32 PCM audio piping
-        let candidateFIFOPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("prismcam_rtmp_audio_\(UUID().uuidString).fifo").path
-        Darwin.unlink(candidateFIFOPath)
-        let fifoCreated = Darwin.mkfifo(candidateFIFOPath, 0o600) == 0
-        let activeFIFOPath: String? = fifoCreated ? candidateFIFOPath : nil
-
-        // Prefer zero-copy in-process Apple Silicon VideoToolbox H.264 hardware encoder -> FFmpeg `-c:v copy`
-        // (eliminates 250 MB/s - 1 GB/s uncompressed BGRA pipe copies; falls back cleanly to raw pipe if unavailable).
-        let videoBitrateKbps = max(500, enabled.map(\.videoBitrateKbps).max() ?? 6000)
+        let clampedFPS = max(15, min(60, fps))
+        let sharedVideoBitrateKbps = max(500, enabled.map(\.videoBitrateKbps).max() ?? 6000)
         let vtSession = createHardwareH264Session(
             width: resolution.width,
             height: resolution.height,
-            fps: max(15, min(60, fps)),
-            bitrateKbps: videoBitrateKbps
+            fps: clampedFPS,
+            bitrateKbps: sharedVideoBitrateKbps
         )
         let usePreEncoded = (vtSession != nil)
 
-        let arguments = Self.buildFFmpegArguments(
-            width: resolution.width,
-            height: resolution.height,
-            fps: fps,
-            destinations: enabled,
-            audioInputPath: activeFIFOPath,
-            usePreEncodedH264: usePreEncoded
-        )
-        guard !arguments.isEmpty else {
-            if let vt = vtSession { VTCompressionSessionInvalidate(vt) }
-            if let path = activeFIFOPath { Darwin.unlink(path) }
-            throw RTMPStreamerError.noEnabledDestinations
+        var createdWorkers: [UUID: RTMPDestinationWorker] = [:]
+        var initialStatuses: [UUID: StreamDestinationStatus] = [:]
+        for dest in destinations where !dest.enabled {
+            initialStatuses[dest.id] = StreamDestinationStatus(
+                destinationID: dest.id,
+                isLive: false,
+                phase: .idle
+            )
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: ffmpegPath)
-        proc.arguments = arguments
-
-        let inPipe = Pipe()
-        let errPipe = Pipe()
-        let outPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardError = errPipe
-        proc.standardOutput = outPipe
-
-        audioRingBuffer.clear()
-        let fifoSession: RTMPAudioFIFOSession? = activeFIFOPath.map { path in
-            RTMPAudioFIFOSession(
-                fifoPath: path,
-                audioQueue: audioQueue,
-                ringBuffer: audioRingBuffer,
-                onLiveStateChanged: { [weak self] active in
+        for dest in enabled {
+            let worker = RTMPDestinationWorker(
+                destination: dest,
+                ffmpegPath: ffmpegPath,
+                resolution: resolution,
+                fps: clampedFPS,
+                usePreEncodedH264: usePreEncoded,
+                requestKeyframe: { [weak self] in
                     self?.stateLock.withLock {
-                        self?._isLiveAudioActive = active && (self?._isStreaming ?? false)
+                        self?.forceNextKeyframe = true
+                    }
+                },
+                onStatusChanged: { [weak self] updatedStatus in
+                    self?.stateLock.withLock {
+                        self?.destinationStatuses[updatedStatus.destinationID] = updatedStatus
+                    }
+                },
+                onLiveAudioChanged: { [weak self] in
+                    self?.refreshLiveAudioFlag()
+                },
+                onFrameDropped: { [weak self] in
+                    self?.stateLock.withLock {
+                        self?._droppedFrameCount += 1
                     }
                 }
             )
-        }
-
-        let startDate = Date()
-        var initialStatuses: [UUID: StreamDestinationStatus] = [:]
-        for dest in destinations {
-            initialStatuses[dest.id] = StreamDestinationStatus(
-                destinationID: dest.id,
-                isLive: dest.enabled,
-                bitrateKbps: 0,
-                uptimeSeconds: 0,
-                lastError: nil
-            )
+            createdWorkers[dest.id] = worker
+            initialStatuses[dest.id] = worker.currentStatus
         }
 
         stateLock.withLock {
-            self.process = proc
-            self.stdinPipe = inPipe
-            self.stderrPipe = errPipe
-            self.stderrLineBuffer = ""
             self.targetWidth = resolution.width
             self.targetHeight = resolution.height
             self.activeDestinations = enabled
             self.destinationStatuses = initialStatuses
-            self.streamStartDate = startDate
-            self._droppedFrameCount = 0
-            self._isWritingFrame = false
-            self._isStopping = false
-            self._isLiveAudioActive = false
-            self.audioFIFOSession = fifoSession
+            self.workers = createdWorkers
             self.compressionSession = vtSession
             self.isUsingPreEncodedH264 = usePreEncoded
-            self.vtFrameIndex = 0
-            self.vtFPS = max(15, min(60, fps))
+            self.vtFPS = clampedFPS
             self.vtFirstFrameHostTime = 0
             self.vtLastFLVTimestampMs = 0
-            self.hasSentFLVHeader = false
+            self.forceNextKeyframe = true
+            self.latestSequenceHeaderTag = nil
+            self._droppedFrameCount = 0
+            self._effectiveSharedVideoBitrateKbps = sharedVideoBitrateKbps
+            self._isStopping = false
+            self._isLiveAudioActive = false
             self._isStreaming = true
         }
 
-        // Parse FFmpeg stderr asynchronously for bitrate, uptime, and error reporting
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            guard let self, let chunk = String(data: data, encoding: .utf8) else { return }
-            self.statsQueue.async { [weak self] in
-                self?.consumeStderrChunk(chunk)
+        var startedAny = false
+        var firstError: Error?
+        for dest in enabled {
+            if let worker = createdWorkers[dest.id] {
+                do {
+                    try worker.start(resetRetries: true)
+                    startedAny = true
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
         }
 
-        // Discard stdout cleanly so it never fills OS pipe buffer
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            }
-        }
-
-        proc.terminationHandler = { [weak self] terminatedProcess in
-            guard let self else { return }
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            outPipe.fileHandleForReading.readabilityHandler = nil
-
-            let exitCode = terminatedProcess.terminationStatus
-            var workItemToSchedule: (item: DispatchWorkItem, delay: TimeInterval)?
-            var vtToInvalidate: VTCompressionSession?
-            let sessionToClose: RTMPAudioFIFOSession? = self.stateLock.withLock {
-                // Only mutate state if this termination corresponds to the currently tracked process
-                guard self.process === terminatedProcess || self.process == nil else {
-                    return nil
-                }
-                let wasUserStop = self._isStopping || self.userRequestedStop
-                self._isStopping = false
-                self._isWritingFrame = false
-                self._isLiveAudioActive = false
-                self.process = nil
-                self.stdinPipe = nil
-                self.stderrPipe = nil
-                let session = self.audioFIFOSession
-                self.audioFIFOSession = nil
-                vtToInvalidate = self.compressionSession
-                self.compressionSession = nil
-                self.isUsingPreEncodedH264 = false
-                self.healthResetWorkItem?.cancel()
-                self.healthResetWorkItem = nil
-
-                let canReconnect = !wasUserStop
-                    && exitCode != 0
-                    && self.reconnectAttemptCount < Self.maxReconnectAttempts
-                    && !self.lastStreamDestinations.isEmpty
-
-                if canReconnect {
-                    self.reconnectAttemptCount += 1
-                    let attempt = self.reconnectAttemptCount
-                    let delay = Self.reconnectBackoffSeconds(attempt: attempt)
-                    self._isStreaming = true
-
-                    for id in self.destinationStatuses.keys {
-                        self.destinationStatuses[id]?.isLive = false
-                        self.destinationStatuses[id]?.lastError =
-                            "Connection lost — reconnecting (\(attempt)/\(Self.maxReconnectAttempts)) in \(Int(delay))s..."
-                    }
-
-                    self.reconnectWorkItem?.cancel()
-                    let workItem = DispatchWorkItem { [weak self] in
-                        self?.attemptReconnect()
-                    }
-                    self.reconnectWorkItem = workItem
-                    workItemToSchedule = (workItem, delay)
-                } else {
-                    self._isStreaming = false
-                    for id in self.destinationStatuses.keys {
-                        self.destinationStatuses[id]?.isLive = false
-                        if !wasUserStop && exitCode != 0 {
-                            if self.reconnectAttemptCount >= Self.maxReconnectAttempts {
-                                self.destinationStatuses[id]?.lastError =
-                                    "FFmpeg stream exited with status \(exitCode) (reconnect limit reached)"
-                            } else if self.destinationStatuses[id]?.lastError == nil {
-                                self.destinationStatuses[id]?.lastError = "FFmpeg stream exited with status \(exitCode)"
-                            }
-                        }
-                    }
-                }
-                return session
-            }
-            if let vt = vtToInvalidate {
-                VTCompressionSessionInvalidate(vt)
-            }
-            sessionToClose?.stopAndCleanup()
-            if let scheduled = workItemToSchedule {
-                self.reconnectQueue.asyncAfter(deadline: .now() + scheduled.delay, execute: scheduled.item)
-            }
-        }
-
-        do {
-            try proc.run()
-        } catch {
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            let sessionToClose: RTMPAudioFIFOSession? = stateLock.withLock {
-                self._isStreaming = false
-                self._isLiveAudioActive = false
-                self.process = nil
-                self.stdinPipe = nil
-                self.stderrPipe = nil
-                let session = self.audioFIFOSession
-                self.audioFIFOSession = nil
-                for id in self.destinationStatuses.keys {
-                    self.destinationStatuses[id]?.isLive = false
-                    self.destinationStatuses[id]?.lastError = error.localizedDescription
-                }
-                return session
-            }
-            sessionToClose?.stopAndCleanup()
-            throw RTMPStreamerError.failedToLaunchFFmpeg(error.localizedDescription)
-        }
-
-        // Launch non-blocking FIFO writer & 20 ms PCM pump AFTER FFmpeg starts so open() never deadlocks
-        fifoSession?.start(process: proc)
-    }
-
-    private func attemptReconnect() {
-        let context: (destinations: [RTMPDestination], resolution: OutputResolution, fps: Int)? = stateLock.withLock {
-            guard !userRequestedStop,
-                  _isStreaming,
-                  !lastStreamDestinations.isEmpty,
-                  let res = lastStreamResolution else {
-                return nil
-            }
-            reconnectWorkItem = nil
-            return (lastStreamDestinations, res, lastStreamFPS)
-        }
-        guard let ctx = context,
-              let ffmpegPath = Self.locateFFmpeg(preferredPath: ffmpegExecutablePath) else {
-            stateLock.withLock {
-                _isStreaming = false
-                for id in destinationStatuses.keys {
-                    destinationStatuses[id]?.isLive = false
-                    if destinationStatuses[id]?.lastError == nil {
-                        destinationStatuses[id]?.lastError = "Unable to reconnect: FFmpeg unavailable."
-                    }
-                }
-            }
-            return
-        }
-
-        do {
-            try launchFFmpegSession(
-                destinations: ctx.destinations,
-                resolution: ctx.resolution,
-                fps: ctx.fps,
-                ffmpegPath: ffmpegPath
-            )
-
-            // If the reconnected stream stays healthy for >= 30s, reset the attempt counter.
-            let resetItem = DispatchWorkItem { [weak self] in
-                self?.stateLock.withLock {
-                    guard let self, self._isStreaming, !self.userRequestedStop, self.process != nil else { return }
-                    self.reconnectAttemptCount = 0
-                }
-            }
-            stateLock.withLock {
-                self.healthResetWorkItem?.cancel()
-                self.healthResetWorkItem = resetItem
-            }
-            reconnectQueue.asyncAfter(deadline: .now() + 30.0, execute: resetItem)
-        } catch {
-            var nextRetry: (item: DispatchWorkItem, delay: TimeInterval)?
-            stateLock.withLock {
-                guard !userRequestedStop else {
-                    _isStreaming = false
-                    return
-                }
-                if reconnectAttemptCount < Self.maxReconnectAttempts {
-                    reconnectAttemptCount += 1
-                    let attempt = reconnectAttemptCount
-                    let delay = Self.reconnectBackoffSeconds(attempt: attempt)
-                    for id in destinationStatuses.keys {
-                        destinationStatuses[id]?.isLive = false
-                        destinationStatuses[id]?.lastError =
-                            "Connection lost — reconnecting (\(attempt)/\(Self.maxReconnectAttempts)) in \(Int(delay))s..."
-                    }
-                    let workItem = DispatchWorkItem { [weak self] in
-                        self?.attemptReconnect()
-                    }
-                    reconnectWorkItem = workItem
-                    nextRetry = (workItem, delay)
-                } else {
-                    _isStreaming = false
-                    for id in destinationStatuses.keys {
-                        destinationStatuses[id]?.isLive = false
-                        destinationStatuses[id]?.lastError = error.localizedDescription
-                    }
-                }
-            }
-            if let nextRetry {
-                reconnectQueue.asyncAfter(deadline: .now() + nextRetry.delay, execute: nextRetry.item)
-            }
+        if !startedAny, let firstError {
+            stopStreaming()
+            throw firstError
         }
     }
 
-    /// Pushes a mixed stereo PCM audio buffer (typically 48 kHz Float32 from `AudioMixerEngine`)
-    /// into the thread-safe audio ring buffer feeding FFmpeg's live RTMP audio FIFO.
+    /// Manually restarts a single failed/retrying destination without interrupting other live destinations (FIX-05).
+    public func restartDestination(_ destinationID: UUID) {
+        let worker = stateLock.withLock { _isStreaming ? workers[destinationID] : nil }
+        worker?.restartManually()
+    }
+
+    /// Pushes mixed stereo PCM audio into every active destination worker's independent ring buffer.
     public func pushAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        let shouldAccept = stateLock.withLock { _isStreaming && !_isStopping && audioFIFOSession != nil }
-        guard shouldAccept, buffer.frameLength > 0 else { return }
+        let workerList: [RTMPDestinationWorker] = stateLock.withLock {
+            guard _isStreaming && !_isStopping else { return [] }
+            return Array(workers.values)
+        }
+        guard !workerList.isEmpty, buffer.frameLength > 0 else { return }
 
         let format = buffer.format
         let frameCount = Int(buffer.frameLength)
 
-        // Fast path: 48 kHz Float32 non-interleaved (matches AudioMixerEngine.processingFormat)
         if format.sampleRate == 48_000 && format.commonFormat == .pcmFormatFloat32 && !format.isInterleaved,
            let channelData = buffer.floatChannelData {
             if format.channelCount >= 2 {
-                audioRingBuffer.writePlanar(left: channelData[0], right: channelData[1], frameCount: frameCount)
+                for w in workerList {
+                    w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[1], frameCount: frameCount)
+                }
                 return
             } else if format.channelCount == 1 {
-                audioRingBuffer.writePlanar(left: channelData[0], right: channelData[0], frameCount: frameCount)
+                for w in workerList {
+                    w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[0], frameCount: frameCount)
+                }
                 return
             }
         }
 
-        // Fast path: 48 kHz Float32 interleaved stereo
         if format.sampleRate == 48_000 && format.commonFormat == .pcmFormatFloat32 &&
             format.isInterleaved && format.channelCount == 2 {
             let abl = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
             if let first = abl.first,
                let rawPtr = first.mData?.assumingMemoryBound(to: Float.self) {
-                audioRingBuffer.writeInterleaved(samples: rawPtr, frameCount: frameCount)
+                for w in workerList {
+                    w.audioRingBuffer.writeInterleaved(samples: rawPtr, frameCount: frameCount)
+                }
                 return
             }
         }
 
-        // Fallback conversion to 48 kHz stereo Float32 non-interleaved
         if let converted = convertTo48kStereoFloat(buffer),
            let channelData = converted.floatChannelData,
            converted.frameLength > 0 {
-            audioRingBuffer.writePlanar(
-                left: channelData[0],
-                right: channelData[1],
-                frameCount: Int(converted.frameLength)
-            )
+            let count = Int(converted.frameLength)
+            for w in workerList {
+                w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[1], frameCount: count)
+            }
         }
     }
 
-    /// Pushes a BGRA/NV12 `CVPixelBuffer` asynchronously to the stream pipeline.
-    /// Uses Apple Silicon's in-process `VTCompressionSession` hardware encoder when active (zero CPU pixel copy,
-    /// ~0.75 MB/s Annex-B H.264 pipe), falling back cleanly to packed BGRA if unavailable.
+    /// Pushes a BGRA/NV12 `CVPixelBuffer` once into Apple Silicon's hardware `VTCompressionSession`
+    /// and fans out the compressed H.264 FLV payload to every isolated destination worker.
     public func pushVideoFrame(_ pixelBuffer: CVPixelBuffer) {
-        let state: (width: Int, height: Int, vt: VTCompressionSession?, frameIdx: Int64, fps: Int)? = stateLock.withLock {
+        let state: (width: Int, height: Int, vt: VTCompressionSession?, fps: Int, forceIDR: Bool)? = stateLock.withLock {
             guard _isStreaming && !_isStopping else { return nil }
+            let forceIDR = forceNextKeyframe
+            forceNextKeyframe = false
             if let vt = compressionSession, isUsingPreEncodedH264 {
-                let idx = vtFrameIndex
-                vtFrameIndex &+= 1
-                return (targetWidth, targetHeight, vt, idx, vtFPS)
+                return (targetWidth, targetHeight, vt, vtFPS, forceIDR)
             }
-            if _isWritingFrame {
-                _droppedFrameCount += 1
-                return nil
-            }
-            _isWritingFrame = true
-            return (targetWidth, targetHeight, nil, 0, vtFPS)
+            return (targetWidth, targetHeight, nil, vtFPS, false)
         }
         guard let target = state else { return }
 
@@ -1163,166 +1660,115 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             }
             let pts = CMTime(value: Int64(elapsedMs), timescale: 1000)
             let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, target.fps)))
+            let frameProps: CFDictionary? = target.forceIDR
+                ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary)
+                : nil
             var flags: VTEncodeInfoFlags = []
             _ = VTCompressionSessionEncodeFrame(
                 vt,
                 imageBuffer: pixelBuffer,
                 presentationTimeStamp: pts,
                 duration: dur,
-                frameProperties: nil,
+                frameProperties: frameProps,
                 infoFlagsOut: &flags
             ) { [weak self] status, _, sampleBuffer in
                 guard status == noErr, let sb = sampleBuffer, let self else { return }
                 let tsMs = UInt32(max(0, Int(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) * 1000.0)))
                 let seqHeader = Self.makeFLVVideoSequenceHeader(from: sb)
-                guard let frameTag = Self.makeFLVVideoFrameTag(from: sb, timestampMs: tsMs) else { return }
-                self.writerQueue.async { [weak self] in
-                    guard let self else { return }
-                    let writeContext: (handle: FileHandle, needHeader: Bool)? = self.stateLock.withLock {
-                        guard self._isStreaming && !self._isStopping,
-                              let handle = self.stdinPipe?.fileHandleForWriting else { return nil }
-                        let need = !self.hasSentFLVHeader
-                        if need { self.hasSentFLVHeader = true }
-                        return (handle, need)
+                guard let (avcBody, isKeyframe) = Self.makeFLVVideoBody(from: sb) else { return }
+
+                let (workerList, cachedSeq): ([RTMPDestinationWorker], Data?) = self.stateLock.withLock {
+                    guard self._isStreaming && !self._isStopping else { return ([], nil) }
+                    if let seqHeader {
+                        self.latestSequenceHeaderTag = seqHeader
                     }
-                    guard let ctx = writeContext else { return }
-                    do {
-                        if ctx.needHeader {
-                            var preamble = Self.makeFLVHeader()
-                            if let seq = seqHeader {
-                                preamble.append(seq)
-                            }
-                            try ctx.handle.write(contentsOf: preamble)
-                        }
-                        try ctx.handle.write(contentsOf: frameTag)
-                    } catch {
-                        self.stateLock.withLock {
-                            if !self._isStopping {
-                                for id in self.destinationStatuses.keys where self.destinationStatuses[id]?.isLive == true {
-                                    self.destinationStatuses[id]?.lastError = "Pipe write error: \(error.localizedDescription)"
-                                }
-                            }
-                        }
-                    }
+                    return (Array(self.workers.values), self.latestSequenceHeaderTag)
+                }
+                let packet = EncodedFLVVideoPacket(
+                    timestampMs: tsMs,
+                    isKeyframe: isKeyframe,
+                    avcBody: avcBody,
+                    sequenceHeaderTag: seqHeader
+                )
+                for worker in workerList {
+                    worker.enqueueEncodedVideo(packet, fallbackSequenceHeader: cachedSeq)
                 }
             }
             return
         }
 
-        writerQueue.async { [weak self] in
-            guard let self else { return }
-            defer {
-                self.stateLock.withLock { self._isWritingFrame = false }
-            }
-
-            let pipeHandle: FileHandle? = self.stateLock.withLock {
-                guard self._isStreaming && !self._isStopping else { return nil }
-                return self.stdinPipe?.fileHandleForWriting
-            }
-            guard let writeHandle = pipeHandle else { return }
-
-            guard let frameData = self.extractPackedBGRAFrame(
-                from: pixelBuffer,
-                expectedWidth: target.width,
-                expectedHeight: target.height
-            ) else {
-                return
-            }
-
-            do {
-                try writeHandle.write(contentsOf: frameData)
-            } catch {
-                self.stateLock.withLock {
-                    if !self._isStopping {
-                        for id in self.destinationStatuses.keys where self.destinationStatuses[id]?.isLive == true {
-                            self.destinationStatuses[id]?.lastError = "Pipe write error: \(error.localizedDescription)"
-                        }
-                    }
-                }
-            }
+        // Software fallback when VideoToolbox hardware session unavailable
+        guard let frameData = extractPackedBGRAFrame(
+            from: pixelBuffer,
+            expectedWidth: target.width,
+            expectedHeight: target.height
+        ) else { return }
+        let workerList = stateLock.withLock { Array(workers.values) }
+        for worker in workerList {
+            worker.enqueueRawBGRA(frameData)
         }
     }
 
-    /// Gracefully closes the video pipe and live audio FIFO, unlinks the FIFO, and terminates FFmpeg cleanly.
+    /// Gracefully drains queued audio & video buffers and stops all RTMP destination workers cleanly.
     public func stopStreaming() {
-        let snapshot: (proc: Process?, inPipe: Pipe?, errPipe: Pipe?, audioSession: RTMPAudioFIFOSession?, vt: VTCompressionSession?) = stateLock.withLock {
-            userRequestedStop = true
-            reconnectWorkItem?.cancel()
-            reconnectWorkItem = nil
-            healthResetWorkItem?.cancel()
-            healthResetWorkItem = nil
-            reconnectAttemptCount = 0
-
-            guard _isStreaming || process != nil || audioFIFOSession != nil || compressionSession != nil else {
-                return (nil, nil, nil, nil, nil)
+        let snapshot: (workerList: [RTMPDestinationWorker], vt: VTCompressionSession?) = stateLock.withLock {
+            guard _isStreaming || !workers.isEmpty || compressionSession != nil else {
+                return ([], nil)
             }
             _isStopping = true
             _isStreaming = false
             _isLiveAudioActive = false
+            let list = Array(workers.values)
+            workers.removeAll()
             for id in destinationStatuses.keys {
                 destinationStatuses[id]?.isLive = false
+                destinationStatuses[id]?.phase = .idle
             }
-            let session = audioFIFOSession
-            audioFIFOSession = nil
             let vt = compressionSession
             compressionSession = nil
             isUsingPreEncodedH264 = false
-            return (process, stdinPipe, stderrPipe, session, vt)
+            latestSequenceHeaderTag = nil
+            return (list, vt)
         }
 
         if let vt = snapshot.vt {
             VTCompressionSessionCompleteFrames(vt, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(vt)
         }
-        snapshot.audioSession?.stopAndCleanup()
-        guard snapshot.proc != nil || snapshot.inPipe != nil else { return }
-
-        snapshot.errPipe?.fileHandleForReading.readabilityHandler = nil
-
-        // Close stdin on writerQueue so any in-flight write completes cleanly before EOF.
-        writerQueue.async { [weak self] in
-            try? snapshot.inPipe?.fileHandleForWriting.close()
-
-            if let proc = snapshot.proc, proc.isRunning {
-                // Allow FFmpeg brief window to flush RTMP trailer on EOF before sending SIGTERM.
-                let deadline = Date().addingTimeInterval(0.35)
-                while proc.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-                if proc.isRunning {
-                    proc.terminate()
-                }
-            }
-
-            self?.stateLock.withLock {
-                if self?.process === snapshot.proc {
-                    self?.process = nil
-                    self?.stdinPipe = nil
-                    self?.stderrPipe = nil
-                    self?._isStopping = false
-                    self?._isWritingFrame = false
-                    self?._isLiveAudioActive = false
-                }
+        let stopGroup = DispatchGroup()
+        for worker in snapshot.workerList {
+            stopGroup.enter()
+            worker.stopGracefully {
+                stopGroup.leave()
             }
         }
-    }
-
-    /// Returns a snapshot of per-destination streaming telemetry (live state, bitrate kbps, uptime, last error).
-    public func statuses() -> [UUID: StreamDestinationStatus] {
+        // Bounded wait so rapid Stop -> Start or app quit never launches overlapping FFmpeg connections
+        // against the same RTMP stream key while previous teardown is still closing pipes (FIX-05).
+        _ = stopGroup.wait(timeout: .now() + 1.5)
         stateLock.withLock {
-            var snapshot = destinationStatuses
-            if _isStreaming, let start = streamStartDate {
-                let wallUptime = max(0, Date().timeIntervalSince(start))
-                for (id, var status) in snapshot where status.isLive {
-                    status.uptimeSeconds = max(status.uptimeSeconds, wallUptime)
-                    snapshot[id] = status
-                }
-            }
-            return snapshot
+            _isStopping = false
         }
     }
 
-    // MARK: - Hardware VideoToolbox H.264 Annex-B Encoder (Zero-Copy IOSurface)
+    /// Returns a snapshot of per-destination streaming telemetry (`phase`, `isLive`, `bitrateKbps`, `uptimeSeconds`, `lastError`).
+    public func statuses() -> [UUID: StreamDestinationStatus] {
+        let (workerMap, fallbackMap) = stateLock.withLock { (workers, destinationStatuses) }
+        var snapshot = fallbackMap
+        for (id, worker) in workerMap {
+            snapshot[id] = worker.currentStatus
+        }
+        return snapshot
+    }
+
+    private func refreshLiveAudioFlag() {
+        let workerList = stateLock.withLock { Array(workers.values) }
+        let anyAudio = workerList.contains { $0.isAudioActive }
+        stateLock.withLock {
+            _isLiveAudioActive = anyAudio && _isStreaming
+        }
+    }
+
+    // MARK: - Hardware VideoToolbox H.264 Encoder (Zero-Copy IOSurface)
 
     private func createHardwareH264Session(width: Int, height: Int, fps: Int, bitrateKbps: Int) -> VTCompressionSession? {
         var sessionOpt: VTCompressionSession?
@@ -1360,8 +1806,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         return session
     }
 
-    /// Converts a length-prefixed AVCC H.264 `CMSampleBuffer` from `VTCompressionSession`
-    /// into an Annex-B (`00 00 00 01`) byte stream (prepending SPS/PPS before keyframes).
     public static func extractAnnexBH264Bytes(from sampleBuffer: CMSampleBuffer) -> Data? {
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
@@ -1430,12 +1874,10 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         return output.isEmpty ? nil : output
     }
 
-    /// 13-byte FLV v1 video-only container header + initial PreviousTagSize0 (0).
     public static func makeFLVHeader() -> Data {
         Data([0x46, 0x4C, 0x56, 0x01, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00])
     }
 
-    /// Builds an FLV AVC Sequence Header tag (avcC extradata) from a `VTCompressionSession` H.264 sample.
     public static func makeFLVVideoSequenceHeader(from sampleBuffer: CMSampleBuffer) -> Data? {
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let extAtoms = CMFormatDescriptionGetExtension(
@@ -1447,13 +1889,12 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             return nil
         }
         var body = Data(capacity: 5 + avcC.count)
-        body.append(contentsOf: [0x17, 0x00, 0x00, 0x00, 0x00]) // keyframe AVC seq header, cts=0
+        body.append(contentsOf: [0x17, 0x00, 0x00, 0x00, 0x00])
         body.append(avcC)
         return wrapFLVTag(tagType: 0x09, timestampMs: 0, payload: body)
     }
 
-    /// Wraps an AVCC H.264 `CMSampleBuffer` directly into a timestamped FLV video tag (zero Annex-B copy!).
-    public static func makeFLVVideoFrameTag(from sampleBuffer: CMSampleBuffer, timestampMs: UInt32) -> Data? {
+    public static func makeFLVVideoBody(from sampleBuffer: CMSampleBuffer) -> (body: Data, isKeyframe: Bool)? {
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
         var totalLength: Int = 0
         var dataPointer: UnsafeMutablePointer<Int8>?
@@ -1475,12 +1916,17 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         }
 
         var body = Data(capacity: 5 + totalLength)
-        body.append(contentsOf: [isKeyframe ? 0x17 : 0x27, 0x01, 0x00, 0x00, 0x00]) // AVC NALU, cts=0
+        body.append(contentsOf: [isKeyframe ? 0x17 : 0x27, 0x01, 0x00, 0x00, 0x00])
         body.append(UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self), count: totalLength)
+        return (body, isKeyframe)
+    }
+
+    public static func makeFLVVideoFrameTag(from sampleBuffer: CMSampleBuffer, timestampMs: UInt32) -> Data? {
+        guard let (body, _) = makeFLVVideoBody(from: sampleBuffer) else { return nil }
         return wrapFLVTag(tagType: 0x09, timestampMs: timestampMs, payload: body)
     }
 
-    private static func wrapFLVTag(tagType: UInt8, timestampMs: UInt32, payload: Data) -> Data {
+    public static func wrapFLVTag(tagType: UInt8, timestampMs: UInt32, payload: Data) -> Data {
         let size = UInt32(payload.count)
         var tag = Data(capacity: 11 + payload.count + 4)
         tag.append(tagType)
@@ -1491,7 +1937,7 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         tag.append(UInt8((timestampMs >> 8) & 0xFF))
         tag.append(UInt8(timestampMs & 0xFF))
         tag.append(UInt8((timestampMs >> 24) & 0xFF))
-        tag.append(contentsOf: [0x00, 0x00, 0x00]) // StreamID = 0
+        tag.append(contentsOf: [0x00, 0x00, 0x00])
         tag.append(payload)
         let prevTagSize = UInt32(11 + payload.count)
         tag.append(UInt8((prevTagSize >> 24) & 0xFF))
@@ -1556,8 +2002,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
         if pixelFormat != kCVPixelFormatType_32BGRA {
-            // Software fallback when VideoToolbox is unavailable and compositor delivers NV12 (420v/420f):
-            // convert cleanly via VideoToolbox -> CGImage -> packed BGRA instead of dropping frames.
             var cgOpt: CGImage?
             guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgOpt) == noErr,
                   let cgImage = cgOpt else {
@@ -1596,7 +2040,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             return Data(bytes: baseAddress, count: totalBytes)
         }
 
-        // Strip CVPixelBuffer row alignment padding into reusable contiguous BGRA buffer
         if packedFrameBuffer.count != totalBytes {
             packedFrameBuffer = [UInt8](repeating: 0, count: totalBytes)
         }
@@ -1609,55 +2052,6 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             }
         }
         return Data(packedFrameBuffer)
-    }
-
-    private func consumeStderrChunk(_ chunk: String) {
-        // FFmpeg updates live progress using carriage returns (\r) as well as newlines (\n).
-        let normalized = chunk.replacingOccurrences(of: "\r", with: "\n")
-        stderrLineBuffer.append(normalized)
-
-        var lines = stderrLineBuffer.components(separatedBy: "\n")
-        if !stderrLineBuffer.hasSuffix("\n") {
-            stderrLineBuffer = lines.popLast() ?? ""
-        } else {
-            stderrLineBuffer = ""
-        }
-
-        for line in lines where !line.isEmpty {
-            let parsed = Self.parseFFmpegStatsLine(line)
-            if parsed.bitrateKbps == nil && parsed.uptimeSeconds == nil && parsed.errorMessage == nil {
-                continue
-            }
-
-            stateLock.withLock {
-                // Check if error references a specific destination URL
-                var matchedSpecificDestination = false
-                if let errMsg = parsed.errorMessage {
-                    let safeErr = StudioProject.redactCredentialsInLogLine(errMsg)
-                    for dest in activeDestinations {
-                        if errMsg.contains(dest.serverURL) || errMsg.contains(dest.fullRTMPURL) {
-                            destinationStatuses[dest.id]?.lastError = safeErr
-                            if activeDestinations.count == 1 {
-                                destinationStatuses[dest.id]?.isLive = false
-                            }
-                            matchedSpecificDestination = true
-                        }
-                    }
-                }
-
-                for dest in activeDestinations {
-                    if let kbps = parsed.bitrateKbps {
-                        destinationStatuses[dest.id]?.bitrateKbps = kbps
-                    }
-                    if let uptime = parsed.uptimeSeconds {
-                        destinationStatuses[dest.id]?.uptimeSeconds = uptime
-                    }
-                    if let errMsg = parsed.errorMessage, !matchedSpecificDestination {
-                        destinationStatuses[dest.id]?.lastError = StudioProject.redactCredentialsInLogLine(errMsg)
-                    }
-                }
-            }
-        }
     }
 
     private static func escapeTeeDestinationURL(_ url: String) -> String {

@@ -11,7 +11,7 @@ public struct LayersAndEffectsView: View {
     @State private var showColorSection: Bool = false
     @State private var showFaceTrackingSection: Bool = false
     @State private var lutErrorMessage: String?
-    @State private var showingAIDirectorSheet: Bool = false
+    @State private var autoTuneGoal: AIStudioGoal = .naturalStudio
 
     public init(engine: StudioEngine) {
         self.engine = engine
@@ -20,7 +20,6 @@ public struct LayersAndEffectsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                aiDirectorLaunchBanner
                 layoutTemplatesCard
                 layerStackCard
 
@@ -44,59 +43,6 @@ public struct LayersAndEffectsView: View {
         .onChange(of: engine.selectedLayerID) { _, _ in
             lutErrorMessage = nil
         }
-        .sheet(isPresented: $showingAIDirectorSheet) {
-            AIStudioDirectorSheet(engine: engine)
-        }
-    }
-
-    private var aiDirectorLaunchBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles.tv")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AI Picture & Studio Director")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Instant on-device face Auto-Tune · MCP · Vision AI")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            HStack(spacing: 6) {
-                Button {
-                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio)
-                } label: {
-                    Label("Auto-Tune", systemImage: "wand.and.stars")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button("AI Director…") {
-                    showingAIDirectorSheet = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if engine.canRevertAILook {
-                    Button {
-                        engine.revertAILookRecipe()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Revert last Auto-Tune / AI Director look")
-                }
-
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(10)
-        .background(cardBackground)
     }
 
     // MARK: - 1. Quick Layout Templates (2-Column Grid)
@@ -619,6 +565,60 @@ public struct LayersAndEffectsView: View {
     private func colorGradingDisclosureCard(_ layer: Binding<SceneLayer>) -> some View {
         DisclosureGroup(isExpanded: $showColorSection) {
             VStack(alignment: .leading, spacing: 10) {
+                // Inline On-Device Auto-Tune with explicit target readout (FIX-08)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Target: \(engine.currentAITargetDescription)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Save for Camera") {
+                            engine.saveDeviceLookPresetForActiveCamera()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    }
+
+                    HStack(spacing: 6) {
+                        Picker("Auto-Tune Goal", selection: $autoTuneGoal) {
+                            ForEach(AIStudioGoal.allCases) { goal in
+                                Text(goal.rawValue).tag(goal)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+
+                        Button("Auto-Tune") {
+                            _ = engine.runOnDeviceFaceAwareAutoTune(goal: autoTuneGoal)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if engine.canRevertAILook {
+                            Toggle("Before", isOn: Binding(
+                                get: { engine.isComparingOriginalLook },
+                                set: { engine.setCompareOriginalLook($0) }
+                            ))
+                            .toggleStyle(.button)
+                            .controlSize(.small)
+
+                            Button {
+                                engine.revertAILookRecipe()
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Undo Auto-Tune on this layer")
+                        }
+                    }
+                }
+
+                Divider()
+
                 Text("Studio Filter Presets")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -971,7 +971,7 @@ public struct LayersAndEffectsView: View {
         case .privacyBlur: return "eye.slash.circle"
         case .pixelFace: return "squareshape.split.3x3"
         case .neonVisor: return "visionpro"
-        case .studioBeauty: return "sparkles"
+        case .studioBeauty: return "face.smiling"
         case .customSticker: return "photo.on.rectangle.angled"
         }
     }

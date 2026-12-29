@@ -8,7 +8,9 @@ APP_DIR="$DIST_DIR/$APP_NAME"
 BUILD_CONFIG="${1:-release}"
 
 SDK_FLAGS=()
-if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ] && [ ! -d "/Applications/Xcode.app" ]; then
+if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+elif [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
     export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
     SDK_FLAGS=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
 fi

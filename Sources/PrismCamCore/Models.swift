@@ -283,8 +283,12 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
     public var displayID: UInt32?
     public var windowID: UInt32?
     public var windowTitle: String?
+    public var windowOwnerBundleID: String?
+    public var windowOwnerAppName: String?
     public var showCursor: Bool
+    public var excludeOwnWindows: Bool
     public var captureSystemAudio: Bool
+    public var playAudioAcrossScenes: Bool
     public var screenCropRect: NormalizedRect
     /// Automatically scales oversized desktop/window/region captures (4K/5K/ultrawide) cleanly to fit 1920×1080.
     public var autoFit1080p: Bool
@@ -328,8 +332,12 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         displayID: UInt32? = nil,
         windowID: UInt32? = nil,
         windowTitle: String? = nil,
+        windowOwnerBundleID: String? = nil,
+        windowOwnerAppName: String? = nil,
         showCursor: Bool = true,
+        excludeOwnWindows: Bool = true,
         captureSystemAudio: Bool = false,
+        playAudioAcrossScenes: Bool = false,
         screenCropRect: NormalizedRect = .full,
         autoFit1080p: Bool = true,
         requiresConnectionConfirmation: Bool = false,
@@ -356,8 +364,12 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         self.displayID = displayID
         self.windowID = windowID
         self.windowTitle = windowTitle
+        self.windowOwnerBundleID = windowOwnerBundleID
+        self.windowOwnerAppName = windowOwnerAppName
         self.showCursor = showCursor
+        self.excludeOwnWindows = excludeOwnWindows
         self.captureSystemAudio = captureSystemAudio
+        self.playAudioAcrossScenes = playAudioAcrossScenes
         self.screenCropRect = screenCropRect
         self.autoFit1080p = autoFit1080p
         self.requiresConnectionConfirmation = requiresConnectionConfirmation
@@ -379,7 +391,8 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, deviceUniqueID, cameraHardware
-        case displayID, windowID, windowTitle, showCursor, captureSystemAudio, screenCropRect, autoFit1080p
+        case displayID, windowID, windowTitle, windowOwnerBundleID, windowOwnerAppName
+        case showCursor, excludeOwnWindows, captureSystemAudio, playAudioAcrossScenes, screenCropRect, autoFit1080p
         case requiresConnectionConfirmation
         case filePath, loopMedia, playlist
         case streamURL, streamUsername, streamPassword, ndiSourceName
@@ -397,8 +410,12 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         displayID = try c.decodeIfPresent(UInt32.self, forKey: .displayID)
         windowID = try c.decodeIfPresent(UInt32.self, forKey: .windowID)
         windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
+        windowOwnerBundleID = try c.decodeIfPresent(String.self, forKey: .windowOwnerBundleID)
+        windowOwnerAppName = try c.decodeIfPresent(String.self, forKey: .windowOwnerAppName)
         showCursor = try c.decodeIfPresent(Bool.self, forKey: .showCursor) ?? true
+        excludeOwnWindows = try c.decodeIfPresent(Bool.self, forKey: .excludeOwnWindows) ?? true
         captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? false
+        playAudioAcrossScenes = try c.decodeIfPresent(Bool.self, forKey: .playAudioAcrossScenes) ?? false
         screenCropRect = try c.decodeIfPresent(NormalizedRect.self, forKey: .screenCropRect) ?? .full
         autoFit1080p = try c.decodeIfPresent(Bool.self, forKey: .autoFit1080p) ?? false
         requiresConnectionConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requiresConnectionConfirmation) ?? false
@@ -1036,6 +1053,7 @@ public struct AudioChannelConfig: Codable, Identifiable, Equatable {
     public var noiseGateDB: Double  // -80 ... -10 (-80 = off)
     public var voiceClarityEQ: Bool
     public var monitorOutput: Bool
+    public var excludeFromVirtualOutput: Bool
 
     public init(
         id: UUID = UUID(),
@@ -1049,7 +1067,8 @@ public struct AudioChannelConfig: Codable, Identifiable, Equatable {
         syncDelayMs: Double = 0,
         noiseGateDB: Double = -80,
         voiceClarityEQ: Bool = false,
-        monitorOutput: Bool = false
+        monitorOutput: Bool = false,
+        excludeFromVirtualOutput: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -1063,6 +1082,28 @@ public struct AudioChannelConfig: Codable, Identifiable, Equatable {
         self.noiseGateDB = noiseGateDB
         self.voiceClarityEQ = voiceClarityEQ
         self.monitorOutput = monitorOutput
+        self.excludeFromVirtualOutput = excludeFromVirtualOutput
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, deviceUniqueID, volume, pan, isMuted, isSolo, syncDelayMs, noiseGateDB, voiceClarityEQ, monitorOutput, excludeFromVirtualOutput
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(AudioChannelKind.self, forKey: .kind)
+        deviceUniqueID = try c.decodeIfPresent(String.self, forKey: .deviceUniqueID)
+        volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? 1.0
+        pan = try c.decodeIfPresent(Double.self, forKey: .pan) ?? 0.0
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        isSolo = try c.decodeIfPresent(Bool.self, forKey: .isSolo) ?? false
+        syncDelayMs = try c.decodeIfPresent(Double.self, forKey: .syncDelayMs) ?? 0
+        noiseGateDB = try c.decodeIfPresent(Double.self, forKey: .noiseGateDB) ?? -80
+        voiceClarityEQ = try c.decodeIfPresent(Bool.self, forKey: .voiceClarityEQ) ?? false
+        monitorOutput = try c.decodeIfPresent(Bool.self, forKey: .monitorOutput) ?? false
+        excludeFromVirtualOutput = try c.decodeIfPresent(Bool.self, forKey: .excludeFromVirtualOutput) ?? false
     }
 }
 
@@ -1097,19 +1138,36 @@ public struct RecordingConfig: Codable, Equatable {
     public var videoBitrateKbps: Int
     public var audioBitrateKbps: Int
     public var fileFormat: String // "mp4" or "mov"
+    public var includeAudio: Bool
 
     public init(
         outputDirectory: String = NSHomeDirectory() + "/Movies/PrismCam",
         codec: RecordingCodec = .h264,
         videoBitrateKbps: Int = 12000,
         audioBitrateKbps: Int = 192,
-        fileFormat: String = "mp4"
+        fileFormat: String = "mp4",
+        includeAudio: Bool = true
     ) {
         self.outputDirectory = outputDirectory
         self.codec = codec
         self.videoBitrateKbps = videoBitrateKbps
         self.audioBitrateKbps = audioBitrateKbps
         self.fileFormat = fileFormat
+        self.includeAudio = includeAudio
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case outputDirectory, codec, videoBitrateKbps, audioBitrateKbps, fileFormat, includeAudio
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? (NSHomeDirectory() + "/Movies/PrismCam")
+        codec = try c.decodeIfPresent(RecordingCodec.self, forKey: .codec) ?? .h264
+        videoBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .videoBitrateKbps) ?? 12000
+        audioBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .audioBitrateKbps) ?? 192
+        fileFormat = try c.decodeIfPresent(String.self, forKey: .fileFormat) ?? "mp4"
+        includeAudio = try c.decodeIfPresent(Bool.self, forKey: .includeAudio) ?? true
     }
 }
 
@@ -1227,6 +1285,7 @@ public enum HotkeyAction: String, Codable, CaseIterable, Identifiable {
     case toggleLowerThird = "Show / Hide Lower Third"
     case toggleAnnotation = "Toggle On-Screen Drawing"
     case toggleVirtualBG = "Toggle Virtual Background"
+    case togglePrivacyHold = "Toggle Privacy Hold"
 
     public var id: String { rawValue }
 }
@@ -1332,6 +1391,9 @@ public struct StudioProject: Codable, Equatable {
     public var ndiOutputName: String
     public var virtualAudioRoutingEnabled: Bool
     public var virtualAudioOutputUID: String?
+    public var virtualAudioMixMinusEnabled: Bool
+    public var activeMicrophoneDeviceUniqueID: String?
+    public var deviceLookPresets: [String: ColorAdjustment]
     public var virtualCameraEnabled: Bool
     public var autoMatchOutputResolution: Bool
     public var mcpServerEnabled: Bool
@@ -1367,6 +1429,9 @@ public struct StudioProject: Codable, Equatable {
         ndiOutputName: String = "PrismCam Studio",
         virtualAudioRoutingEnabled: Bool = false,
         virtualAudioOutputUID: String? = nil,
+        virtualAudioMixMinusEnabled: Bool = true,
+        activeMicrophoneDeviceUniqueID: String? = nil,
+        deviceLookPresets: [String: ColorAdjustment] = [:],
         virtualCameraEnabled: Bool = true,
         autoMatchOutputResolution: Bool = true,
         mcpServerEnabled: Bool = false,
@@ -1401,6 +1466,9 @@ public struct StudioProject: Codable, Equatable {
         self.ndiOutputName = ndiOutputName
         self.virtualAudioRoutingEnabled = virtualAudioRoutingEnabled
         self.virtualAudioOutputUID = virtualAudioOutputUID
+        self.virtualAudioMixMinusEnabled = virtualAudioMixMinusEnabled
+        self.activeMicrophoneDeviceUniqueID = activeMicrophoneDeviceUniqueID
+        self.deviceLookPresets = deviceLookPresets
         self.virtualCameraEnabled = virtualCameraEnabled
         self.autoMatchOutputResolution = autoMatchOutputResolution
         self.mcpServerEnabled = mcpServerEnabled
@@ -1438,6 +1506,9 @@ public struct StudioProject: Codable, Equatable {
         ndiOutputName = try c.decodeIfPresent(String.self, forKey: .ndiOutputName) ?? "PrismCam Studio"
         virtualAudioRoutingEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualAudioRoutingEnabled) ?? false
         virtualAudioOutputUID = try c.decodeIfPresent(String.self, forKey: .virtualAudioOutputUID)
+        virtualAudioMixMinusEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualAudioMixMinusEnabled) ?? true
+        activeMicrophoneDeviceUniqueID = try c.decodeIfPresent(String.self, forKey: .activeMicrophoneDeviceUniqueID)
+        deviceLookPresets = try c.decodeIfPresent([String: ColorAdjustment].self, forKey: .deviceLookPresets) ?? [:]
         virtualCameraEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualCameraEnabled) ?? true
         autoMatchOutputResolution = try c.decodeIfPresent(Bool.self, forKey: .autoMatchOutputResolution) ?? true
         mcpServerEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpServerEnabled) ?? false
@@ -1447,14 +1518,26 @@ public struct StudioProject: Codable, Equatable {
 
     /// Resolves the optimal Apple Silicon render canvas size: steps down >1080p canvases (e.g. 4K/1440p)
     /// to 1080p during preview-only or <=1080p video calls (~4x lower IOSurface memory & GPU bandwidth),
+    /// and optionally down to 720p when `allow720pStepDown` is enabled for 720p-only virtual camera calls,
     /// while instantly rendering at full configured resolution for Recording, RTMP, NDI, Clean Feed, or 4K consumers.
     public static func resolveEffectiveCanvasSize(
         configured: CGSize,
         autoMatch: Bool,
         needsFullResolution: Bool,
-        consumerDimensions: (width: Int, height: Int)?
+        consumerDimensions: (width: Int, height: Int)?,
+        allow720pStepDown: Bool = false
     ) -> CGSize {
-        guard autoMatch, !needsFullResolution, configured.width > 1920 else {
+        guard autoMatch, !needsFullResolution else {
+            return configured
+        }
+        if allow720pStepDown,
+           let dims = consumerDimensions,
+           dims.width > 0, dims.height > 0,
+           dims.width <= 1280, dims.height <= 720,
+           configured.width >= 1280, configured.height >= 720 {
+            return CGSize(width: 1280, height: 720)
+        }
+        guard configured.width > 1920 else {
             return configured
         }
         if let dims = consumerDimensions, dims.width > 1920 || dims.height > 1080 {

@@ -134,23 +134,15 @@ public struct BackgroundAndChromaView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Label("AI Virtual Background", systemImage: "person.and.background.dotted")
+                Label("Virtual Background", systemImage: "person.and.background.dotted")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                Text(isActive ? "ANE ACTIVE" : "OFF")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        (isActive ? Color.green : Color.secondary).opacity(0.18),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(isActive ? Color.green : .secondary)
+                if isActive {
+                    Text(bg.mode.rawValue)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
             }
-
-            Text("Apple Neural Engine real-time person segmentation — no green screen required.")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
 
             // Virtual Background Mode Grid Selector
             let modeColumns = [
@@ -441,7 +433,7 @@ public struct BackgroundAndChromaView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Pro Chroma Key", systemImage: "checkerboard.rectangle")
+                Label("Chroma Key", systemImage: "checkerboard.rectangle")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Toggle("", isOn: layer.chromaKey.enabled)
@@ -449,10 +441,6 @@ public struct BackgroundAndChromaView: View {
                     .controlSize(.mini)
                     .labelsHidden()
             }
-
-            Text("GPU color-difference keyer with edge choke and spill suppression for physical green or blue screens.")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
 
             // Quick Presets
             HStack(spacing: 8) {
@@ -626,7 +614,7 @@ public struct BackgroundAndChromaView: View {
         case .blur: return "aqi.medium"
         case .remove: return "checkerboard.rectangle"
         case .solidColor: return "paintpalette"
-        case .builtInStudio: return "sparkles.tv"
+        case .builtInStudio: return "photo.on.rectangle"
         case .customImage: return "photo"
         case .customVideo: return "film"
         }

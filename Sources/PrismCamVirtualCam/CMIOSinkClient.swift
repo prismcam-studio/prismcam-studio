@@ -29,26 +29,29 @@ public final class CMIOSinkClient {
     private var queueFullSince: CFAbsoluteTime?
     private var deviceListenerBlock: CMIOObjectPropertyListenerBlock?
     private var lastClientQueryNanos: UInt64 = 0
-    private var cachedHasActiveClients: Bool = true
+    private var cachedExternalViewerCount: Int = 0
+    private var cachedViewerStatusKnown: Bool = false
     private var lastFormatQueryNanos: UInt64 = 0
     private var cachedConsumerDims: (width: Int, height: Int)? = nil
+    private var cachedConsumerFPS: Int? = nil
     private var _supportsNV12Sink: Bool = false
     private var sentFrameCount: UInt64 = 0
+    private var lastEnqueuedFrameNanos: UInt64 = 0
     private var cachedFormatDesc: CMFormatDescription?
     private var cachedFormatWidth: Int = 0
     private var cachedFormatHeight: Int = 0
     private var cachedFormatType: OSType = 0
     public var onDisconnected: (() -> Void)?
+    public var onDeviceArrived: (() -> Void)?
 
-    /// Returns `true` when external apps (Zoom, Chrome, Teams, OBS) are actively pulling frames
-    /// from `PrismCam Studio Virtual Camera`, or `true` as a safe fallback on extension v4.
-    /// Polls at most once per 0.35s so zero-idle host gating costs <10 microseconds/sec.
-    public var hasActiveExternalClients: Bool {
+    /// Returns `(count, isKnown)` from the extension's `'prsc'` property (`4cc_prsc_glob_0000`).
+    /// Never conflates unknown status with an active viewer count (FIX-07).
+    public var externalViewerStatus: (count: Int, isKnown: Bool) {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let dev = deviceID
         let lastQuery = lastClientQueryNanos
-        let cached = cachedHasActiveClients
+        let cached = (cachedExternalViewerCount, cachedViewerStatusKnown)
         if dev == Self.unknownID || (now &- lastQuery) < 350_000_000 {
             lock.unlock()
             return cached
@@ -56,42 +59,77 @@ public final class CMIOSinkClient {
         lastClientQueryNanos = now
         lock.unlock()
 
-        let active: Bool
+        let count: Int
+        let known: Bool
         if let countStr = Self.copyStringProperty(objectID: dev, selector: Self.activeClientsSelector),
-           let count = Int(countStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            active = count > 0
+           let parsed = Int(countStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            count = max(0, parsed)
+            known = true
         } else {
-            // Backward-compatible fallback for v4 extension (property not exposed -> keep streaming)
-            active = true
+            count = 0
+            known = false
         }
 
         lock.lock()
-        cachedHasActiveClients = active
+        cachedExternalViewerCount = count
+        cachedViewerStatusKnown = known
         lock.unlock()
-        return active
+        return (count, known)
+    }
+
+    /// Returns `true` when external apps (Zoom, Chrome, Teams, OBS) are actively pulling frames
+    /// from `PrismCam Studio Virtual Camera`, or `true` as a safe fallback on older extensions where `'prsc'` is unknown.
+    public var hasActiveExternalClients: Bool {
+        let st = externalViewerStatus
+        return st.isKnown ? (st.count > 0) : true
+    }
+
+    /// Age in seconds since the last frame was successfully enqueued into the CMIO sink (0 if none sent yet).
+    public var lastEnqueuedFrameAgeSeconds: Double {
+        lock.lock()
+        let last = lastEnqueuedFrameNanos
+        lock.unlock()
+        guard last > 0 else { return 0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        return Double(now &- last) / 1_000_000_000.0
     }
 
     /// Active negotiated output dimensions on the PrismCam Virtual Camera source stream
     /// (works on both v4 and v5+ extensions via standard CoreMediaIO `kCMIOStreamPropertyFormatDescription`).
     /// Polls at most once per 0.5s so per-frame overhead is ~0 microseconds.
     public var activeConsumerDimensions: (width: Int, height: Int)? {
+        refreshConsumerFormatCacheIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedConsumerDims
+    }
+
+    /// Active negotiated frame rate on the PrismCam Virtual Camera source stream (OPT-03).
+    public var activeConsumerFPS: Int? {
+        refreshConsumerFormatCacheIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedConsumerFPS
+    }
+
+    private func refreshConsumerFormatCacheIfNeeded() {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let srcID = sourceStreamID
         let lastQuery = lastFormatQueryNanos
-        let cached = cachedConsumerDims
         if srcID == Self.unknownID || (now &- lastQuery) < 500_000_000 {
             lock.unlock()
-            return cached
+            return
         }
         lastFormatQueryNanos = now
         lock.unlock()
 
         let dims = Self.queryActiveFormatDimensions(streamID: srcID)
+        let fps = Self.queryActiveFrameRate(streamID: srcID)
         lock.lock()
         cachedConsumerDims = dims
+        cachedConsumerFPS = fps
         lock.unlock()
-        return dims
     }
 
     public var isConnected: Bool {
@@ -165,6 +203,9 @@ public final class CMIOSinkClient {
         let initialConsumerDims = (foundSourceID != Self.unknownID)
             ? Self.queryActiveFormatDimensions(streamID: foundSourceID)
             : nil
+        let initialConsumerFPS = (foundSourceID != Self.unknownID)
+            ? Self.queryActiveFrameRate(streamID: foundSourceID)
+            : nil
         let nv12Supported = Self.streamSupportsPixelFormat(
             streamID: foundSinkID,
             pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -179,6 +220,7 @@ public final class CMIOSinkClient {
         queueFullSince = nil
         _supportsNV12Sink = nv12Supported
         cachedConsumerDims = initialConsumerDims
+        cachedConsumerFPS = initialConsumerFPS
         lastFormatQueryNanos = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
 
@@ -265,14 +307,17 @@ public final class CMIOSinkClient {
             let connected = self.isStreamStarted
             let currentDev = self.deviceID
             self.lock.unlock()
-            guard connected, currentDev != Self.unknownID else { return }
             let liveID = Self.findPrismCamDeviceID()
-            if liveID == nil || liveID != currentDev {
-                Self.logger.warning("CMIO hardware device list changed (active=\(currentDev), live=\(liveID ?? 0)); disconnecting sink asynchronously to reconnect")
-                // Dispatch off CoreMediaIO's listener callback queue before calling CMIOObjectRemovePropertyListenerBlock,
-                // and guard against stale disconnect if reconnect already attached a newer extension device ID.
+            if connected, currentDev != Self.unknownID {
+                if liveID == nil || liveID != currentDev {
+                    Self.logger.warning("CMIO hardware device list changed (active=\(currentDev), live=\(liveID ?? 0)); disconnecting sink asynchronously to reconnect")
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        self?.disconnect(ifDeviceIDMatches: currentDev)
+                    }
+                }
+            } else if liveID != nil {
                 DispatchQueue.global(qos: .utility).async { [weak self] in
-                    self?.disconnect(ifDeviceIDMatches: currentDev)
+                    self?.onDeviceArrived?()
                 }
             }
         }
@@ -391,6 +436,7 @@ public final class CMIOSinkClient {
         let enqueueStatus = CMSimpleQueueEnqueue(queue, element: retainedPtr)
         if enqueueStatus == noErr {
             sentFrameCount &+= 1
+            lastEnqueuedFrameNanos = DispatchTime.now().uptimeNanoseconds
             lock.unlock()
             return true
         } else {
@@ -516,6 +562,29 @@ public final class CMIOSinkClient {
         let dims = CMVideoFormatDescriptionGetDimensions(desc)
         guard dims.width > 0, dims.height > 0 else { return nil }
         return (Int(dims.width), Int(dims.height))
+    }
+
+    private static func queryActiveFrameRate(streamID: CMIOStreamID) -> Int? {
+        var addr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOStreamPropertyFrameRate),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        var fpsValue: Float64 = 0
+        var usedSize: UInt32 = 0
+        let status = CMIOObjectGetPropertyData(
+            streamID,
+            &addr,
+            0,
+            nil,
+            UInt32(MemoryLayout<Float64>.size),
+            &usedSize,
+            &fpsValue
+        )
+        guard status == kCMIOHardwareNoError, fpsValue.isFinite, fpsValue >= 15, fpsValue <= 120 else {
+            return nil
+        }
+        return max(15, min(60, Int(fpsValue.rounded())))
     }
 
     private static func copyStringProperty(objectID: CMIOObjectID, selector: CMIOObjectPropertySelector) -> String? {

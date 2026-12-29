@@ -10,7 +10,7 @@ public struct AudioAndBroadcastView: View {
 
     private enum Section: String, CaseIterable, Identifiable {
         case audio = "Audio Mixer"
-        case broadcast = "VCam, Rec & Stream"
+        case broadcast = "Camera, Rec & Stream"
         var id: String { rawValue }
     }
 
@@ -224,7 +224,19 @@ public struct AudioAndBroadcastView: View {
                     .font(.caption)
                 }
 
-                Text("Route PrismCam's mixed audio bus to BlackHole 2ch, Loopback, or another virtual audio driver so Zoom, Microsoft Teams, and Google Meet receive your mixed mic, soundboard, and desktop audio.")
+                Toggle(
+                    "Mix-Minus (Exclude Desktop / Call Audio)",
+                    isOn: Binding(
+                        get: { engine.project.virtualAudioMixMinusEnabled },
+                        set: { engine.setVirtualAudioMixMinus($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .help("Prevents call echo in Zoom/Meet by keeping desktop audio in Recordings/RTMP while excluding it from Virtual Audio output.")
+
+                Text("Requires a virtual audio driver such as BlackHole 2ch or Loopback. Select that driver in Zoom, Meet, or Teams.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -277,14 +289,41 @@ public struct AudioAndBroadcastView: View {
                 }
             }
         ) {
-            if engine.project.audioChannels.isEmpty {
-                Text("No audio channels configured. Click + Add to add a microphone or desktop audio strip.")
+            VStack(alignment: .leading, spacing: 10) {
+                // Single truthful Active Microphone selector (FIX-09)
+                VStack(alignment: .leading, spacing: 5) {
+                    Picker(
+                        "Active Microphone",
+                        selection: Binding<String>(
+                            get: { engine.project.activeMicrophoneDeviceUniqueID ?? "" },
+                            set: { newUID in
+                                engine.setActiveMicrophone(uniqueID: newUID.isEmpty ? nil : newUID)
+                            }
+                        )
+                    ) {
+                        Text("System Default Microphone").tag("")
+                        ForEach(engine.microphones) { mic in
+                            Text(mic.name).tag(mic.uniqueID)
+                        }
+                    }
+                    .controlSize(.small)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-            } else {
-                VStack(spacing: 10) {
+
+                    Text("Muting here affects Recording, RTMP, and Virtual Audio output — mute directly in Zoom/Meet unless routing Virtual Audio.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+
+                if engine.project.audioChannels.isEmpty {
+                    Text("No audio channels configured. Click + Add to add a microphone or desktop audio strip.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                } else {
                     ForEach(engine.project.audioChannels) { channel in
                         channelStripView(for: channel)
                     }
@@ -360,28 +399,6 @@ public struct AudioAndBroadcastView: View {
                 .help("Remove channel")
             }
 
-            // Device Picker (Microphone channels)
-            if channel.kind == .microphone {
-                Picker(
-                    "Input",
-                    selection: Binding<String>(
-                        get: { binding.wrappedValue.deviceUniqueID ?? "" },
-                        set: { newUID in
-                            var updated = binding.wrappedValue
-                            updated.deviceUniqueID = newUID.isEmpty ? nil : newUID
-                            binding.wrappedValue = updated
-                        }
-                    )
-                ) {
-                    Text("System Default Microphone").tag("")
-                    ForEach(engine.microphones) { mic in
-                        Text(mic.name).tag(mic.uniqueID)
-                    }
-                }
-                .controlSize(.small)
-                .font(.caption)
-            }
-
             // Live VU Meter Bar (isolated 15 Hz observer)
             ChannelVUMeterLiveView(
                 store: engine.audioMeterStore,
@@ -425,7 +442,7 @@ public struct AudioAndBroadcastView: View {
                 step: 1.0
             )
 
-            // DSP & Monitoring Toggles
+            // DSP, Monitoring & Mix-Minus Toggles
             HStack(spacing: 8) {
                 Toggle(isOn: binding.voiceClarityEQ) {
                     Label("Voice Clarity EQ", systemImage: "waveform.path.ecg")
@@ -444,6 +461,24 @@ public struct AudioAndBroadcastView: View {
                 .controlSize(.small)
             }
             .padding(.top, 2)
+
+            if channel.kind != .microphone {
+                Toggle(
+                    "Send to Virtual Audio output",
+                    isOn: Binding(
+                        get: { !binding.wrappedValue.excludeFromVirtualOutput },
+                        set: { include in
+                            var updated = binding.wrappedValue
+                            updated.excludeFromVirtualOutput = !include
+                            binding.wrappedValue = updated
+                        }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(10)
         .background(
@@ -635,6 +670,12 @@ public struct AudioAndBroadcastView: View {
                     .disabled(engine.isRecording || engine.project.recording.codec == .proRes422)
                 }
 
+                Toggle("Include Audio Track", isOn: $engine.project.recording.includeAudio)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                    .disabled(engine.isRecording)
+
                 // Output Directory Row
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Output Folder")
@@ -672,15 +713,18 @@ public struct AudioAndBroadcastView: View {
                         engine.toggleRecording()
                     } label: {
                         Label(
-                            engine.isRecording ? "Stop Rec" : "Start Rec",
+                            engine.isFinalizingRecording
+                                ? "Finalizing…"
+                                : (engine.isRecording ? "Stop Recording" : "Start Recording"),
                             systemImage: engine.isRecording ? "stop.fill" : "record.circle.fill"
                         )
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(engine.isRecording ? .red : .accentColor)
+                    .disabled(engine.isFinalizingRecording)
 
                     Button {
                         engine.toggleRecordingPause()
@@ -690,17 +734,17 @@ public struct AudioAndBroadcastView: View {
                             systemImage: engine.isRecordingPaused ? "play.fill" : "pause.fill"
                         )
                         .font(.caption.weight(.semibold))
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!engine.isRecording)
+                    .disabled(!engine.isRecording || engine.isFinalizingRecording)
 
                     Button {
                         engine.takeSnapshot()
                     } label: {
                         Image(systemName: "camera.fill")
                             .font(.caption.weight(.semibold))
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 5)
                     }
                     .buttonStyle(.bordered)
                     .help("Save PNG Snapshot")
@@ -713,9 +757,9 @@ public struct AudioAndBroadcastView: View {
                             .fill(engine.isRecording ? (engine.isRecordingPaused ? Color.orange : Color.red) : Color.secondary.opacity(0.35))
                             .frame(width: 7, height: 7)
                         Text(
-                            engine.isRecording
-                                ? (engine.isRecordingPaused ? "PAUSED" : "REC")
-                                : "STANDBY"
+                            engine.isFinalizingRecording
+                                ? "FINALIZING"
+                                : (engine.isRecording ? (engine.isRecordingPaused ? "PAUSED" : "REC") : "READY")
                         )
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(engine.isRecording ? (engine.isRecordingPaused ? .orange : .red) : .secondary)
@@ -728,6 +772,45 @@ public struct AudioAndBroadcastView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+
+                // Recent Takes Review & Recovery List (NEW-04)
+                if !engine.recentRecordings.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Recent Takes")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(engine.recentRecordings.prefix(3)) { take in
+                            HStack(spacing: 6) {
+                                Image(systemName: take.isPlayable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(take.isPlayable ? .green : .orange)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(take.url.lastPathComponent)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(
+                                        take.isPlayable
+                                            ? "\(formatDuration(take.durationSeconds)) · \(take.hasAudio ? "A+V" : "Video only") · \(formatByteSize(take.fileSizeBytes))"
+                                            : (take.errorMessage ?? "Unverified file")
+                                    )
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Button {
+                                    NSWorkspace.shared.activateFileViewerSelecting([take.url])
+                                } label: {
+                                    Image(systemName: "folder")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Reveal in Finder")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -753,13 +836,33 @@ public struct AudioAndBroadcastView: View {
             }
         ) {
             VStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    RTMPLiveAudioPillView(store: engine.telemetryStore)
-                    Spacer()
+                if RTMPMultiStreamer.locateFFmpeg() == nil {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("FFmpeg not found. Install via Homebrew (brew install ffmpeg) to enable RTMP streaming.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if engine.isStreaming {
+                    HStack(spacing: 6) {
+                        RTMPLiveAudioPillView(store: engine.telemetryStore)
+                        Spacer()
+                        Text("Shared H.264: \(engine.rtmpStreamer.effectiveSharedVideoBitrateKbps) kbps")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if engine.project.rtmpDestinations.isEmpty {
-                    Text("Stream simultaneously to YouTube, Twitch, Facebook, Kick, LinkedIn, or any custom RTMP server using Apple Silicon hardware H.264.")
+                    Text("Add one or more RTMP servers (YouTube, Twitch, Kick, LinkedIn, or custom) to stream with isolated per-destination reconnect.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -783,10 +886,10 @@ public struct AudioAndBroadcastView: View {
                         )
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(engine.isStreaming ? .red : .green)
+                .buttonStyle(.bordered)
+                .tint(engine.isStreaming ? .red : .accentColor)
                 .disabled(!engine.isStreaming && enabledCount == 0)
             }
         }
@@ -904,8 +1007,15 @@ public struct AudioAndBroadcastView: View {
                     .frame(width: 66, alignment: .trailing)
             }
 
-            // Live Status Row (isolated observer)
-            RTMPDestinationLiveStatusView(store: engine.telemetryStore, destinationID: dest.id)
+            // Live Status Row with per-destination phase + Restart action (FIX-05)
+            RTMPDestinationLiveStatusView(
+                store: engine.telemetryStore,
+                destinationID: dest.id,
+                isStreaming: engine.isStreaming,
+                onRestart: {
+                    engine.restartRTMPDestination(dest.id)
+                }
+            )
         }
         .padding(9)
         .background(
@@ -980,11 +1090,18 @@ public struct AudioAndBroadcastView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Activate / Update Extension") {
+                    Button("Install / Update") {
                         engine.installVirtualCameraExtension()
                     }
                     .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+
+                    Button("Check Setup") {
+                        Task { await engine.runSetupCheck() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(engine.isRunningSetupCheck)
 
                     Button("Deactivate") {
                         engine.uninstallVirtualCameraExtension()
@@ -1572,49 +1689,85 @@ private struct RTMPGoLiveLabelView: View {
     let enabledCount: Int
 
     var body: some View {
+        let total = max(store.telemetry.enabledStreamCount, enabledCount)
         Text(
             isStreaming
-                ? "Stop Streaming (\(max(1, store.telemetry.activeStreamCount)) Live)"
+                ? "Stop Streaming (\(store.telemetry.activeStreamCount)/\(total) Sending)"
                 : "Go Live\(enabledCount > 0 ? " (\(enabledCount))" : "")"
         )
-        .font(.subheadline.weight(.bold))
+        .font(.caption.weight(.semibold))
     }
 }
 
 private struct RTMPDestinationLiveStatusView: View {
     @ObservedObject var store: StudioTelemetryStore
     let destinationID: UUID
+    let isStreaming: Bool
+    let onRestart: () -> Void
+
+    private func phaseColor(_ phase: StreamDestinationPhase) -> Color {
+        switch phase {
+        case .sending: return .green
+        case .connecting, .retrying: return .orange
+        case .failed: return .red
+        case .idle: return .secondary
+        }
+    }
+
+    private func phaseText(_ status: StreamDestinationStatus) -> String {
+        switch status.phase {
+        case .sending: return "SENDING"
+        case .connecting: return "CONNECTING"
+        case .retrying: return "RETRYING \(status.reconnectAttempt)/\(status.maxReconnectAttempts)"
+        case .failed: return "FAILED"
+        case .idle: return "IDLE"
+        }
+    }
 
     var body: some View {
         if let status = store.streamStatuses[destinationID] {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(status.isLive ? Color.green : (status.lastError != nil ? Color.red : Color.secondary.opacity(0.4)))
-                    .frame(width: 7, height: 7)
-                Text(status.isLive ? "LIVE" : "OFFLINE")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(status.isLive ? .green : .secondary)
-                if status.bitrateKbps > 0 {
-                    Text(String(format: "%.0f kbps", status.bitrateKbps))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(phaseColor(status.phase))
+                        .frame(width: 7, height: 7)
+                    Text(phaseText(status))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(phaseColor(status.phase))
+                    if status.bitrateKbps > 0 {
+                        Text(String(format: "%.0f kbps", status.bitrateKbps))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if status.uptimeSeconds > 0 {
+                        let secs = max(0, Int(status.uptimeSeconds))
+                        let h = secs / 3600
+                        let m = (secs % 3600) / 60
+                        let s = secs % 60
+                        Text(h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if isStreaming && (status.phase == .failed || status.phase == .retrying) {
+                        Button("Restart") {
+                            onRestart()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
-                Spacer()
-                if status.uptimeSeconds > 0 {
-                    let secs = max(0, Int(status.uptimeSeconds))
-                    let h = secs / 3600
-                    let m = (secs % 3600) / 60
-                    let s = secs % 60
-                    Text(h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                if status.droppedAudioFrames > 0 {
+                    Text("Audio ring dropped \(status.droppedAudioFrames) frames")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
                 }
-            }
-            if let err = status.lastError, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
+                if let err = status.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
             }
         }
     }
@@ -1624,12 +1777,12 @@ private struct VirtualCameraLiveBadgeView: View {
     @ObservedObject var store: StudioTelemetryStore
 
     private var color: Color {
-        switch store.telemetry.virtualCameraState {
-        case .active: return .green
-        case .bridgeReady: return .blue
-        case .activating, .needsApproval: return .orange
-        case .error: return .red
-        case .inactive: return .secondary
+        switch store.telemetry.virtualCameraViewerStatus {
+        case .inUse: return .green
+        case .ready, .viewerStatusUnknown: return .blue
+        case .stalled: return .orange
+        case .disconnected: return .red
+        case .off: return .secondary
         }
     }
 
@@ -1637,14 +1790,19 @@ private struct VirtualCameraLiveBadgeView: View {
         HStack(spacing: 6) {
             Circle()
                 .fill(color)
-                .frame(width: 8, height: 8)
-            Text(store.telemetry.virtualCameraState.rawValue)
+                .frame(width: 7, height: 7)
+            Text(store.telemetry.virtualCameraViewerStatus.shortLabel)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(color)
+            if store.telemetry.virtualCameraNegotiatedWidth > 0 && store.telemetry.virtualCameraNegotiatedHeight > 0 {
+                Text("· \(store.telemetry.virtualCameraNegotiatedWidth)×\(store.telemetry.virtualCameraNegotiatedHeight)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(Capsule().fill(color.opacity(0.14)))
+        .background(Capsule().fill(color.opacity(0.12)))
     }
 }
 

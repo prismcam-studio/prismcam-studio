@@ -12,14 +12,14 @@
   <meta property="og:site_name" content="PrismCam Studio" />
   <meta property="og:url" content="https://prismcam-studio.github.io/" />
   <meta property="og:title" content="PrismCam Studio — Free, Open-Source Virtual Camera for Apple Silicon Mac" />
-  <meta property="og:description" content="Free ManyCam Studio &amp; Camo alternative built natively in Swift &amp; Metal for Apple Silicon. Lightweight, quiet, 4.4 MB notarized DMG, zero subscriptions, zero watermarks, GPLv3 free forever." />
+  <meta property="og:description" content="Free ManyCam Studio &amp; Camo alternative built natively in Swift &amp; Metal for Apple Silicon. Demand-driven, quiet, ~4.6 MB notarized DMG, zero subscriptions, zero watermarks, GPLv3 free forever." />
   <meta property="og:image" content="https://prismcam-studio.github.io/assets/social-banner.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="PrismCam Studio — Free, Open-Source Apple Silicon Virtual Camera" />
-  <meta name="twitter:description" content="Native Swift/Metal virtual webcam &amp; live studio optimized for Apple Silicon (4.4 MB DMG, GPLv3 Free Forever)." />
+  <meta name="twitter:description" content="Native Swift/Metal virtual webcam &amp; live studio optimized for Apple Silicon (~4.6 MB DMG, GPLv3 Free Forever)." />
   <meta name="twitter:image" content="https://prismcam-studio.github.io/assets/social-banner.png" />
   <link rel="icon" type="image/png" href="assets/org-logo.png" />
   <link rel="stylesheet" href="styles.css" />
@@ -36,7 +36,7 @@
         "operatingSystem": "macOS 14.0+ (Apple Silicon M1, M2, M3, M4, M5)",
         "processorRequirements": "Apple Silicon (arm64)",
         "softwareVersion": "1.6.4",
-        "fileSize": "4.4MB",
+        "fileSize": "4.6MB",
         "license": "https://www.gnu.org/licenses/gpl-3.0.en.html",
         "isAccessibleForFree": true,
         "url": "https://prismcam-studio.github.io/",
@@ -56,19 +56,19 @@
           "url": "https://github.com/prismcam-studio"
         },
         "featureList": [
-          "Simple & Pro interface modes: calm 1-click Simple Mode by default with instant 1-click toggle to the full 8-tab Pro broadcast studio",
-          "Native macOS CoreMediaIO Virtual Camera for Zoom, Teams, Google Meet, FaceTime, Safari, Chrome, and Firefox",
-          "Fused single-pass Apple Silicon TBDR Metal compositor built to stay lightweight and quiet",
-          "Apple Neural Engine AI Virtual Backgrounds (blur, image, looping video)",
-          "Metal Compute Chroma Key green screen with spill suppression",
+          "Simple & Pro interface modes: focused Simple Mode for calls & presentations with 1-click toggle to the full 8-tab Pro studio",
+          "Native macOS CoreMediaIO Virtual Camera with live Check Setup self-test, honest Ready / In Use / Disconnected status, and Menu Bar Quick Control",
+          "Demand-driven Apple Silicon Metal TBDR compositor (active-scene-only capture & audio, analytical SDF drop shadows, consumer-matched FPS & resolution)",
+          "Instant Privacy Hold (Back Shortly card + camera & audio pause) and privacy-safe lost-source handling with zero silent fallback",
+          "Apple Neural Engine Virtual Backgrounds (blur, studio, image, looping video) & Metal Compute Chroma Key",
           "USB UVC hardware webcam controls (exposure, focus, white balance, PTZ)",
           "Zero-app QR-code Wi-Fi Mobile Companion phone camera over local HTTPS",
-          "Built-in .pptx, .key, .odp, and multi-page .pdf slide deck presenter",
-          "1-Click On-Device Face-Aware AI Auto-Tune plus opt-in Local MCP Bridge and Direct Vision AI Studio Director",
+          "Built-in .pptx, .key, .odp, and lazy-rendered multi-page .pdf slide presenter",
+          "Inline 1-Click On-Device Face-Aware Auto-Tune (Before/After + Undo) plus opt-in private Local MCP Bridge",
           "Smart 1080p Screen Presentation Auto-Size for 4K/5K/Retina/ultrawide displays via ScreenCaptureKit",
           "Custom .cube 3D LUT color grading (including 65-point DaVinci Resolve LUTs)",
-          "Crash-safe 4K60 Fragmented MP4/MOV recording (H.264, HEVC, ProRes 422)",
-          "Hardware VideoToolbox multi-RTMP streaming with automatic reconnect"
+          "Fragmented 4K60 MP4/MOV recording (H.264, HEVC, ProRes 422) with safe quit finalization & take validation",
+          "Isolated per-destination hardware VideoToolbox multi-RTMP streaming with Mix-Minus virtual audio routing"
         ]
       },
       {
@@ -199,7 +199,7 @@
             </div>
             <div>
               <dt>Installer Size</dt>
-              <dd>4.4 MB notarized DMG</dd>
+              <dd>~4.6 MB notarized DMG</dd>
             </div>
             <div>
               <dt>Graphics &amp; AI</dt>
@@ -282,11 +282,21 @@
 
         <dl class="arch-list">
           <div class="arch-row">
+            <dt>Demand-driven resource engine</dt>
+            <dd>
+              Only sources visible in the active scene (plus transitions, Studio Preview, and explicitly pinned audio)
+              capture video or emit audio, with a short warm-grace pool for smooth switching. Audio mixing and LAN discovery
+              stay off until actually needed, capture cadence and canvas sizing match active viewers, and hidden windows
+              drop automatically into 1 Hz standby.
+            </dd>
+          </div>
+          <div class="arch-row">
             <dt>Single-pass precompiled Metal compositor</dt>
             <dd>
               Precompiled <code>default.metallib</code> shaders fuse YUV-to-RGB conversion, digital zoom, pan, flip,
-              crop, color grading, <code>.cube</code> 3D LUTs, AI virtual backgrounds, rounded corners, and borders
-              inside one Tile-Based Deferred Rendering pass—with zero-copy pooled <code>IOSurface</code> overlays.
+              crop, color grading, <code>.cube</code> 3D LUTs, AI virtual backgrounds, rounded corners, borders, and
+              analytical SDF drop shadows inside one Tile-Based Deferred Rendering pass—with zero-copy pooled
+              <code>IOSurface</code> overlays and direct <code>32BGRA</code> output for zero redundant camera conversions.
             </dd>
           </div>
           <div class="arch-row">
@@ -369,20 +379,21 @@
             </p>
           </div>
           <div class="feature-group">
-            <h3>AI Studio Director, Backgrounds &amp; <code>.cube</code> LUTs</h3>
+            <h3>Auto-Tune, Backgrounds &amp; <code>.cube</code> LUTs</h3>
             <p>
-              1-click offline Apple Vision Face Auto-Tune, optional Local MCP Bridge (Claude Desktop / Cursor) &amp;
-              Ollama/LM Studio Vision AI; Neural Engine blur, image, and looping video backgrounds; Metal green-screen
-              chroma key; Face Center Stage &amp; Beauty; 9 color sliders, 11 studio looks, and custom
-              <code>.cube</code> 3D LUT import (including 65-point DaVinci Resolve LUTs).
+              Inline 1-click offline Apple Vision Face Auto-Tune with live Before/After and per-layer Undo, optional
+              private Local MCP Bridge (Claude Desktop / Cursor / Antigravity); Neural Engine blur, studio, image, and
+              looping video backgrounds; Metal green-screen chroma key; Face Center Stage &amp; Beauty; 9 color sliders,
+              11 studio looks, per-camera remembered looks, and custom <code>.cube</code> 3D LUT import (including 65-point DaVinci Resolve LUTs).
             </p>
           </div>
           <div class="feature-group">
-            <h3>Audio, Crash-Safe Recording &amp; RTMP</h3>
+            <h3>Audio Mix-Minus, Fragmented Recording &amp; Isolated RTMP</h3>
             <p>
-              <code>AVAudioEngine</code> mixer (Mic, System Audio, Media clip audio, Soundboard) with
-              noise gate, voice EQ, and limiter; crash-safe 5-second Fragmented MP4/MOV 4K60 recording;
-              and multi-RTMP streaming with automatic reconnect.
+              <code>AVAudioEngine</code> mixer (single Active Microphone selector, System Audio, Media clip audio,
+              Soundboard) with noise gate, voice EQ, limiter, and Mix-Minus virtual audio output (excluding call audio);
+              1-second initial / 5-second Fragmented MP4/MOV 4K60 recording with safe quit finalization &amp; take review;
+              and isolated per-destination multi-RTMP streaming with independent reconnect.
             </p>
           </div>
         </div>
@@ -425,7 +436,7 @@
               </tr>
               <tr>
                 <td>Native Apple Silicon Swift &amp; Metal</td>
-                <td class="col-prism"><strong>Yes (4.4 MB DMG)</strong></td>
+                <td class="col-prism"><strong>Yes (~4.6 MB DMG)</strong></td>
                 <td>Cross-platform</td>
                 <td>Partial</td>
                 <td>Cross-platform (Qt)</td>

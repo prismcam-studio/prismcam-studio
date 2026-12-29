@@ -20,8 +20,11 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
     private var _frameSequence: UInt64 = 0
     private var _onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
     private var _onNewFrame: (() -> Void)?
+    private var _onTargetLost: ((SourceTargetLossInfo) -> Void)?
     private var _desiredRunning: Bool = false
     private var _generation: UInt64 = 0
+    private var _isTargetMissing: Bool = false
+    private var _targetCaptureFPS: Int = 60
 
     private let videoQueue = DispatchQueue(
         label: "com.prismcam.sources.screencapture.video",
@@ -30,6 +33,49 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
     )
     private let audioQueue = DispatchQueue(label: "com.prismcam.sources.screencapture.audio", qos: .userInitiated)
     private let controlQueue = DispatchQueue(label: "com.prismcam.sources.screencapture.control", qos: .userInitiated)
+
+    public var onTargetLost: ((SourceTargetLossInfo) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onTargetLost
+        }
+        set {
+            stateLock.lock()
+            _onTargetLost = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public var isTargetMissing: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isTargetMissing
+    }
+
+    public func setTargetCaptureFPS(_ fps: Int) {
+        let clamped = max(15, min(60, fps))
+        let changed: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard _targetCaptureFPS != clamped else { return false }
+            _targetCaptureFPS = clamped
+            return _desiredRunning
+        }()
+        guard changed else { return }
+        controlQueue.async { [weak self] in
+            guard let self, let stream = self.activeStream else { return }
+            let cfg = self.config
+            let updated = self.buildStreamConfiguration(
+                for: cfg,
+                targetSizePoints: self.activeTargetSizePoints,
+                pointScale: self.activePointScale
+            )
+            Task {
+                try? await stream.updateConfiguration(updated)
+            }
+        }
+    }
 
     public var onNewFrame: (() -> Void)? {
         get {
@@ -51,6 +97,7 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
     }
 
     private var activeStream: SCStream?
+    private var _activeStreamRef: SCStream? // guarded by stateLock for stale-delegate validation (FIX-01)
     private var activeFilter: SCContentFilter?
     private var activeTargetSizePoints: CGSize = CGSize(width: 1920, height: 1080)
     private var activePointScale: CGFloat = 2.0
@@ -165,12 +212,14 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
                     return nil
                 }
                 let appName = window.owningApplication?.applicationName ?? "Application"
+                let bundleID = window.owningApplication?.bundleIdentifier
                 let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let title = rawTitle.isEmpty ? appName : rawTitle
                 return DiscoveredWindow(
                     windowID: window.windowID,
                     title: title,
                     appName: appName,
+                    ownerBundleID: bundleID,
                     width: Int(window.frame.width),
                     height: Int(window.frame.height)
                 )
@@ -252,6 +301,8 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
             oldConfig.displayID != newConfig.displayID ||
             oldConfig.windowID != newConfig.windowID ||
             oldConfig.windowTitle != newConfig.windowTitle ||
+            oldConfig.windowOwnerBundleID != newConfig.windowOwnerBundleID ||
+            oldConfig.excludeOwnWindows != newConfig.excludeOwnWindows ||
             oldConfig.captureSystemAudio != newConfig.captureSystemAudio
 
         let streamPropsChanged =
@@ -325,6 +376,11 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
             guard isGenerationCurrent(generation) else { return }
 
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownWindows: [SCWindow] = config.excludeOwnWindows
+                ? content.windows.filter { $0.owningApplication?.processID == ownPID }
+                : []
+
             let filter: SCContentFilter
             let targetSizePoints: CGSize
             let targetLabel: String
@@ -333,7 +389,33 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
             case .appWindow:
                 let resolvedWindow = resolveWindow(from: content.windows, config: config)
                 guard let window = resolvedWindow else {
-                    setState(running: false, status: "Target window not found", generation: generation)
+                    let missingName = config.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = (missingName?.isEmpty == false) ? missingName! : config.name
+                    let candidates = Self.suggestWindowReplacements(
+                        from: content.windows.compactMap { w -> DiscoveredWindow? in
+                            guard w.windowLayer == 0, w.frame.width >= 64, w.frame.height >= 64,
+                                  w.owningApplication?.processID != ownPID else { return nil }
+                            let app = w.owningApplication?.applicationName ?? "Application"
+                            let t = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            return DiscoveredWindow(
+                                windowID: w.windowID,
+                                title: t.isEmpty ? app : t,
+                                appName: app,
+                                ownerBundleID: w.owningApplication?.bundleIdentifier,
+                                width: Int(w.frame.width),
+                                height: Int(w.frame.height)
+                            )
+                        },
+                        missingTitle: config.windowTitle,
+                        missingOwnerBundleID: config.windowOwnerBundleID
+                    )
+                    markTargetLost(
+                        status: "Window unavailable (\(label)) — off air",
+                        missingLabel: label,
+                        candidates: candidates,
+                        config: config,
+                        generation: generation
+                    )
                     return
                 }
                 filter = SCContentFilter(desktopIndependentWindow: window)
@@ -348,10 +430,22 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
             case .screenDisplay, .screenRegion:
                 let resolvedDisplay = resolveDisplay(from: content.displays, preferredID: config.displayID)
                 guard let display = resolvedDisplay else {
-                    setState(running: false, status: "No display available", generation: generation)
+                    let label = config.displayID.map { "Display \($0)" } ?? config.name
+                    let candidates = Self.suggestDisplayReplacements(
+                        from: content.displays.enumerated().map { idx, d in
+                            DiscoveredDisplay(displayID: d.displayID, name: "Display \(idx + 1) (\(d.width)×\(d.height))", width: d.width, height: d.height)
+                        }
+                    )
+                    markTargetLost(
+                        status: "Display disconnected (\(label)) — off air",
+                        missingLabel: label,
+                        candidates: candidates,
+                        config: config,
+                        generation: generation
+                    )
                     return
                 }
-                filter = SCContentFilter(display: display, excludingWindows: [])
+                filter = SCContentFilter(display: display, excludingWindows: ownWindows)
                 targetSizePoints = CGSize(
                     width: max(64, CGFloat(display.width)),
                     height: max(64, CGFloat(display.height))
@@ -361,11 +455,17 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
                     : "Display \(display.displayID) (\(display.width)×\(display.height))"
 
             default:
-                guard let display = content.displays.first else {
-                    setState(running: false, status: "No display available", generation: generation)
+                guard let display = resolveDisplay(from: content.displays, preferredID: config.displayID) else {
+                    markTargetLost(
+                        status: "No display available",
+                        missingLabel: config.name,
+                        candidates: [],
+                        config: config,
+                        generation: generation
+                    )
                     return
                 }
-                filter = SCContentFilter(display: display, excludingWindows: [])
+                filter = SCContentFilter(display: display, excludingWindows: ownWindows)
                 targetSizePoints = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
                 targetLabel = "Display \(display.displayID)"
             }
@@ -396,6 +496,9 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
                 self.activeTargetSizePoints = targetSizePoints
                 self.activePointScale = scale
             }
+            stateLock.withLock {
+                _activeStreamRef = stream
+            }
 
             // Re-apply latest config if user dragged Screen Region overlay while SCStream was starting up
             let latestConfig = self.config
@@ -417,35 +520,163 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
         }
     }
 
-    private func resolveDisplay(from displays: [SCDisplay], preferredID: UInt32?) -> SCDisplay? {
-        if let preferredID, let match = displays.first(where: { $0.displayID == preferredID }) {
-            return match
+    // MARK: - Strict Target Resolution (FIX-01: Never Substitute a Missing Source)
+
+    /// Pure, unit-testable display resolver:
+    /// - When `preferredID` is explicitly configured, matches ONLY that exact `displayID` (returns `nil` if disconnected).
+    /// - Only falls back to main/first display during first-run setup when `preferredID == nil`.
+    public static func selectDisplay(
+        from displays: [DiscoveredDisplay],
+        preferredID: UInt32?,
+        mainDisplayID: UInt32 = CGMainDisplayID()
+    ) -> DiscoveredDisplay? {
+        if let preferredID {
+            return displays.first(where: { $0.displayID == preferredID })
         }
-        let mainID = CGMainDisplayID()
-        if let main = displays.first(where: { $0.displayID == mainID }) {
+        if let main = displays.first(where: { $0.displayID == mainDisplayID }) {
             return main
         }
         return displays.first
     }
 
-    private func resolveWindow(from windows: [SCWindow], config: VideoSourceConfig) -> SCWindow? {
-        if let wid = config.windowID, let match = windows.first(where: { $0.windowID == wid }) {
-            return match
+    /// Pure, unit-testable window resolver:
+    /// - Requires an explicit target (`windowID != nil`) and matches ONLY that exact `windowID`.
+    /// - If `ownerBundleID` was saved, verifies the window's owning bundle ID still matches so macOS
+    ///   reusing a closed `CGWindowID` for a different app can never put the wrong app on air.
+    /// - NEVER falls back to substring title matches across apps or to arbitrary desktop windows.
+    public static func selectWindow(
+        from windows: [DiscoveredWindow],
+        windowID: UInt32?,
+        ownerBundleID: String?
+    ) -> DiscoveredWindow? {
+        guard let windowID else { return nil }
+        guard let match = windows.first(where: { $0.windowID == windowID }) else {
+            return nil
         }
-        if let title = config.windowTitle, !title.isEmpty {
-            if let match = windows.first(where: {
-                ($0.title ?? "").localizedCaseInsensitiveContains(title) ||
-                ($0.owningApplication?.applicationName ?? "").localizedCaseInsensitiveContains(title)
-            }) {
-                return match
+        if let expectedBundle = ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedBundle.isEmpty {
+            // Fail closed (FIX-01): if expected bundle ID was saved, reject windows with missing/mismatched bundle ID
+            // so macOS reusing a closed CGWindowID for an unbundled/different app can never leak onto air.
+            guard let actualBundle = match.ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !actualBundle.isEmpty,
+                  actualBundle == expectedBundle else {
+                return nil
             }
         }
+        return match
+    }
+
+    /// Builds private replacement candidates for user confirmation without putting any candidate on air.
+    public static func suggestWindowReplacements(
+        from windows: [DiscoveredWindow],
+        missingTitle: String?,
+        missingOwnerBundleID: String?
+    ) -> [SourceReplacementCandidate] {
+        let normalizedTitle = (missingTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBundle = (missingOwnerBundleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let ranked = windows.sorted { lhs, rhs in
+            let lBundleMatch = !normalizedBundle.isEmpty && lhs.ownerBundleID == normalizedBundle
+            let rBundleMatch = !normalizedBundle.isEmpty && rhs.ownerBundleID == normalizedBundle
+            if lBundleMatch != rBundleMatch { return lBundleMatch }
+
+            let lTitleMatch = !normalizedTitle.isEmpty && lhs.title.localizedCaseInsensitiveContains(normalizedTitle)
+            let rTitleMatch = !normalizedTitle.isEmpty && rhs.title.localizedCaseInsensitiveContains(normalizedTitle)
+            if lTitleMatch != rTitleMatch { return lTitleMatch }
+
+            return lhs.appName.localizedCaseInsensitiveCompare(rhs.appName) == .orderedAscending
+        }
+
+        return ranked.prefix(5).map { w in
+            SourceReplacementCandidate(
+                id: "win-\(w.windowID)",
+                label: w.title,
+                subtitle: "\(w.appName) · \(w.width)×\(w.height)",
+                windowID: w.windowID,
+                ownerBundleID: w.ownerBundleID,
+                ownerAppName: w.appName,
+                windowTitle: w.title
+            )
+        }
+    }
+
+    public static func suggestDisplayReplacements(from displays: [DiscoveredDisplay]) -> [SourceReplacementCandidate] {
+        displays.map { d in
+            SourceReplacementCandidate(
+                id: "disp-\(d.displayID)",
+                label: d.name,
+                subtitle: "\(d.width)×\(d.height)",
+                displayID: d.displayID
+            )
+        }
+    }
+
+    private func resolveDisplay(from displays: [SCDisplay], preferredID: UInt32?) -> SCDisplay? {
+        let descriptors = displays.map {
+            DiscoveredDisplay(displayID: $0.displayID, name: "Display \($0.displayID)", width: $0.width, height: $0.height)
+        }
+        guard let selected = Self.selectDisplay(from: descriptors, preferredID: preferredID) else {
+            return nil
+        }
+        return displays.first(where: { $0.displayID == selected.displayID })
+    }
+
+    private func resolveWindow(from windows: [SCWindow], config: VideoSourceConfig) -> SCWindow? {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        return windows.first { window in
-            window.windowLayer == 0 &&
-            window.frame.width >= 100 &&
-            window.frame.height >= 100 &&
-            window.owningApplication?.processID != ownPID
+        let descriptors: [DiscoveredWindow] = windows.compactMap { w in
+            guard w.windowLayer == 0, w.frame.width >= 64, w.frame.height >= 64,
+                  w.owningApplication?.processID != ownPID else { return nil }
+            let app = w.owningApplication?.applicationName ?? "Application"
+            let t = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return DiscoveredWindow(
+                windowID: w.windowID,
+                title: t.isEmpty ? app : t,
+                appName: app,
+                ownerBundleID: w.owningApplication?.bundleIdentifier,
+                width: Int(w.frame.width),
+                height: Int(w.frame.height)
+            )
+        }
+        guard let selected = Self.selectWindow(
+            from: descriptors,
+            windowID: config.windowID,
+            ownerBundleID: config.windowOwnerBundleID
+        ) else {
+            return nil
+        }
+        return windows.first(where: { $0.windowID == selected.windowID })
+    }
+
+    private func markTargetLost(
+        status: String,
+        missingLabel: String,
+        candidates: [SourceReplacementCandidate],
+        config: VideoSourceConfig,
+        generation: UInt64
+    ) {
+        let callback: ((SourceTargetLossInfo) -> Void)?
+        stateLock.lock()
+        if _generation == generation {
+            _isRunning = false
+            _isTargetMissing = true
+            _statusText = status
+            _latestPixelBuffer = nil
+            _latestImage = nil
+            _latestImageSequence = 0
+            callback = _onTargetLost
+        } else {
+            callback = nil
+        }
+        stateLock.unlock()
+
+        if let callback {
+            callback(SourceTargetLossInfo(
+                sourceID: sourceID,
+                sourceName: config.name,
+                kind: config.kind,
+                missingTargetLabel: missingLabel,
+                candidates: candidates
+            ))
         }
     }
 
@@ -486,8 +717,13 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
         streamConfig.excludesCurrentProcessAudio = true
         streamConfig.sampleRate = 48_000
         streamConfig.channelCount = 2
+        let captureFPS: Int = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _targetCaptureFPS
+        }()
         streamConfig.queueDepth = 4
-        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(60, captureFPS))))
 
         let crop = config.screenCropRect
         let shouldApplyCrop = config.kind == .screenRegion || crop != .full
@@ -534,6 +770,9 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
         stateLock.lock()
         if _generation == generation {
             _isRunning = running
+            if running {
+                _isTargetMissing = false
+            }
             _statusText = status
         }
         stateLock.unlock()
@@ -585,9 +824,34 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
     // MARK: - SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let cfg: VideoSourceConfig
+        let callback: ((SourceTargetLossInfo) -> Void)?
         stateLock.lock()
+        // Ignore delayed stop callbacks from superseded streams or intentional user stops (FIX-01).
+        guard _desiredRunning, _activeStreamRef === stream else {
+            stateLock.unlock()
+            return
+        }
+        _activeStreamRef = nil
         _isRunning = false
+        _isTargetMissing = true
+        _latestPixelBuffer = nil
+        _latestImage = nil
+        _latestImageSequence = 0
         _statusText = permissionFriendlyErrorMessage(error)
+        cfg = _config
+        callback = _onTargetLost
         stateLock.unlock()
+
+        if let callback {
+            let label = cfg.windowTitle ?? cfg.name
+            callback(SourceTargetLossInfo(
+                sourceID: sourceID,
+                sourceName: cfg.name,
+                kind: cfg.kind,
+                missingTargetLabel: label,
+                candidates: []
+            ))
+        }
     }
 }

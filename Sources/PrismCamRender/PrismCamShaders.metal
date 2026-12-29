@@ -24,6 +24,7 @@ struct LayerUniforms {
     float4 lutParams;     // lutIntensity, lutScale, lutOffset, reserved
     float4 vbgParams;     // modeCode (0=off,1=remove,2=solid,3=textured), featherSoftness, bgUsesSourceUV, reserved
     float4 vbgColor;      // solidR, solidG, solidB, solidA
+    float4 shadowParams;  // radiusPx, offsetYPx, opacity, enabled
 };
 
 struct BlurUniforms {
@@ -55,7 +56,10 @@ vertex VertexOut prism_layer_vert(
     float2 uv = corners[vid];
     float2 halfSize = u.destRect.zw * 0.5;
     float2 center = u.destRect.xy + halfSize;
-    float2 local = (uv - 0.5) * u.destRect.zw;
+    float shadowPad = (u.shadowParams.w > 0.5) ? (u.shadowParams.x * 1.8 + abs(u.shadowParams.y) + 2.0) : 0.0;
+    float2 expandedSize = u.destRect.zw + float2(shadowPad * 2.0);
+    float2 local = (uv - 0.5) * expandedSize;
+    float2 contentUV = (local + halfSize) / max(u.destRect.zw, float2(1.0));
 
     float rot = u.canvasAndRot.z;
     float2 rotated = local;
@@ -71,7 +75,7 @@ vertex VertexOut prism_layer_vert(
 
     VertexOut out;
     out.position = float4(ndcX, ndcY, 0.0, 1.0);
-    out.localUV = uv;
+    out.localUV = contentUV;
     out.localPx = local;
     return out;
 }
@@ -100,6 +104,17 @@ static inline float2 computeSampleUV(float2 localUV, constant LayerUniforms &u) 
 static inline float roundedBoxSDF(float2 p, float2 halfExtent, float radius) {
     float2 q = abs(p) - (halfExtent - float2(radius));
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+static inline half computeDropShadowAlpha(float2 localPx, constant LayerUniforms &u) {
+    if (u.shadowParams.w <= 0.5f) { return 0.0h; }
+    float2 halfExtent = u.destRect.zw * 0.5f;
+    float clampedR = min(u.shapeParams.z, min(halfExtent.x, halfExtent.y));
+    float2 shifted = localPx - float2(0.0f, u.shadowParams.y);
+    float sDist = roundedBoxSDF(shifted, halfExtent, clampedR);
+    float sigma = max(1.0f, u.shadowParams.x * 0.48f);
+    float falloff = (sDist <= 0.0f) ? 1.0f : exp(-(sDist * sDist) / (2.0f * sigma * sigma));
+    return half(falloff * u.shadowParams.z);
 }
 
 static inline half2 rgbToCbCr(half3 rgb) {
@@ -224,10 +239,11 @@ static inline half4 applyEffectsAndShape(
         rgb = mix(rgb, lutRGB, half(u.lutParams.x));
     }
 
-    // 4. SDF Anti-Aliased Rounded Corners + Crisp Border Ring
+    // 4. SDF Anti-Aliased Rounded Corners + Crisp Border Ring + Analytical Soft Drop Shadow (OPT-02)
     float radius = u.shapeParams.z;
     float borderW = u.shapeParams.w;
-    if (radius > 0.5f || borderW > 0.4f) {
+    bool hasShadow = u.shadowParams.w > 0.5f;
+    if (radius > 0.5f || borderW > 0.4f || hasShadow) {
         float2 halfExtent = u.destRect.zw * 0.5f;
         float clampedR = min(radius, min(halfExtent.x, halfExtent.y));
         float dist = roundedBoxSDF(localPx, halfExtent, clampedR);
@@ -240,6 +256,13 @@ static inline half4 applyEffectsAndShape(
             half4 borderCol = half4(u.borderColor);
             rgb = mix(rgb, borderCol.rgb, borderMix * borderCol.a);
             alpha = max(alpha, borderMix * borderCol.a);
+        }
+
+        if (hasShadow && dist > -0.75f && alpha < 0.999h) {
+            half sAlpha = computeDropShadowAlpha(localPx, u);
+            half outA = alpha + sAlpha * (1.0h - alpha);
+            rgb = (outA > 0.0005h) ? ((rgb * alpha) / outA) : half3(0.0h);
+            alpha = outA;
         }
     }
 
@@ -255,6 +278,10 @@ fragment half4 prism_layer_frag_bgra(
     texture2d<half, access::sample> matteTex [[texture(3)]],
     texture2d<half, access::sample> bgTex [[texture(4)]]
 ) {
+    if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+        half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+        return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+    }
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = computeSampleUV(in.localUV, u);
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
@@ -284,6 +311,10 @@ fragment half4 prism_layer_frag_yuv420(
     texture2d<half, access::sample> matteTex [[texture(3)]],
     texture2d<half, access::sample> bgTex [[texture(4)]]
 ) {
+    if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+        half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+        return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+    }
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = computeSampleUV(in.localUV, u);
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
@@ -303,6 +334,10 @@ fragment half4 prism_layer_frag_yuv422(
     texture2d<half, access::sample> matteTex [[texture(3)]],
     texture2d<half, access::sample> bgTex [[texture(4)]]
 ) {
+    if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+        half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+        return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+    }
     constexpr sampler sNearest(filter::nearest, address::clamp_to_edge);
     constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
     float2 uv = computeSampleUV(in.localUV, u);

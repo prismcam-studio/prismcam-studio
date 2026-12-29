@@ -45,15 +45,95 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         return sinkClient.activeConsumerDimensions
     }
 
+    /// Active negotiated frame rate on the virtual camera source stream (OPT-03).
+    public var activeConsumerFPS: Int? {
+        guard isExtensionBundled && sinkClient.isConnected else { return nil }
+        return sinkClient.activeConsumerFPS
+    }
+
+    /// Number of built-in self-test readers (e.g. Check My Setup) currently open so they never inflate real external viewer count (FIX-07 / NEW-01).
+    public var internalTestViewerCount: Int {
+        get { stateLock.withLock { _internalTestViewerCount } }
+        set { stateLock.withLock { _internalTestViewerCount = max(0, newValue) } }
+    }
+
+    /// Exact external viewer status `(count, isKnown)` with built-in test viewers excluded (FIX-07).
+    public var externalViewerStatus: (count: Int, isKnown: Bool) {
+        guard isExtensionBundled && sinkClient.isConnected else { return (0, false) }
+        let raw = sinkClient.externalViewerStatus
+        let excluded = internalTestViewerCount
+        return (max(0, raw.count - excluded), raw.isKnown)
+    }
+
+    /// Age in seconds since the last frame was delivered to the virtual camera sink.
+    public var lastEnqueuedFrameAgeSeconds: Double {
+        sinkClient.lastEnqueuedFrameAgeSeconds
+    }
+
+    /// Pure status resolver separating Off, Ready, In Use (N), Stalled, Disconnected, and Viewer Status Unknown (FIX-07).
+    public static func resolveViewerStatus(
+        isEnabled: Bool,
+        isExtensionBundled: Bool,
+        isSinkConnected: Bool,
+        wasDisconnectedMidSession: Bool,
+        rawViewerCount: Int,
+        viewerStatusKnown: Bool,
+        testViewerCount: Int = 0,
+        lastFrameAgeSeconds: Double = 0,
+        hasPublishedFrames: Bool = false
+    ) -> VirtualCameraViewerStatus {
+        guard isEnabled else { return .off }
+        if isExtensionBundled {
+            if !isSinkConnected {
+                // Honest status (FIX-07): never claim "Ready" when the bundled extension sink isn't connected.
+                return .disconnected
+            }
+            if !viewerStatusKnown {
+                return .viewerStatusUnknown
+            }
+            let externalCount = max(0, rawViewerCount - max(0, testViewerCount))
+            if externalCount > 0 {
+                if hasPublishedFrames && lastFrameAgeSeconds > 2.5 {
+                    return .stalled
+                }
+                return .inUse(viewerCount: externalCount)
+            }
+            return .ready
+        }
+        return .ready
+    }
+
+    /// Current live viewer status for UI display (FIX-07).
+    public var currentViewerStatus: VirtualCameraViewerStatus {
+        let (enabled, disconnected, testCount, published) = stateLock.withLock {
+            (_isEnabled, _wasDisconnectedMidSession, _internalTestViewerCount, _publishedFrameCount > 0)
+        }
+        let raw: (count: Int, isKnown: Bool) = isExtensionBundled && sinkClient.isConnected
+            ? sinkClient.externalViewerStatus
+            : (count: 0, isKnown: false)
+        return Self.resolveViewerStatus(
+            isEnabled: enabled,
+            isExtensionBundled: isExtensionBundled,
+            isSinkConnected: sinkClient.isConnected,
+            wasDisconnectedMidSession: disconnected,
+            rawViewerCount: raw.count,
+            viewerStatusKnown: raw.isKnown,
+            testViewerCount: testCount,
+            lastFrameAgeSeconds: sinkClient.lastEnqueuedFrameAgeSeconds,
+            hasPublishedFrames: published
+        )
+    }
+
     /// Returns `true` when frames should be rendered/pushed to the virtual camera sink:
     /// always `false` when virtual camera is disabled, `false` when the bundled extension's
-    /// CMIO sink is disconnected (avoiding idle GPU burn), and `false` on extension v5+ when
-    /// zero external video apps (Zoom/Chrome/Teams/OBS) are currently pulling frames.
+    /// CMIO sink is disconnected (avoiding idle GPU burn), and `false` when zero readers (including
+    /// any active Check My Setup test reader) are pulling frames.
     public var shouldPublishFrames: Bool {
         guard isEnabled else { return false }
         if isExtensionBundled {
             guard sinkClient.isConnected else { return false }
-            return sinkClient.hasActiveExternalClients
+            let raw = sinkClient.externalViewerStatus
+            return raw.isKnown ? (raw.count > 0) : true
         }
         return bridge.isOpen
     }
@@ -65,6 +145,8 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     private var _statusMessage: String = ""
     private var _publishedFrameCount: UInt64 = 0
     private var _isEnabled: Bool = true
+    private var _wasDisconnectedMidSession: Bool = false
+    private var _internalTestViewerCount: Int = 0
     private var pendingAction: PendingExtensionAction?
     private var sinkReconnectTimer: DispatchSourceTimer?
 
@@ -115,6 +197,18 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         }
         sinkClient.onDisconnected = { [weak self] in
             guard let self else { return }
+            self.stateLock.withLock {
+                self._wasDisconnectedMidSession = true
+            }
+            // FIX-07: Never leave the UI claiming "Virtual Camera Live" after a sink disconnect!
+            self.updateState(
+                .bridgeReady,
+                message: "Virtual Camera disconnected — attempting automatic reconnect (relaunch PrismCam Studio if the camera extension was force-killed)."
+            )
+            self.scheduleSinkReconnectTimerIfNeeded()
+        }
+        sinkClient.onDeviceArrived = { [weak self] in
+            guard let self else { return }
             self.scheduleSinkReconnectTimerIfNeeded()
         }
     }
@@ -147,7 +241,10 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
                 }
                 if self.sinkClient.isConnected || self.sinkClient.connectIfNeeded() {
                     self.stopSinkReconnectTimerOnQueue()
-                    self.updateState(.active, message: "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected).")
+                    self.stateLock.withLock {
+                        self._wasDisconnectedMidSession = false
+                    }
+                    self.updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
                 }
             }
             self.sinkReconnectTimer = timer

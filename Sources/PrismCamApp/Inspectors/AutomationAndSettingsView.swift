@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import PrismCamCore
+import PrismCamMedia
 
 public struct AutomationAndSettingsView: View {
     @ObservedObject var engine: StudioEngine
@@ -560,6 +561,61 @@ public struct AutomationAndSettingsView: View {
                 }
             }
 
+            AutomationSectionCard(title: "Local AI Bridge (MCP)", systemImage: "cpu") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(
+                        "Enable Private Local MCP Socket",
+                        isOn: Binding(
+                            get: { engine.project.mcpServerEnabled },
+                            set: { engine.setMCPServerEnabled($0) }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.caption.weight(.semibold))
+
+                    Text("Lets Claude Desktop, Cursor, or Antigravity tune camera settings and switch scenes over a private local Unix socket with Keychain auth and one-time pairing approval. Off by default.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let connected = engine.activeMCPClientName {
+                        HStack {
+                            Text("Connected: \(connected)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                            Spacer()
+                            Button("Disconnect") {
+                                engine.disconnectActiveMCPSessions()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Button("Connect Claude Desktop") {
+                            engine.installIntoClaudeDesktopConfig()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Copy MCP Config") {
+                            let execPath = Bundle.main.executableURL?.path ?? "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
+                            let snippet = LocalMCPServer.claudeDesktopConfigSnippet(
+                                executablePath: execPath,
+                                port: engine.project.mcpServerPort
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(snippet, forType: .string)
+                            engine.notify("Copied MCP config (Keychain-authenticated, zero plaintext secrets).")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
             AutomationSectionCard(title: "Engine Telemetry", systemImage: "cpu") {
                 EngineTelemetryLiveRowsView(
                     store: engine.telemetryStore,
@@ -878,8 +934,10 @@ private struct EngineTelemetryLiveRowsView: View {
         VStack(alignment: .leading, spacing: 5) {
             row("GPU Renderer", value: store.telemetry.gpuName)
             row("Canvas", value: "\(store.telemetry.outputWidth)×\(store.telemetry.outputHeight) @ \(store.telemetry.targetFPS) fps")
-            row("Render Time", value: String(format: "%.1f ms (%.1f fps)", store.telemetry.renderTimeMs, store.telemetry.actualFPS))
-            row("Sources / Scenes", value: "\(sourceCount) sources · \(presetCount) presets")
+            row("Completed FPS", value: String(format: "%.1f fps · %.1f ms", store.telemetry.actualFPS, store.telemetry.renderTimeMs))
+            row("Virtual Camera", value: store.telemetry.virtualCameraViewerStatus.shortLabel)
+            row("GPU Busy Skips / Tier 2", value: "\(store.telemetry.skippedBusyFrameCount) / \(store.telemetry.fallbackTier2FrameCount)")
+            row("Sources / Scenes", value: "\(sourceCount) sources · \(presetCount) scenes")
         }
     }
 

@@ -31,6 +31,9 @@ public struct SourcesInspectorView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 topBar
+                if !engine.lostSourceAlerts.isEmpty {
+                    lostSourcesSection
+                }
                 if !dismissedPermissionBanner && (!engine.hasCameraPermission || !engine.hasScreenCapturePermission) {
                     permissionsBannerCard
                 }
@@ -155,6 +158,49 @@ public struct SourcesInspectorView: View {
             .menuStyle(.borderedButton)
             .controlSize(.small)
             .fixedSize()
+        }
+    }
+
+    // MARK: - Lost-Source Privacy Recovery (FIX-01)
+
+    private var lostSourcesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(engine.lostSourceAlerts) { alert in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("\(alert.sourceName) paused")
+                            .font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        Button {
+                            engine.dismissLostSourceAlert(sourceID: alert.sourceID)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Text("\(alert.missingTargetLabel) is no longer available. Choose a replacement below to resume.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(alert.candidates.prefix(3)) { cand in
+                        Button("Switch to \(cand.label)") {
+                            engine.confirmSourceReplacement(sourceID: alert.sourceID, candidate: cand)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.orange.opacity(0.32), lineWidth: 1)
+                )
+            }
         }
     }
 
@@ -784,7 +830,12 @@ public struct SourcesInspectorView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.system(size: 11))
-                .help("Automatically scales 4K/5K/ultrawide displays cleanly into 1920×1080 while preserving aspect ratio")
+                .help("Scales 4K/5K/ultrawide displays into 1920×1080 while preserving aspect ratio")
+
+            Toggle("Exclude PrismCam Studio windows", isOn: binding(for: source, keyPath: \.excludeOwnWindows))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
 
             Toggle("Show Mouse Cursor", isOn: binding(for: source, keyPath: \.showCursor))
                 .toggleStyle(.switch)
@@ -792,6 +843,11 @@ public struct SourcesInspectorView: View {
                 .font(.system(size: 11))
 
             Toggle("Capture System Audio", isOn: binding(for: source, keyPath: \.captureSystemAudio))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+
+            Toggle("Keep audio playing across scenes", isOn: binding(for: source, keyPath: \.playAudioAcrossScenes))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.system(size: 11))
@@ -809,10 +865,14 @@ public struct SourcesInspectorView: View {
                     if newID == 0 {
                         updated.windowID = nil
                         updated.windowTitle = nil
+                        updated.windowOwnerBundleID = nil
+                        updated.windowOwnerAppName = nil
                     } else {
                         updated.windowID = newID
                         if let win = engine.windows.first(where: { $0.windowID == newID }) {
                             updated.windowTitle = win.title
+                            updated.windowOwnerBundleID = win.ownerBundleID
+                            updated.windowOwnerAppName = win.appName
                         }
                     }
                 }
@@ -1110,6 +1170,11 @@ public struct SourcesInspectorView: View {
                 .controlSize(.small)
             }
 
+            Toggle("Keep audio playing across scenes", isOn: binding(for: source, keyPath: \.playAudioAcrossScenes))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+
             // Isolated leaf view for live slide controls & video progress (0 parent redraws when static/paused!)
             MediaFilePlaybackControlsView(
                 provider: engine.playlistProvider(for: source.id),
@@ -1233,6 +1298,11 @@ public struct SourcesInspectorView: View {
                 .labelsHidden()
                 .controlSize(.small)
             }
+
+            Toggle("Keep audio playing across scenes", isOn: binding(for: source, keyPath: \.playAudioAcrossScenes))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
 
             Toggle("Shuffle Playlist", isOn: binding(for: source, keyPath: \.playlist.shuffle))
                 .toggleStyle(.switch)
@@ -2146,25 +2216,40 @@ private struct MediaFilePlaybackControlsView: View {
                         .controlSize(.small)
                     }
 
+                    if provider.isPresentationApproximation, let warn = provider.presentationWarningMessage {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.orange)
+                                .padding(.top, 1)
+                            Text(warn)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(7)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(0..<slideCount, id: \.self) { idx in
+                        LazyHStack(spacing: 6) {
+                            ForEach(0..<min(slideCount, 60), id: \.self) { idx in
                                 let active = (idx == currentSlideIndex)
-                                Button {
+                                AsyncSlideThumbnailTile(
+                                    provider: provider,
+                                    slideIndex: idx,
+                                    isActive: active,
+                                    helpText: slideTitles.indices.contains(idx) ? slideTitles[idx] : "Slide \(idx + 1)"
+                                ) {
                                     provider.selectItem(at: idx)
                                     bumpAfterAction()
-                                } label: {
-                                    Text("\(idx + 1)")
-                                        .font(.system(size: 10, weight: active ? .bold : .medium, design: .monospaced))
-                                        .frame(minWidth: 26, minHeight: 22)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(active ? Color.accentColor : Color.primary.opacity(0.08))
-                                        )
-                                        .foregroundStyle(active ? Color.white : Color.primary)
                                 }
-                                .buttonStyle(.plain)
-                                .help(slideTitles.indices.contains(idx) ? slideTitles[idx] : "Slide \(idx + 1)")
+                            }
+                            if slideCount > 60 {
+                                Text("+\(slideCount - 60) more")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
                             }
                         }
                     }
@@ -2236,6 +2321,61 @@ private struct MediaFilePlaybackControlsView: View {
     private func bumpAfterAction() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             tick &+= 1
+        }
+    }
+}
+
+/// Asynchronous, cached slide thumbnail tile so SwiftUI filmstrips never rasterize PDFs on `@MainActor` (`FIX-06`).
+private struct AsyncSlideThumbnailTile: View {
+    let provider: MediaAndPlaylistProvider
+    let slideIndex: Int
+    let isActive: Bool
+    let helpText: String
+    let onSelect: () -> Void
+
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(spacing: 2) {
+                if let thumb = thumbnail ?? provider.cachedSlideThumbnail(at: slideIndex, maxDimension: 120) {
+                    Image(decorative: thumb, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 56, height: 32)
+                        .clipped()
+                        .cornerRadius(4)
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 56, height: 32)
+                        .overlay(
+                            Text("\(slideIndex + 1)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        )
+                }
+                Text("\(slideIndex + 1)")
+                    .font(.system(size: 9.5, weight: isActive ? .bold : .medium, design: .monospaced))
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isActive ? Color.accentColor : Color.primary.opacity(0.08))
+            )
+            .foregroundStyle(isActive ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .task(id: "\(provider.sourceID.uuidString)-\(slideIndex)-\(provider.itemCount)") {
+            if let cached = provider.cachedSlideThumbnail(at: slideIndex, maxDimension: 120) {
+                thumbnail = cached
+                return
+            }
+            let loaded = await provider.slideThumbnailAsync(at: slideIndex, maxDimension: 120)
+            if !Task.isCancelled {
+                thumbnail = loaded
+            }
         }
     }
 }

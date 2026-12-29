@@ -5,19 +5,157 @@ import CoreMedia
 
 // MARK: - Telemetry & Diagnostics
 
-public struct StreamDestinationStatus: Equatable {
+public enum StreamDestinationPhase: String, Codable, Equatable, Sendable {
+    case idle = "Idle"
+    case connecting = "Connecting"
+    case sending = "Sending"
+    case retrying = "Retrying"
+    case failed = "Failed"
+}
+
+public struct StreamDestinationStatus: Equatable, Sendable {
     public var destinationID: UUID
     public var isLive: Bool
+    public var phase: StreamDestinationPhase
     public var bitrateKbps: Double
     public var uptimeSeconds: Double
     public var lastError: String?
+    public var reconnectAttempt: Int
+    public var maxReconnectAttempts: Int
+    public var droppedAudioFrames: Int64
+    public var bytesSent: Int64
 
-    public init(destinationID: UUID, isLive: Bool = false, bitrateKbps: Double = 0, uptimeSeconds: Double = 0, lastError: String? = nil) {
+    public init(
+        destinationID: UUID,
+        isLive: Bool = false,
+        phase: StreamDestinationPhase? = nil,
+        bitrateKbps: Double = 0,
+        uptimeSeconds: Double = 0,
+        lastError: String? = nil,
+        reconnectAttempt: Int = 0,
+        maxReconnectAttempts: Int = 5,
+        droppedAudioFrames: Int64 = 0,
+        bytesSent: Int64 = 0
+    ) {
         self.destinationID = destinationID
         self.isLive = isLive
+        self.phase = phase ?? (isLive ? .sending : (lastError != nil ? .failed : .idle))
         self.bitrateKbps = bitrateKbps
         self.uptimeSeconds = uptimeSeconds
         self.lastError = lastError
+        self.reconnectAttempt = reconnectAttempt
+        self.maxReconnectAttempts = maxReconnectAttempts
+        self.droppedAudioFrames = droppedAudioFrames
+        self.bytesSent = bytesSent
+    }
+}
+
+public struct RecordedTakeSummary: Equatable, Identifiable, Sendable {
+    public var id: URL { url }
+    public var url: URL
+    public var isPlayable: Bool
+    public var durationSeconds: Double
+    public var hasVideo: Bool
+    public var hasAudio: Bool
+    public var fileSizeBytes: Int64
+    public var errorMessage: String?
+    public var isRecoveredCandidate: Bool
+
+    public init(
+        url: URL,
+        isPlayable: Bool,
+        durationSeconds: Double,
+        hasVideo: Bool,
+        hasAudio: Bool,
+        fileSizeBytes: Int64,
+        errorMessage: String? = nil,
+        isRecoveredCandidate: Bool = false
+    ) {
+        self.url = url
+        self.isPlayable = isPlayable
+        self.durationSeconds = durationSeconds
+        self.hasVideo = hasVideo
+        self.hasAudio = hasAudio
+        self.fileSizeBytes = fileSizeBytes
+        self.errorMessage = errorMessage
+        self.isRecoveredCandidate = isRecoveredCandidate
+    }
+}
+
+public struct SourceReplacementCandidate: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var label: String
+    public var subtitle: String
+    public var windowID: UInt32?
+    public var ownerBundleID: String?
+    public var ownerAppName: String?
+    public var windowTitle: String?
+    public var displayID: UInt32?
+    public var cameraUniqueID: String?
+
+    public init(
+        id: String,
+        label: String,
+        subtitle: String = "",
+        windowID: UInt32? = nil,
+        ownerBundleID: String? = nil,
+        ownerAppName: String? = nil,
+        windowTitle: String? = nil,
+        displayID: UInt32? = nil,
+        cameraUniqueID: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.subtitle = subtitle
+        self.windowID = windowID
+        self.ownerBundleID = ownerBundleID
+        self.ownerAppName = ownerAppName
+        self.windowTitle = windowTitle
+        self.displayID = displayID
+        self.cameraUniqueID = cameraUniqueID
+    }
+}
+
+public struct SourceTargetLossInfo: Identifiable, Equatable, @unchecked Sendable {
+    public var id: UUID { sourceID }
+    public var sourceID: UUID
+    public var sourceName: String
+    public var kind: VideoSourceKind
+    public var missingTargetLabel: String
+    public var candidates: [SourceReplacementCandidate]
+
+    public init(
+        sourceID: UUID,
+        sourceName: String,
+        kind: VideoSourceKind,
+        missingTargetLabel: String,
+        candidates: [SourceReplacementCandidate] = []
+    ) {
+        self.sourceID = sourceID
+        self.sourceName = sourceName
+        self.kind = kind
+        self.missingTargetLabel = missingTargetLabel
+        self.candidates = candidates
+    }
+}
+
+public enum VirtualCameraViewerStatus: Equatable, Sendable {
+    case off
+    case ready
+    case inUse(viewerCount: Int)
+    case stalled
+    case disconnected
+    case viewerStatusUnknown
+
+    public var shortLabel: String {
+        switch self {
+        case .off: return "Camera Off"
+        case .ready: return "Ready"
+        case .inUse(let count): return count == 1 ? "In Use (1)" : "In Use (\(count))"
+        case .stalled: return "Stalled"
+        case .disconnected: return "Disconnected"
+        case .viewerStatusUnknown: return "Ready (Viewers Unknown)"
+        }
     }
 }
 
@@ -63,7 +201,16 @@ public struct StudioTelemetry: Equatable {
     public var recordingDurationSeconds: Double
     public var recordingFileSizeBytes: Int64
     public var activeStreamCount: Int
+    public var enabledStreamCount: Int
+    public var droppedStreamAudioFrames: UInt64
     public var virtualCameraState: VirtualCameraState
+    public var virtualCameraViewerStatus: VirtualCameraViewerStatus
+    public var virtualCameraViewerCount: Int
+    public var virtualCameraNegotiatedWidth: Int
+    public var virtualCameraNegotiatedHeight: Int
+    public var virtualCameraLastFrameAgeSeconds: Double
+    public var skippedBusyFrameCount: UInt64
+    public var fallbackTier2FrameCount: UInt64
     public var motionIntensityPercent: Double
     public var lanStreamURL: String?
     public var lanConnectedClientCount: Int
@@ -84,7 +231,16 @@ public struct StudioTelemetry: Equatable {
         recordingDurationSeconds: Double = 0,
         recordingFileSizeBytes: Int64 = 0,
         activeStreamCount: Int = 0,
+        enabledStreamCount: Int = 0,
+        droppedStreamAudioFrames: UInt64 = 0,
         virtualCameraState: VirtualCameraState = .bridgeReady,
+        virtualCameraViewerStatus: VirtualCameraViewerStatus = .ready,
+        virtualCameraViewerCount: Int = 0,
+        virtualCameraNegotiatedWidth: Int = 0,
+        virtualCameraNegotiatedHeight: Int = 0,
+        virtualCameraLastFrameAgeSeconds: Double = 0,
+        skippedBusyFrameCount: UInt64 = 0,
+        fallbackTier2FrameCount: UInt64 = 0,
         motionIntensityPercent: Double = 0,
         lanStreamURL: String? = nil,
         lanConnectedClientCount: Int = 0,
@@ -104,7 +260,16 @@ public struct StudioTelemetry: Equatable {
         self.recordingDurationSeconds = recordingDurationSeconds
         self.recordingFileSizeBytes = recordingFileSizeBytes
         self.activeStreamCount = activeStreamCount
+        self.enabledStreamCount = enabledStreamCount
+        self.droppedStreamAudioFrames = droppedStreamAudioFrames
         self.virtualCameraState = virtualCameraState
+        self.virtualCameraViewerStatus = virtualCameraViewerStatus
+        self.virtualCameraViewerCount = virtualCameraViewerCount
+        self.virtualCameraNegotiatedWidth = virtualCameraNegotiatedWidth
+        self.virtualCameraNegotiatedHeight = virtualCameraNegotiatedHeight
+        self.virtualCameraLastFrameAgeSeconds = virtualCameraLastFrameAgeSeconds
+        self.skippedBusyFrameCount = skippedBusyFrameCount
+        self.fallbackTier2FrameCount = fallbackTier2FrameCount
         self.motionIntensityPercent = motionIntensityPercent
         self.lanStreamURL = lanStreamURL
         self.lanConnectedClientCount = lanConnectedClientCount
@@ -244,18 +409,27 @@ public struct DiscoveredDisplay: Identifiable, Equatable, Hashable {
     }
 }
 
-public struct DiscoveredWindow: Identifiable, Equatable, Hashable {
+public struct DiscoveredWindow: Identifiable, Equatable, Hashable, Sendable {
     public var id: UInt32 { windowID }
     public var windowID: UInt32
     public var title: String
     public var appName: String
+    public var ownerBundleID: String?
     public var width: Int
     public var height: Int
 
-    public init(windowID: UInt32, title: String, appName: String, width: Int, height: Int) {
+    public init(
+        windowID: UInt32,
+        title: String,
+        appName: String,
+        ownerBundleID: String? = nil,
+        width: Int,
+        height: Int
+    ) {
         self.windowID = windowID
         self.title = title
         self.appName = appName
+        self.ownerBundleID = ownerBundleID
         self.width = width
         self.height = height
     }

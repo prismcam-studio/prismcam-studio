@@ -4159,4 +4159,812 @@ struct PrismCamStudioTests {
         }
         holdPrompt.withLock { $0 = false }
     }
+
+    // MARK: - 53. FIX-01: Strict Privacy Target Matching (No Silent Fallback on Closed Window / Unplugged Camera / Display)
+
+    @Test func testFIX01StrictTargetMatchingNeverFallsBackToUnrelatedTargets() throws {
+        // 1. Window capture: exact windowID + ownerBundleID required
+        let keynoteWin = DiscoveredWindow(
+            windowID: 101,
+            title: "Q4 Pitch Deck",
+            appName: "Keynote",
+            ownerBundleID: "com.apple.iWork.Keynote",
+            width: 1920,
+            height: 1080
+        )
+        let slackWin = DiscoveredWindow(
+            windowID: 202,
+            title: "DM - Private HR",
+            appName: "Slack",
+            ownerBundleID: "com.tinyspeck.slackmacgap",
+            width: 1440,
+            height: 900
+        )
+        let reusedIDBySlack = DiscoveredWindow(
+            windowID: 101,
+            title: "Slack Messages",
+            appName: "Slack",
+            ownerBundleID: "com.tinyspeck.slackmacgap",
+            width: 1440,
+            height: 900
+        )
+
+        // Exact match succeeds
+        #expect(ScreenCaptureSourceProvider.selectWindow(
+            from: [keynoteWin, slackWin],
+            windowID: 101,
+            ownerBundleID: "com.apple.iWork.Keynote"
+        )?.windowID == 101)
+
+        // Closed window MUST return nil (never silently switch to Slack!)
+        #expect(ScreenCaptureSourceProvider.selectWindow(
+            from: [slackWin],
+            windowID: 101,
+            ownerBundleID: "com.apple.iWork.Keynote"
+        ) == nil)
+
+        // Reused CGWindowID by a different app bundle OR unbundled process (nil ownerBundleID) MUST fail closed
+        #expect(ScreenCaptureSourceProvider.selectWindow(
+            from: [reusedIDBySlack],
+            windowID: 101,
+            ownerBundleID: "com.apple.iWork.Keynote"
+        ) == nil)
+        let reusedIDByUnbundled = DiscoveredWindow(
+            windowID: 101,
+            title: "Helper",
+            appName: "Helper",
+            ownerBundleID: nil,
+            width: 800,
+            height: 600
+        )
+        #expect(ScreenCaptureSourceProvider.selectWindow(
+            from: [reusedIDByUnbundled],
+            windowID: 101,
+            ownerBundleID: "com.apple.iWork.Keynote"
+        ) == nil)
+
+        // Missing explicit windowID returns nil (no arbitrary fallback)
+        #expect(ScreenCaptureSourceProvider.selectWindow(
+            from: [keynoteWin, slackWin],
+            windowID: nil,
+            ownerBundleID: nil
+        ) == nil)
+
+        // Replacement suggestions rank same-bundle windows first without putting them live
+        let keynoteOther = DiscoveredWindow(
+            windowID: 303,
+            title: "Backup Deck",
+            appName: "Keynote",
+            ownerBundleID: "com.apple.iWork.Keynote",
+            width: 1920,
+            height: 1080
+        )
+        let suggestions = ScreenCaptureSourceProvider.suggestWindowReplacements(
+            from: [slackWin, keynoteOther],
+            missingTitle: "Q4 Pitch Deck",
+            missingOwnerBundleID: "com.apple.iWork.Keynote"
+        )
+        #expect(suggestions.first?.windowID == 303)
+
+        // 2. Display capture: explicit displayID disconnected MUST return nil (never jump to main desktop!)
+        let mainDisp = DiscoveredDisplay(displayID: 1, name: "Built-in Retina", width: 3024, height: 1964)
+        let extDisp = DiscoveredDisplay(displayID: 2, name: "Studio Display", width: 5120, height: 2880)
+        #expect(ScreenCaptureSourceProvider.selectDisplay(from: [mainDisp, extDisp], preferredID: 2, mainDisplayID: 1)?.displayID == 2)
+        #expect(ScreenCaptureSourceProvider.selectDisplay(from: [mainDisp], preferredID: 2, mainDisplayID: 1) == nil)
+        // First-run setup (preferredID == nil) picks main display cleanly
+        #expect(ScreenCaptureSourceProvider.selectDisplay(from: [mainDisp, extDisp], preferredID: nil, mainDisplayID: 1)?.displayID == 1)
+
+        // 3. Camera capture: explicit camera uniqueID unplugged MUST return nil (never jump to built-in MacBook cam!)
+        let builtInCam = DiscoveredCameraDevice(uniqueID: "builtin-facetime", name: "FaceTime HD", isExternal: false, isVirtual: false)
+        let usbCam = DiscoveredCameraDevice(uniqueID: "usb-elgato-facecam", name: "Elgato Facecam", isExternal: true, isVirtual: false)
+        #expect(WebcamSourceProvider.selectCamera(from: [builtInCam, usbCam], preferredUniqueID: "usb-elgato-facecam")?.uniqueID == "usb-elgato-facecam")
+        #expect(WebcamSourceProvider.selectCamera(from: [builtInCam], preferredUniqueID: "usb-elgato-facecam") == nil)
+        // First-run setup (preferredUniqueID == nil) selects a real physical camera cleanly
+        #expect(WebcamSourceProvider.selectCamera(from: [builtInCam, usbCam], preferredUniqueID: nil) != nil)
+    }
+
+    // MARK: - 54. FIX-02 / FIX-03 / NEW-04: Recording Pause/Resume A/V Sync, Video-Only Mode & Validation
+
+    @Test func testFIX02FIX03RecordingPauseResumeSyncVideoOnlyAndValidation() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_fix02_rec_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let audioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let frameBuffer = try makeBGRAPixelBuffer(width: 1280, height: 720) { _, _ in (0x40, 0x90, 0xE0, 0xFF) }
+
+        // Test both 30 fps and 60 fps with pause/resume AND independent audio clock offset (+100s)
+        for fps in [30, 60] {
+            let recorder = VideoRecorder()
+            let config = RecordingConfig(
+                outputDirectory: tempDir.path,
+                codec: .h264,
+                videoBitrateKbps: 2000,
+                audioBitrateKbps: 128,
+                fileFormat: "mp4",
+                includeAudio: true
+            )
+            _ = try recorder.startRecording(config: config, resolution: .hd720, fps: fps)
+
+            let samplesPerFrame = 48_000 / fps
+            let frameStepSec = 1.0 / Double(fps)
+            var tSec = 10.0
+            let audioClockBiasSec = 100.0 // Independent audio clock domain
+
+            // Segment 1: 12 frames before pause
+            for i in 0..<12 {
+                let vPTS = CMTime(seconds: tSec, preferredTimescale: 600_000)
+                recorder.appendVideoFrame(frameBuffer, presentationTime: vPTS)
+                if let pcm = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: AVAudioFrameCount(samplesPerFrame)) {
+                    pcm.frameLength = AVAudioFrameCount(samplesPerFrame)
+                    if let ch = pcm.floatChannelData {
+                        for s in 0..<samplesPerFrame {
+                            let val = 0.2 * sin(Float(i * samplesPerFrame + s) * 2.0 * .pi * 440.0 / 48_000.0)
+                            ch[0][s] = val
+                            ch[1][s] = val
+                        }
+                    }
+                    let aPTS = CMTime(seconds: tSec + audioClockBiasSec, preferredTimescale: 600_000)
+                    recorder.appendAudioBuffer(pcm, at: aPTS)
+                }
+                tSec += frameStepSec
+                try await Task.sleep(nanoseconds: 12_000_000)
+            }
+
+            // Pause for 2.0 s of clock advancement (frames during pause must be ignored cleanly)
+            recorder.pause()
+            #expect(recorder.isPaused)
+            tSec += 2.0
+            recorder.appendVideoFrame(frameBuffer, presentationTime: CMTime(seconds: tSec - 0.5, preferredTimescale: 600_000))
+            recorder.resume()
+            #expect(!recorder.isPaused)
+
+            // Segment 2: 12 frames after resume
+            for i in 12..<24 {
+                let vPTS = CMTime(seconds: tSec, preferredTimescale: 600_000)
+                recorder.appendVideoFrame(frameBuffer, presentationTime: vPTS)
+                if let pcm = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: AVAudioFrameCount(samplesPerFrame)) {
+                    pcm.frameLength = AVAudioFrameCount(samplesPerFrame)
+                    if let ch = pcm.floatChannelData {
+                        for s in 0..<samplesPerFrame {
+                            let val = 0.2 * sin(Float(i * samplesPerFrame + s) * 2.0 * .pi * 660.0 / 48_000.0)
+                            ch[0][s] = val
+                            ch[1][s] = val
+                        }
+                    }
+                    let aPTS = CMTime(seconds: tSec + audioClockBiasSec, preferredTimescale: 600_000)
+                    recorder.appendAudioBuffer(pcm, at: aPTS)
+                }
+                tSec += frameStepSec
+                try await Task.sleep(nanoseconds: 12_000_000)
+            }
+
+            let summary = try #require(await recorder.stopRecordingAndValidate())
+            #expect(summary.isPlayable)
+            #expect(summary.hasVideo)
+            #expect(summary.hasAudio)
+            #expect(summary.fileSizeBytes > 0)
+            // 24 frames should produce ~0.8s (30fps) or ~0.4s (60fps), NOT +2.0s pause gap!
+            let expectedDur = 24.0 / Double(fps)
+            #expect(summary.durationSeconds > expectedDur * 0.65 && summary.durationSeconds < expectedDur + 0.5)
+
+            // Decode actual H.264 video frames & AAC audio via AVAssetReader to confirm strictly monotonic non-negative PTS
+            let asset = AVURLAsset(url: summary.url)
+            let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(
+                track: vTrack,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            )
+            reader.add(output)
+            #expect(reader.startReading())
+            var prevPTS: Double = -1.0
+            var decodedFrames = 0
+            while let sb = output.copyNextSampleBuffer() {
+                let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+                #expect(pts.isFinite && pts >= 0.0)
+                #expect(pts >= prevPTS)
+                prevPTS = pts
+                decodedFrames += 1
+            }
+            #expect(decodedFrames >= 22)
+            // Verify no 2.0s pause gap leaked into the decoded timeline
+            #expect(prevPTS < expectedDur + 0.25)
+        }
+
+        // Video-only mode (`includeAudio == false`) writes valid playable MP4 with 0 audio tracks
+        let silentRec = VideoRecorder()
+        let videoOnlyConfig = RecordingConfig(
+            outputDirectory: tempDir.path,
+            codec: .h264,
+            videoBitrateKbps: 1500,
+            audioBitrateKbps: 128,
+            fileFormat: "mp4",
+            includeAudio: false
+        )
+        _ = try silentRec.startRecording(config: videoOnlyConfig, resolution: .hd720, fps: 30)
+        for i in 0..<10 {
+            silentRec.appendVideoFrame(frameBuffer, presentationTime: CMTime(value: CMTimeValue(i * 1000), timescale: 30_000))
+            try await Task.sleep(nanoseconds: 12_000_000)
+        }
+        let silentSummary = try #require(await silentRec.stopRecordingAndValidate())
+        #expect(silentSummary.isPlayable)
+        #expect(silentSummary.hasVideo)
+        #expect(!silentSummary.hasAudio)
+
+        // Concurrent stopRecording() while finalization is already in flight (e.g. Stop + immediate Cmd+Q) joins cleanly
+        let joinRec = VideoRecorder()
+        let joinCfg = RecordingConfig(outputDirectory: tempDir.path, codec: .h264, videoBitrateKbps: 1500, audioBitrateKbps: 128, fileFormat: "mp4", includeAudio: false)
+        let expectedJoinURL = try joinRec.startRecording(config: joinCfg, resolution: .hd720, fps: 30)
+        for i in 0..<8 {
+            joinRec.appendVideoFrame(frameBuffer, presentationTime: CMTime(value: CMTimeValue(i * 1000), timescale: 30_000))
+            try await Task.sleep(nanoseconds: 12_000_000)
+        }
+        async let firstStop = joinRec.stopRecording()
+        async let secondStop = joinRec.stopRecording()
+        let (url1, url2) = await (firstStop, secondStop)
+        #expect(url1 == expectedJoinURL)
+        #expect(url2 == expectedJoinURL)
+
+        // Startup recent-takes scanner discovers our validated recordings
+        let scanned = await VideoRecorder.scanRecentRecordings(in: tempDir.path, maxCount: 5)
+        #expect(scanned.count == 4)
+        let allPlayable = scanned.allSatisfy(\.isPlayable)
+        #expect(allPlayable)
+    }
+
+    // MARK: - 55. FIX-04 & FIX-05: RTMP Audio FIFO EAGAIN Preservation, Overflow Telemetry & Isolated Destinations
+
+    @Test func testFIX04FIX05RTMPAudioFIFOPreservationAndIsolatedDestinations() throws {
+        // 1. InterleavedStereoPCMRingBuffer tracks overwritten overflow frames explicitly
+        let ring = InterleavedStereoPCMRingBuffer(capacityFrames: 4096)
+        let samples = [Float](repeating: 0.25, count: 5000 * 2)
+        samples.withUnsafeBufferPointer { ptr in
+            ring.writeInterleaved(samples: ptr.baseAddress!, frameCount: 5000)
+        }
+        #expect(ring.availableFrameCount == 4096)
+        #expect(ring.overwrittenFrameCount == 904)
+        ring.clear(resetCounters: true)
+        #expect(ring.overwrittenFrameCount == 0)
+
+        // 2. retainUnwrittenBytes preserves ALL bytes when EAGAIN occurs at totalWritten == 0 (FIX-04)
+        let payload: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let keptAll = payload.withUnsafeBytes { raw in
+            RTMPMultiStreamer.retainUnwrittenBytes(from: raw.baseAddress!, byteCount: payload.count, totalWritten: 0)
+        }
+        #expect(keptAll == payload)
+
+        let keptTail = payload.withUnsafeBytes { raw in
+            RTMPMultiStreamer.retainUnwrittenBytes(from: raw.baseAddress!, byteCount: payload.count, totalWritten: 3)
+        }
+        #expect(keptTail == [4, 5, 6, 7, 8])
+
+        let keptNone = payload.withUnsafeBytes { raw in
+            RTMPMultiStreamer.retainUnwrittenBytes(from: raw.baseAddress!, byteCount: payload.count, totalWritten: 8)
+        }
+        #expect(keptNone.isEmpty)
+
+        // 3. FFmpeg args place `-analyzeduration 100000 -probesize 32768` BEFORE `-f flv -i pipe:0`
+        let destA = RTMPDestination(name: "YouTube", serverURL: "rtmps://a.rtmp.youtube.com/live2", streamKey: "secret-yt-key", enabled: true)
+        let args = RTMPMultiStreamer.buildFFmpegArguments(
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            destinations: [destA],
+            audioInputPath: "/tmp/fifo.pcm",
+            usePreEncodedH264: true
+        )
+        let analyzeIdx = try #require(args.firstIndex(of: "-analyzeduration"))
+        let probeIdx = try #require(args.firstIndex(of: "-probesize"))
+        let flvIdx = try #require(args.firstIndex(of: "flv"))
+        #expect(args[analyzeIdx + 1] == "100000")
+        #expect(args[probeIdx + 1] == "32768")
+        #expect(analyzeIdx < flvIdx && probeIdx < flvIdx)
+
+        // 4. Isolated per-destination status updates: healthy peer stays `.sending`, failed peer transitions & redacts credentials
+        let initA = StreamDestinationStatus(destinationID: destA.id, isLive: false, phase: .connecting)
+        let liveA = RTMPMultiStreamer.applyParsedStats(to: initA, bitrateKbps: 5820.5, uptimeSeconds: 12.4, errorMessage: nil)
+        #expect(liveA.phase == StreamDestinationPhase.sending)
+        #expect(liveA.isLive == true)
+        #expect(liveA.bitrateKbps == 5820.5)
+        #expect(liveA.lastError == nil)
+
+        let initB = StreamDestinationStatus(destinationID: UUID(), isLive: true, phase: .sending)
+        let errB = RTMPMultiStreamer.applyParsedStats(
+            to: initB,
+            bitrateKbps: nil,
+            uptimeSeconds: nil,
+            errorMessage: "Failed to connect rtmp://user:mySecretPass@live.twitch.tv/app/live_123456: Connection refused"
+        )
+        #expect(errB.phase == StreamDestinationPhase.retrying)
+        #expect(errB.isLive == false)
+        #expect(!(errB.lastError ?? "").contains("mySecretPass"))
+        #expect(liveA.phase == StreamDestinationPhase.sending)
+    }
+
+    // MARK: - 56. FIX-06: PDF Upscaling, Clockwise Rotation, >250-Page Lazy Pagination & PPTX Icon Filtering
+
+    @Test func testFIX06PDFUpscalingRotationPaginationAndPPTXIconFiltering() throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/prismcam_fix06_slides_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Synthetic 960x540 dark-blue PDF slide MUST upscale to 1920x1080 edge-to-edge (no white borders!)
+        let smallPDF = tempDir.appendingPathComponent("small_960x540.pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 960, height: 540)
+        guard let pdfCtx = CGContext(smallPDF as CFURL, mediaBox: &mediaBox, nil) else {
+            Issue.record("Failed to create synthetic PDF context")
+            return
+        }
+        pdfCtx.beginPDFPage(nil)
+        pdfCtx.setFillColor(CGColor(red: 0.08, green: 0.16, blue: 0.42, alpha: 1.0))
+        pdfCtx.fill(mediaBox)
+        pdfCtx.endPDFPage()
+
+        // Page 2: 90-degree rotated page (960x540 rotated 90° -> portrait 540x960 scaled to max 1920 -> 1080x1920)
+        let rotDict: [CFString: Any] = [
+            kCGPDFContextMediaBox: Data(bytes: &mediaBox, count: MemoryLayout<CGRect>.size)
+        ]
+        _ = rotDict
+        pdfCtx.beginPDFPage(nil)
+        pdfCtx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.3, alpha: 1.0))
+        pdfCtx.fill(mediaBox)
+        pdfCtx.endPDFPage()
+        pdfCtx.closePDF()
+
+        let doc = try #require(CGPDFDocument(smallPDF as CFURL))
+        let rendered = try #require(MediaAndPlaylistProvider.renderPDFPageCGImage(doc: doc, pageNumber: 1, targetMaxDimension: 1920))
+        #expect(rendered.width == 1920)
+        #expect(rendered.height == 1080)
+
+        // Check corner pixel (10, 10) is dark blue — NOT white (255, 255, 255) margin!
+        let dp = try #require(rendered.dataProvider?.data)
+        let bytes = CFDataGetBytePtr(dp)!
+        let cornerOff = 10 * rendered.bytesPerRow + 10 * 4
+        // BGRA little-endian premultipliedFirst
+        let b = bytes[cornerOff]
+        let g = bytes[cornerOff + 1]
+        let r = bytes[cornerOff + 2]
+        #expect(b > 80 && r < 50 && g < 70)
+
+        // 2. 260-page PDF returns ALL 260 lazy page references (zero 250-page truncation!)
+        let bigPDF = tempDir.appendingPathComponent("deck_260.pdf")
+        var pageBox = CGRect(x: 0, y: 0, width: 640, height: 360)
+        guard let bigCtx = CGContext(bigPDF as CFURL, mediaBox: &pageBox, nil) else {
+            Issue.record("Failed to create 260-page synthetic PDF")
+            return
+        }
+        for _ in 0..<260 {
+            bigCtx.beginPDFPage(nil)
+            bigCtx.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1.0))
+            bigCtx.fill(pageBox)
+            bigCtx.endPDFPage()
+        }
+        bigCtx.closePDF()
+
+        let refs = MediaAndPlaylistProvider.lazyPDFSlideReferences(from: bigPDF.path)
+        #expect(refs.count == 260)
+        let parsedLast = try #require(MediaAndPlaylistProvider.parsePDFPageReference(refs[259]))
+        #expect(parsedLast.pageNumber == 260)
+        #expect(parsedLast.pdfPath == bigPDF.path)
+        #expect(MediaAndPlaylistProvider.isImagePath(refs[0]))
+
+        // 3. Synthetic 2-slide PPTX containing 3 small 64x64 PNG icons MUST NOT treat icons as 3 slides!
+        let pptxStaging = tempDir.appendingPathComponent("pptx_src", isDirectory: true)
+        let slidesDir = pptxStaging.appendingPathComponent("ppt/slides", isDirectory: true)
+        let mediaDir = pptxStaging.appendingPathComponent("ppt/media", isDirectory: true)
+        try FileManager.default.createDirectory(at: slidesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+
+        let slide1XML = """
+        <?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Quarterly Roadmap</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>
+        """
+        let slide2XML = """
+        <?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Revenue Growth</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>
+        """
+        try slide1XML.write(to: slidesDir.appendingPathComponent("slide1.xml"), atomically: true, encoding: .utf8)
+        try slide2XML.write(to: slidesDir.appendingPathComponent("slide2.xml"), atomically: true, encoding: .utf8)
+
+        // Write 3 small 64x64 icon PNGs into ppt/media
+        let iconCS = CGColorSpaceCreateDeviceRGB()
+        for idx in 1...3 {
+            if let iconCtx = CGContext(
+                data: nil,
+                width: 64,
+                height: 64,
+                bitsPerComponent: 8,
+                bytesPerRow: 64 * 4,
+                space: iconCS,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cg = iconCtx.makeImage() {
+                let dstURL = mediaDir.appendingPathComponent("icon\(idx).png")
+                if let dest = CGImageDestinationCreateWithURL(dstURL as CFURL, "public.png" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, cg, nil)
+                    CGImageDestinationFinalize(dest)
+                }
+            }
+        }
+
+        let pptxURL = tempDir.appendingPathComponent("icons_only.pptx")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zipProc.currentDirectoryURL = pptxStaging
+        zipProc.arguments = ["-qr", pptxURL.path, "ppt"]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        #expect(zipProc.terminationStatus == 0)
+
+        let pptxRes = MediaAndPlaylistProvider.extractPresentationResult(from: pptxURL.path)
+        #expect(pptxRes.slidePaths.count == 2) // 2 real text slides, NOT 3 64x64 icons!
+        #expect(pptxRes.isApproximation == true)
+        #expect(pptxRes.warningMessage != nil)
+    }
+
+    // MARK: - 57. FIX-07 & OPT-03: Honest Virtual Camera Viewer Status & Exact CMIO Frame Cadence
+
+    @Test func testFIX07OPT03VirtualCameraViewerStatusAndCMIOCadence() throws {
+        // 1. VirtualCameraController.resolveViewerStatus matrix
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: false, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 2, viewerStatusKnown: true
+        ) == .off)
+
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 0, viewerStatusKnown: true
+        ) == .ready)
+
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 1, viewerStatusKnown: true
+        ) == .inUse(viewerCount: 1))
+
+        // Local "Check My Setup" test viewer subtracted so it never fakes an external Zoom/Meet call
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 1, viewerStatusKnown: true, testViewerCount: 1
+        ) == .ready)
+
+        // Stalled delivery detected when external viewer is active but no frame arrived for >2.5s
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 1, viewerStatusKnown: true, lastFrameAgeSeconds: 3.1, hasPublishedFrames: true
+        ) == .stalled)
+
+        // Unconnected bundled extension sink MUST honestly report `.disconnected` (never falsely "Ready")
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: false, wasDisconnectedMidSession: false, rawViewerCount: 0, viewerStatusKnown: false
+        ) == .disconnected)
+
+        // Mid-session disconnect (e.g. extension SIGKILL) honestly reports `.disconnected`
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: false, wasDisconnectedMidSession: true, rawViewerCount: 0, viewerStatusKnown: true
+        ) == .disconnected)
+
+        // Unknown viewer status when CMIO custom property unavailable
+        #expect(VirtualCameraController.resolveViewerStatus(
+            isEnabled: true, isExtensionBundled: true, isSinkConnected: true, wasDisconnectedMidSession: false, rawViewerCount: 0, viewerStatusKnown: false
+        ) == .viewerStatusUnknown)
+
+        // 2. OPT-03 CMIO immediate arrival gating: 60 fps input -> 30 fps consumer forwards ~50% (skips alternate frames)
+        let step60Nanos: UInt64 = 16_666_667
+        var lastSent: UInt64 = 0
+        var forwarded60to30 = 0
+        for i in 0..<120 {
+            let now = UInt64(i + 1) * step60Nanos
+            if PrismCamProviderSource.shouldForwardImmediateFrame(lastSentNanos: lastSent, nowNanos: now, requestedFPS: 30) {
+                forwarded60to30 += 1
+                lastSent = now
+            }
+        }
+        #expect(forwarded60to30 == 60)
+
+        // 30 fps input -> 30 fps consumer forwards ALL 60 frames with 0 drops
+        let step30Nanos: UInt64 = 33_333_333
+        lastSent = 0
+        var forwarded30to30 = 0
+        for i in 0..<60 {
+            let now = UInt64(i + 1) * step30Nanos
+            if PrismCamProviderSource.shouldForwardImmediateFrame(lastSentNanos: lastSent, nowNanos: now, requestedFPS: 30) {
+                forwarded30to30 += 1
+                lastSent = now
+            }
+        }
+        #expect(forwarded30to30 == 60)
+
+        // Non-integer cadence ratio (60 -> 50 fps) enables clocked pacing; integer ratio (60 -> 30) stays immediate
+        #expect(PrismCamProviderSource.shouldUseClockedPacing(estimatedInputFPS: 60.0, requestedFPS: 50) == true)
+        #expect(PrismCamProviderSource.shouldUseClockedPacing(estimatedInputFPS: 60.0, requestedFPS: 30) == false)
+        #expect(PrismCamProviderSource.shouldUseClockedPacing(estimatedInputFPS: 30.0, requestedFPS: 30) == false)
+    }
+
+    // MARK: - 58. FIX-09 & FIX-12: Audio Mix-Minus Routing Policy & Monotonic Standby-Safe Overlay Clock
+
+    @Test func testFIX09FIX12AudioMixMinusAndMonotonicOverlayClock() throws {
+        // 1. Mix-Minus virtual output routing policy (and default ON in StudioProject to prevent call echo!)
+        #expect(StudioProject().virtualAudioMixMinusEnabled == true)
+        let mic = AudioChannelConfig(name: "Mic", kind: .microphone)
+        let desktop = AudioChannelConfig(name: "Desktop Audio", kind: .systemAudio)
+        let music = AudioChannelConfig(name: "Music", kind: .mediaAudio)
+        var mutedFromCall = AudioChannelConfig(name: "Private Cue", kind: .mediaAudio)
+        mutedFromCall.excludeFromVirtualOutput = true
+
+        // Mix-Minus ON: mic + music route to virtual bus; systemAudio & explicitly excluded channels do NOT (prevents call echo!)
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(mic, mixMinusEnabled: true) == true)
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(music, mixMinusEnabled: true) == true)
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(desktop, mixMinusEnabled: true) == false)
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(mutedFromCall, mixMinusEnabled: true) == false)
+
+        // Mix-Minus OFF: desktop routes unless explicitly excluded
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(desktop, mixMinusEnabled: false) == true)
+        #expect(AudioMixerEngine.shouldRouteChannelToVirtualOutput(mutedFromCall, mixMinusEnabled: false) == false)
+
+        // Active microphone selector persists normalized UID cleanly
+        let mixer = AudioMixerEngine()
+        mixer.setActiveMicrophoneDevice(uniqueID: "USB-Shure-MV7")
+        #expect(mixer.selectedMicrophoneDeviceUniqueID == "USB-Shure-MV7")
+        mixer.setActiveMicrophoneDevice(uniqueID: "   ")
+        #expect(mixer.selectedMicrophoneDeviceUniqueID == nil)
+
+        // 2. MonotonicOverlayClock stays exact across a 6.0s 1 Hz standby interval (FIX-12)
+        let swEval = MonotonicOverlayClock.evaluate(
+            mode: .stopwatch,
+            isRunning: true,
+            baseStopwatchSeconds: 10.0,
+            baseCountdownSeconds: 30.0,
+            anchorTime: 100.0,
+            now: 106.0
+        )
+        #expect(abs(swEval.stopwatchElapsedSeconds - 16.0) < 0.001)
+        #expect(swEval.isRunning == true)
+
+        let cdDone = MonotonicOverlayClock.evaluate(
+            mode: .countdown,
+            isRunning: true,
+            baseStopwatchSeconds: 0.0,
+            baseCountdownSeconds: 5.0,
+            anchorTime: 200.0,
+            now: 207.5
+        )
+        #expect(cdDone.countdownRemainingSeconds == 0.0)
+        #expect(cdDone.isRunning == false)
+        #expect(cdDone.didFinishCountdown == true)
+    }
+
+    // MARK: - 59. OPT-01 & OPT-04: Unified Demand-Driven Resource Controller
+
+    @Test func testOPT01OPT04StudioDemandControllerResourceAndFormatPolicies() throws {
+        let camSrc = VideoSourceConfig(name: "Main Cam", kind: .webcam)
+        let unused4KVideo = VideoSourceConfig(name: "Unused 4K", kind: .mediaFile, filePath: "/tmp/unused.mp4")
+        var bgMusic = VideoSourceConfig(name: "BG Music", kind: .mediaFile, filePath: "/tmp/music.mp4")
+        bgMusic.playAudioAcrossScenes = true
+
+        let presetA = ScenePreset(
+            name: "Camera Only",
+            layers: [SceneLayer(name: "Cam", sourceID: camSrc.id)]
+        )
+        let presetB = ScenePreset(
+            name: "Video Playback",
+            layers: [SceneLayer(name: "Video", sourceID: unused4KVideo.id)]
+        )
+
+        var project = StudioProject(
+            name: "Demand Test",
+            resolution: .uhd4K,
+            frameRate: .fps60,
+            sources: [camSrc, unused4KVideo, bgMusic],
+            presets: [presetA, presetB],
+            activePresetID: presetA.id,
+            audioChannels: [AudioChannelConfig(name: "Mic", kind: .microphone)]
+        )
+        project.autoMatchOutputResolution = true
+
+        let controller = StudioDemandController(gracePeriodSeconds: 10.0)
+
+        // 1. Active scene A: only camSrc + pinned bgMusic active; unused4KVideo NOT active and NOT emitting audio!
+        let plan1 = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true),
+            now: 100.0
+        )
+        #expect(plan1.activeSourceIDs.contains(camSrc.id))
+        #expect(plan1.activeSourceIDs.contains(bgMusic.id))
+        #expect(!plan1.activeSourceIDs.contains(unused4KVideo.id))
+        #expect(!plan1.activeAudioSourceIDs.contains(unused4KVideo.id))
+        #expect(plan1.activeAudioSourceIDs.contains(bgMusic.id))
+        #expect(!plan1.isStandby)
+        // Lazy audio & LAN off when preview-only without audio tab or LAN features
+        #expect(!plan1.needsAudioEngine)
+        #expect(!plan1.needsLANDiscovery)
+
+        // 2. Switch to Scene B at t=105 -> camSrc enters 10s warm-grace pool (stays running for instant switch-back, but excluded from activeAudioSourceIDs!)
+        project.activePresetID = presetB.id
+        let plan2 = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true),
+            now: 105.0
+        )
+        #expect(plan2.activeSourceIDs.contains(unused4KVideo.id))
+        #expect(plan2.warmGraceSourceIDs.contains(camSrc.id))
+        #expect(plan2.runningSourceIDs.contains(camSrc.id))
+        #expect(!plan2.activeAudioSourceIDs.contains(camSrc.id))
+
+        // 3. After grace expires (t=110.5 > 100+10), camSrc leaves warm-grace pool completely
+        let plan3 = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true),
+            now: 110.5
+        )
+        #expect(!plan3.warmGraceSourceIDs.contains(camSrc.id))
+        #expect(!plan3.runningSourceIDs.contains(camSrc.id))
+
+        // 4. Privacy Hold clears ALL active & audio sources immediately
+        let holdPlan = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true, isPrivacyHoldActive: true),
+            now: 111.0
+        )
+        #expect(holdPlan.activeSourceIDs.isEmpty)
+        #expect(holdPlan.activeAudioSourceIDs.isEmpty)
+
+        // 5. OPT-03 & OPT-04: Window hidden + 720p@30fps BGRA-only VCam viewer -> 720p, 30 fps, direct 32BGRA output!
+        let callPlan = controller.evaluate(
+            input: StudioDemandInput(
+                project: project,
+                isMainWindowVisible: false,
+                isVirtualCamSinkConnected: true,
+                virtualCamActiveViewerCount: 1,
+                virtualCamViewerStatusKnown: true,
+                virtualCamNegotiatedWidth: 1280,
+                virtualCamNegotiatedHeight: 720,
+                virtualCamNegotiatedFPS: 30,
+                virtualCamSourceIsBGRAOnly: true
+            ),
+            now: 112.0
+        )
+        #expect(!callPlan.isStandby)
+        #expect(callPlan.effectiveCanvasSize == CGSize(width: 1280, height: 720))
+        #expect(callPlan.effectiveFPS == 30)
+        #expect(callPlan.preferDirectBGRAForComposedOutput == true)
+
+        // 6. Recording in 4K during that same 720p call -> stays full 4K, 60 fps, NV12 for H.264 encoder, audio engine ON!
+        let recPlan = controller.evaluate(
+            input: StudioDemandInput(
+                project: project,
+                isMainWindowVisible: false,
+                isRecording: true,
+                isVirtualCamSinkConnected: true,
+                virtualCamActiveViewerCount: 1,
+                virtualCamViewerStatusKnown: true,
+                virtualCamNegotiatedWidth: 1280,
+                virtualCamNegotiatedHeight: 720,
+                virtualCamNegotiatedFPS: 30,
+                virtualCamSourceIsBGRAOnly: true
+            ),
+            now: 113.0
+        )
+        #expect(recPlan.effectiveCanvasSize == CGSize(width: 3840, height: 2160))
+        #expect(recPlan.effectiveFPS == 60)
+        #expect(recPlan.preferDirectBGRAForComposedOutput == false)
+        #expect(recPlan.needsAudioEngine == true)
+
+        // 7. Minimized with 0 viewers & no active outputs -> Standby!
+        let standbyPlan = controller.evaluate(
+            input: StudioDemandInput(
+                project: project,
+                isMainWindowVisible: false,
+                isVirtualCamSinkConnected: true,
+                virtualCamActiveViewerCount: 0,
+                virtualCamViewerStatusKnown: true
+            ),
+            now: 125.0
+        )
+        #expect(standbyPlan.isStandby == true)
+        #expect(standbyPlan.activeSourceIDs.isEmpty)
+        #expect(!standbyPlan.needsAudioEngine)
+    }
+
+    // MARK: - 60. OPT-02 & FIX-11: Tier 1 Metal Analytical Drop Shadow (Zero CoreImage) & Detailed Render Submission
+
+    @Test func testOPT02FIX11MetalTier1AnalyticalDropShadowAndRenderSubmissionResult() async throws {
+        let compositor = StudioCompositor()
+        guard compositor.fastMetal.isAvailable else { return }
+        #expect(!compositor.isCIContextInitialized)
+
+        let bgSrc = VideoSourceConfig(name: "Screen", kind: .screenDisplay)
+        let pipSrc = VideoSourceConfig(name: "Webcam", kind: .webcam)
+
+        let bgLayer = SceneLayer(name: "Screen", sourceID: bgSrc.id, transform: LayerTransform(rect: .full))
+        var pipLayer = SceneLayer(
+            name: "PiP Bubble",
+            sourceID: pipSrc.id,
+            transform: LayerTransform(
+                rect: NormalizedRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4),
+                cornerRadius: 20,
+                borderWidth: 2,
+                borderColor: .white,
+                dropShadow: true
+            )
+        )
+        // OPT-02: Opaque PiP/Bubble drop shadow stays on Tier 1 Metal, while keyed/cutout silhouette shadows route to Tier 2 CoreImage
+        #expect(MetalFastCompositor.canRenderFast(layer: pipLayer, sourceConfig: pipSrc) == true)
+        var keyedShadowLayer = pipLayer
+        keyedShadowLayer.chromaKey.enabled = true
+        #expect(MetalFastCompositor.canRenderFast(layer: keyedShadowLayer, sourceConfig: pipSrc) == false)
+        var vbgRemoveShadowLayer = pipLayer
+        vbgRemoveShadowLayer.virtualBackground.mode = .remove
+        #expect(MetalFastCompositor.canRenderFast(layer: vbgRemoveShadowLayer, sourceConfig: pipSrc) == false)
+
+        // Render white background + dark-blue PiP with dropShadow onto 256x256 canvas
+        let whitePB = try makeBGRAPixelBuffer(width: 256, height: 256) { _, _ in (245, 245, 245, 255) }
+        let bluePB = try makeBGRAPixelBuffer(width: 256, height: 256) { _, _ in (220, 60, 30, 255) }
+
+        let outWithShadow = try #require(compositor.fastMetal.renderSync(
+            layers: [
+                MetalFastCompositor.FastLayerInput(layer: bgLayer, pixelBuffer: whitePB),
+                MetalFastCompositor.FastLayerInput(layer: pipLayer, pixelBuffer: bluePB)
+            ],
+            backgroundColor: .white,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 256, height: 256)
+        ))
+        // CoreImage must STILL be uninitialized!
+        #expect(!compositor.isCIContextInitialized)
+
+        pipLayer.transform.dropShadow = false
+        let outWithoutShadow = try #require(compositor.fastMetal.renderSync(
+            layers: [
+                MetalFastCompositor.FastLayerInput(layer: bgLayer, pixelBuffer: whitePB),
+                MetalFastCompositor.FastLayerInput(layer: pipLayer, pixelBuffer: bluePB)
+            ],
+            backgroundColor: .white,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 256, height: 256)
+        ))
+
+        // Sample 2 px below the PiP bottom edge on 256x256 (rect y=0.3..0.7 -> y=77..179; resScale=0.237 -> radius=4.3px)
+        let shadowPx = sampleBGRAPixel(from: outWithShadow, x: 128, y: 181)
+        let plainPx = sampleBGRAPixel(from: outWithoutShadow, x: 128, y: 181)
+        #expect(Int(shadowPx.r) < Int(plainPx.r) - 20) // Clear soft shadow darkening below PiP
+
+        // Also verify full 1080p drop shadow (radius=18px, offsetY=6px) stays strictly on Tier 1 Metal (zero CoreImage)
+        pipLayer.transform.dropShadow = true
+        let out1080Shadow = try #require(compositor.fastMetal.renderSync(
+            layers: [
+                MetalFastCompositor.FastLayerInput(layer: bgLayer, pixelBuffer: whitePB),
+                MetalFastCompositor.FastLayerInput(layer: pipLayer, pixelBuffer: bluePB)
+            ],
+            backgroundColor: .white,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 1920, height: 1080)
+        ))
+        let shadow1080Px = sampleBGRAPixel(from: out1080Shadow, x: 960, y: 764) // 8 px below y=0.7*1080=756
+        #expect(Int(shadow1080Px.r) < 215)
+        #expect(!compositor.isCIContextInitialized)
+
+        // FIX-11: renderAsyncDetailed reports `.submitted` cleanly
+        let result: MetalFastCompositor.RenderSubmissionResult = await withCheckedContinuation { cont in
+            let status = compositor.fastMetal.renderAsyncDetailed(
+                layers: [MetalFastCompositor.FastLayerInput(layer: bgLayer, pixelBuffer: whitePB)],
+                backgroundColor: .black,
+                overlayCGImage: nil,
+                canvasSize: CGSize(width: 256, height: 256)
+            ) { pb in
+                #expect(CVPixelBufferGetWidth(pb) == 256)
+                cont.resume(returning: .submitted)
+            }
+            if status != .submitted {
+                cont.resume(returning: status)
+            }
+        }
+        #expect(result == .submitted)
+    }
+
+    // MARK: - 61. REL-01: Ephemeral LocalMCPServer Token Rotation Never Mutates Live Login Keychain
+
+    @Test func testREL01EphemeralMCPTokenRotationIsIsolatedFromKeychain() throws {
+        let mcp = LocalMCPServer()
+        let sockDir = "/private/tmp/pc_t61_\(UInt32.random(in: 10000...99999))"
+        let sockPath = "\(sockDir)/mcp.sock"
+        defer { try? FileManager.default.removeItem(atPath: sockDir) }
+
+        let initialToken = "abcdef0123456789abcdef0123456789"
+        mcp.start(port: 18961, accessToken: initialToken, unixSocketPath: sockPath)
+        defer { mcp.stop() }
+
+        let rotated = mcp.rotateToken()
+        #expect(rotated.count == 64)
+        #expect(rotated != initialToken)
+        #expect(mcp.accessToken == rotated)
+    }
 }

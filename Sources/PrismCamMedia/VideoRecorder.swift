@@ -11,6 +11,7 @@ import PrismCamCore
 
 public enum VideoRecorderError: LocalizedError {
     case alreadyRecording
+    case finalizingPreviousRecording
     case cannotCreateOutputDirectory(String)
     case cannotAddVideoInput
     case cannotAddAudioInput
@@ -20,6 +21,8 @@ public enum VideoRecorderError: LocalizedError {
         switch self {
         case .alreadyRecording:
             return "A recording session is already in progress."
+        case .finalizingPreviousRecording:
+            return "Still finalizing the previous recording. Wait a moment and try again."
         case .cannotCreateOutputDirectory(let path):
             return "Unable to create recording output directory at \(path)."
         case .cannotAddVideoInput:
@@ -68,17 +71,29 @@ public final class VideoRecorder: @unchecked Sendable {
         stateLock.withLock { _isPaused }
     }
 
+    public var isFinalizing: Bool {
+        stateLock.withLock { _isFinalizing }
+    }
+
     public var currentOutputURL: URL? {
         stateLock.withLock { _currentOutputURL }
     }
 
     public var elapsedDurationSeconds: Double {
         stateLock.withLock {
-            guard _isRecording, let startWall = _recordingWallStart else {
-                return _lastCompletedDurationSeconds
+            if _isRecording {
+                // Prefer exact media-clock active duration once frames are flowing so the UI timer,
+                // video track, and audio track stay aligned within 1 frame across pauses (FIX-02).
+                if _activeMediaDurationSeconds > 0 {
+                    return _activeMediaDurationSeconds
+                }
+                guard let startWall = _recordingWallStart else {
+                    return _lastCompletedDurationSeconds
+                }
+                let referenceNow = _isPaused ? (_pauseWallStart ?? CFAbsoluteTimeGetCurrent()) : CFAbsoluteTimeGetCurrent()
+                return max(0.0, referenceNow - startWall - _accumulatedPausedWallSeconds)
             }
-            let referenceNow = _isPaused ? (_pauseWallStart ?? CFAbsoluteTimeGetCurrent()) : CFAbsoluteTimeGetCurrent()
-            return max(0.0, referenceNow - startWall - _accumulatedPausedWallSeconds)
+            return _lastCompletedDurationSeconds
         }
     }
 
@@ -107,10 +122,13 @@ public final class VideoRecorder: @unchecked Sendable {
     // Protected by stateLock
     private var _isRecording: Bool = false
     private var _isPaused: Bool = false
+    private var _isFinalizing: Bool = false
+    private var _finalizationWaiters: [(URL?) -> Void] = []
     private var _currentOutputURL: URL?
     private var _recordingWallStart: CFAbsoluteTime?
     private var _pauseWallStart: CFAbsoluteTime?
     private var _accumulatedPausedWallSeconds: Double = 0
+    private var _activeMediaDurationSeconds: Double = 0
     private var _lastCompletedDurationSeconds: Double = 0
     private var _lastError: String?
 
@@ -119,15 +137,20 @@ public final class VideoRecorder: @unchecked Sendable {
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var audioTrackEnabled: Bool = true
+    private var silenceFormat: AVAudioFormat?
 
     private var sessionStarted: Bool = false
     private var sessionStartTime: CMTime = .invalid
     private var lastRawVideoPTS: CMTime = .invalid
     private var lastAdjustedVideoPTS: CMTime = .invalid
     private var lastAdjustedAudioPTS: CMTime = .invalid
+    private var audioClockOffset: CMTime? = nil
+    private var hasReceivedRealAudio: Bool = false
     private var totalPausedCMDuration: CMTime = .zero
     private var pauseAnchorPTS: CMTime = .invalid
     private var pendingPauseSync: Bool = false
+    private var isPausedOnWriterQueue: Bool = false
     private var targetFPS: Int = 30
     private var appendedVideoFrameCount: Int64 = 0
     private var appendedAudioSampleCount: Int64 = 0
@@ -143,14 +166,19 @@ public final class VideoRecorder: @unchecked Sendable {
     public func startRecording(
         config: RecordingConfig,
         resolution: OutputResolution,
-        fps: Int
+        fps: Int,
+        includeAudio: Bool? = nil
     ) throws -> URL {
-        let alreadyActive = stateLock.withLock { _isRecording }
+        let (alreadyActive, finalizing) = stateLock.withLock { (_isRecording, _isFinalizing) }
+        if finalizing {
+            throw VideoRecorderError.finalizingPreviousRecording
+        }
         if alreadyActive {
             throw VideoRecorderError.alreadyRecording
         }
 
         let safeFPS = max(1, min(120, fps))
+        let shouldIncludeAudio = includeAudio ?? config.includeAudio
         let directoryPath = (config.outputDirectory as NSString).expandingTildeInPath
         let directoryURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
 
@@ -172,10 +200,10 @@ public final class VideoRecorder: @unchecked Sendable {
         }
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: avFileType)
-        // Crash-safe fragmented MP4/MOV: flush recoverable movie fragments every 5 seconds.
-        // AVAssetWriter forbids shouldOptimizeForNetworkUse = true when movieFragmentInterval is valid
-        // (raises NSInvalidArgumentException), so explicitly disable network optimization.
+        // Crash-safe fragmented MP4/MOV: flush first recoverable fragment after 1 s (FIX-03),
+        // then every 5 seconds so even short interrupted takes stay playable.
         writer.shouldOptimizeForNetworkUse = false
+        writer.initialMovieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
 
         // Hardware-accelerated video encoder settings
@@ -207,21 +235,25 @@ public final class VideoRecorder: @unchecked Sendable {
             sourcePixelBufferAttributes: sourcePixelBufferAttributes
         )
 
-        // Real-time AAC stereo audio input
-        let audioBitrate = max(64, min(512, config.audioBitrateKbps)) * 1000
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: audioBitrate
-        ]
-        let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        aInput.expectsMediaDataInRealTime = true
+        // Real-time AAC stereo audio input (omitted cleanly in video-only mode so fragmented flushing never stalls)
+        var aInput: AVAssetWriterInput? = nil
+        if shouldIncludeAudio {
+            let audioBitrate = max(64, min(512, config.audioBitrateKbps)) * 1000
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: audioBitrate
+            ]
+            let createdAudio = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            createdAudio.expectsMediaDataInRealTime = true
 
-        guard writer.canAdd(aInput) else {
-            throw VideoRecorderError.cannotAddAudioInput
+            guard writer.canAdd(createdAudio) else {
+                throw VideoRecorderError.cannotAddAudioInput
+            }
+            writer.add(createdAudio)
+            aInput = createdAudio
         }
-        writer.add(aInput)
 
         guard writer.startWriting() else {
             let reason = writer.error?.localizedDescription ?? "Unknown AVAssetWriter error"
@@ -233,14 +265,19 @@ public final class VideoRecorder: @unchecked Sendable {
             self.videoInput = vInput
             self.pixelBufferAdaptor = adaptor
             self.audioInput = aInput
+            self.audioTrackEnabled = shouldIncludeAudio
+            self.silenceFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)
             self.sessionStarted = false
             self.sessionStartTime = .invalid
             self.lastRawVideoPTS = .invalid
             self.lastAdjustedVideoPTS = .invalid
             self.lastAdjustedAudioPTS = .invalid
+            self.audioClockOffset = nil
+            self.hasReceivedRealAudio = false
             self.totalPausedCMDuration = .zero
             self.pauseAnchorPTS = .invalid
             self.pendingPauseSync = false
+            self.isPausedOnWriterQueue = false
             self.targetFPS = safeFPS
             self.appendedVideoFrameCount = 0
             self.appendedAudioSampleCount = 0
@@ -249,10 +286,12 @@ public final class VideoRecorder: @unchecked Sendable {
         stateLock.withLock {
             _isRecording = true
             _isPaused = false
+            _isFinalizing = false
             _currentOutputURL = outputURL
             _recordingWallStart = CFAbsoluteTimeGetCurrent()
             _pauseWallStart = nil
             _accumulatedPausedWallSeconds = 0
+            _activeMediaDurationSeconds = 0
             _lastCompletedDurationSeconds = 0
             _lastError = nil
         }
@@ -276,9 +315,8 @@ public final class VideoRecorder: @unchecked Sendable {
                 return
             }
 
-            // Double-check pause state on writerQueue
-            let paused = self.stateLock.withLock { self._isPaused || !self._isRecording }
-            guard !paused else { return }
+            // Serialize pause state strictly on writerQueue (FIX-02)
+            guard !self.isPausedOnWriterQueue else { return }
 
             let incomingPTS: CMTime
             if presentationTime.isValid && !presentationTime.isIndefinite {
@@ -287,7 +325,7 @@ public final class VideoRecorder: @unchecked Sendable {
                 incomingPTS = CMTime(value: self.appendedVideoFrameCount, timescale: CMTimeScale(self.targetFPS))
             }
 
-            // Adjust pause offset on the first frame arriving after resume()
+            // Adjust pause offset in the SAME clock domain as incoming video frames (never mix host uptime vs elapsed!).
             if self.pendingPauseSync {
                 if self.pauseAnchorPTS.isValid {
                     let delta = CMTimeSubtract(incomingPTS, self.pauseAnchorPTS)
@@ -318,6 +356,18 @@ public final class VideoRecorder: @unchecked Sendable {
                 self.lastRawVideoPTS = incomingPTS
                 self.lastAdjustedVideoPTS = adjustedPTS
                 self.appendedVideoFrameCount += 1
+
+                let frameDurSec = 1.0 / Double(max(1, self.targetFPS))
+                let mediaDur = max(0.0, CMTimeGetSeconds(CMTimeSubtract(adjustedPTS, self.sessionStartTime)) + frameDurSec)
+                self.stateLock.withLock {
+                    self._activeMediaDurationSeconds = mediaDur
+                }
+
+                // If audio track is enabled but no real audio has arrived after 0.45s, feed clocked silence
+                // so fragmented MP4 flushing never stalls on an empty audio track (FIX-03).
+                if self.audioTrackEnabled && !self.hasReceivedRealAudio && mediaDur >= 0.45 {
+                    self.appendClockedSilenceUpTo(videoPTS: adjustedPTS)
+                }
             } else if let error = writer.error {
                 self.stateLock.withLock {
                     self._lastError = error.localizedDescription
@@ -343,22 +393,24 @@ public final class VideoRecorder: @unchecked Sendable {
                 return
             }
 
-            let paused = self.stateLock.withLock { self._isPaused || !self._isRecording }
-            guard !paused, !self.pendingPauseSync else { return }
+            guard !self.isPausedOnWriterQueue, !self.pendingPauseSync else { return }
             guard aInput.isReadyForMoreMediaData else { return }
 
             let sampleRate = max(8_000.0, copiedBuffer.format.sampleRate)
             let bufDuration = CMTime(value: Int64(copiedBuffer.frameLength), timescale: CMTimeScale(sampleRate))
             let adjustedPTS: CMTime
             if time.isValid && !time.isIndefinite {
-                let candidate = CMTimeSubtract(time, self.totalPausedCMDuration)
-                // If audio timestamp is on a mismatched clock epoch (>5s away from video), align smoothly to live video timeline
-                if self.lastAdjustedVideoPTS.isValid &&
-                    abs(CMTimeGetSeconds(candidate) - CMTimeGetSeconds(self.lastAdjustedVideoPTS)) > 5.0 {
-                    adjustedPTS = self.alignedAudioFallbackPTS(bufferDuration: bufDuration)
-                } else {
-                    adjustedPTS = candidate
+                // Map independent audio input clocks onto the video timeline once at session start (FIX-02).
+                if self.audioClockOffset == nil, self.lastRawVideoPTS.isValid {
+                    let rawDiff = CMTimeGetSeconds(CMTimeSubtract(time, self.lastRawVideoPTS))
+                    if abs(rawDiff) > 0.08 {
+                        self.audioClockOffset = CMTimeSubtract(self.lastRawVideoPTS, time)
+                    } else {
+                        self.audioClockOffset = .zero
+                    }
                 }
+                let mappedRaw = self.audioClockOffset.map { CMTimeAdd(time, $0) } ?? time
+                adjustedPTS = CMTimeSubtract(mappedRaw, self.totalPausedCMDuration)
             } else {
                 adjustedPTS = self.alignedAudioFallbackPTS(bufferDuration: bufDuration)
             }
@@ -376,6 +428,7 @@ public final class VideoRecorder: @unchecked Sendable {
             }
 
             if aInput.append(sampleBuffer) {
+                self.hasReceivedRealAudio = true
                 self.lastAdjustedAudioPTS = adjustedPTS
                 self.appendedAudioSampleCount += Int64(copiedBuffer.frameLength)
             } else if let error = writer.error {
@@ -398,14 +451,12 @@ public final class VideoRecorder: @unchecked Sendable {
         }
         guard shouldPause else { return }
 
-        writerQueue.async { [weak self] in
-            guard let self else { return }
-            let nowHost = CMClockGetTime(CMClockGetHostTimeClock())
-            if self.lastRawVideoPTS.isValid &&
-                abs(CMTimeGetSeconds(nowHost) - CMTimeGetSeconds(self.lastRawVideoPTS)) < 0.25 {
-                self.pauseAnchorPTS = self.lastRawVideoPTS
-            } else if self.lastRawVideoPTS.isValid {
-                self.pauseAnchorPTS = nowHost
+        // Serialize pause strictly on writerQueue using the exact same clock domain as accepted video frames (FIX-02).
+        writerQueue.sync {
+            self.isPausedOnWriterQueue = true
+            if self.lastRawVideoPTS.isValid {
+                let oneFrame = CMTime(value: 1, timescale: CMTimeScale(max(1, self.targetFPS)))
+                self.pauseAnchorPTS = CMTimeAdd(self.lastRawVideoPTS, oneFrame)
             } else {
                 self.pauseAnchorPTS = .invalid
             }
@@ -427,24 +478,72 @@ public final class VideoRecorder: @unchecked Sendable {
         return lastAdjustedVideoPTS.isValid ? lastAdjustedVideoPTS : sessionStartTime
     }
 
+    /// Appends clocked stereo silence packets up to `videoPTS` when audio is enabled but no microphone/media audio arrived.
+    private func appendClockedSilenceUpTo(videoPTS: CMTime) {
+        guard let aInput = audioInput, let fmt = silenceFormat, sessionStarted, sessionStartTime.isValid else { return }
+        let chunkFrames: AVAudioFrameCount = 1024
+        let chunkDur = CMTime(value: Int64(chunkFrames), timescale: 48_000)
+        var nextPTS = lastAdjustedAudioPTS.isValid ? CMTimeAdd(lastAdjustedAudioPTS, chunkDur) : sessionStartTime
+        var safetyIterations = 0
+        while CMTimeCompare(nextPTS, videoPTS) <= 0 && safetyIterations < 32 {
+            safetyIterations += 1
+            guard aInput.isReadyForMoreMediaData,
+                  let silentBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunkFrames) else {
+                break
+            }
+            silentBuf.frameLength = chunkFrames
+            if let ch = silentBuf.floatChannelData {
+                memset(ch[0], 0, Int(chunkFrames) * MemoryLayout<Float>.size)
+                memset(ch[1], 0, Int(chunkFrames) * MemoryLayout<Float>.size)
+            }
+            guard let sb = Self.makeAudioSampleBuffer(from: silentBuf, presentationTime: nextPTS),
+                  aInput.append(sb) else {
+                break
+            }
+            lastAdjustedAudioPTS = nextPTS
+            appendedAudioSampleCount += Int64(chunkFrames)
+            nextPTS = CMTimeAdd(nextPTS, chunkDur)
+        }
+    }
+
     /// Resumes a paused recording seamlessly.
     public func resume() {
-        stateLock.withLock {
-            guard _isRecording && _isPaused else { return }
+        let shouldResume: Bool = stateLock.withLock {
+            guard _isRecording && _isPaused else { return false }
             if let pauseStart = _pauseWallStart {
                 _accumulatedPausedWallSeconds += max(0, CFAbsoluteTimeGetCurrent() - pauseStart)
             }
             _pauseWallStart = nil
             _isPaused = false
+            return true
+        }
+        guard shouldResume else { return }
+        writerQueue.sync {
+            self.isPausedOnWriterQueue = false
         }
     }
 
     /// Finalizes the active recording asynchronously and returns the finalized output file URL (or `nil` if no frames were recorded).
+    /// If finalization is already in flight (e.g. user pressed Stop then immediately pressed `⌘Q`), callers cleanly join
+    /// the in-flight `AVAssetWriter.finishWriting` completion instead of returning early and corrupting the file (`FIX-03`).
     public func stopRecording() async -> URL? {
-        let activeURL: URL? = stateLock.withLock {
-            guard _isRecording else { return nil }
+        enum StopAction {
+            case startFinalizing(URL)
+            case joinInFlight
+            case notRunning
+        }
+
+        let action: StopAction = stateLock.withLock {
+            if _isFinalizing {
+                return .joinInFlight
+            }
+            guard _isRecording, let url = _currentOutputURL else {
+                return .notRunning
+            }
             let finalDuration: Double
-            if let startWall = _recordingWallStart {
+            if _activeMediaDurationSeconds > 0 {
+                finalDuration = _activeMediaDurationSeconds
+            } else if let startWall = _recordingWallStart {
                 let ref = _isPaused ? (_pauseWallStart ?? CFAbsoluteTimeGetCurrent()) : CFAbsoluteTimeGetCurrent()
                 finalDuration = max(0, ref - startWall - _accumulatedPausedWallSeconds)
             } else {
@@ -453,56 +552,201 @@ public final class VideoRecorder: @unchecked Sendable {
             _lastCompletedDurationSeconds = finalDuration
             _isRecording = false
             _isPaused = false
+            _isFinalizing = true
             _recordingWallStart = nil
             _pauseWallStart = nil
             _accumulatedPausedWallSeconds = 0
-            return _currentOutputURL
+            _activeMediaDurationSeconds = 0
+            return .startFinalizing(url)
         }
 
-        guard let outputURL = activeURL else { return nil }
-
-        return await withCheckedContinuation { continuation in
-            writerQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                guard let writer = self.assetWriter else {
-                    self.resetWriterReferencesLocked()
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                let hadSession = self.sessionStarted && self.appendedVideoFrameCount > 0
-                if !hadSession || writer.status != .writing {
-                    writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: outputURL)
-                    self.resetWriterReferencesLocked()
-                    self.stateLock.withLock { self._currentOutputURL = nil }
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                self.videoInput?.markAsFinished()
-                self.audioInput?.markAsFinished()
-
-                writer.finishWriting { [weak self] in
-                    let finalStatus = writer.status
-                    let writerError = writer.error
-                    self?.writerQueue.async {
-                        self?.resetWriterReferencesLocked()
-                    }
-                    if finalStatus == .completed {
-                        continuation.resume(returning: outputURL)
-                    } else {
-                        self?.stateLock.withLock {
-                            self?._lastError = writerError?.localizedDescription ?? "Recording failed to finalize."
+        switch action {
+        case .notRunning:
+            return nil
+        case .joinInFlight:
+            return await withCheckedContinuation { continuation in
+                let shouldResumeImmediately: Bool = stateLock.withLock {
+                    if _isFinalizing {
+                        _finalizationWaiters.append { url in
+                            continuation.resume(returning: url)
                         }
-                        continuation.resume(returning: nil)
+                        return false
+                    }
+                    return true
+                }
+                if shouldResumeImmediately {
+                    continuation.resume(returning: nil)
+                }
+            }
+        case .startFinalizing(let outputURL):
+            return await withCheckedContinuation { continuation in
+                let completeAll: (URL?) -> Void = { [weak self] finalURL in
+                    let waiters: [(URL?) -> Void]
+                    if let self {
+                        waiters = self.stateLock.withLock {
+                            self._isFinalizing = false
+                            let w = self._finalizationWaiters
+                            self._finalizationWaiters.removeAll()
+                            return w
+                        }
+                    } else {
+                        waiters = []
+                    }
+                    continuation.resume(returning: finalURL)
+                    for waiter in waiters {
+                        waiter(finalURL)
+                    }
+                }
+
+                writerQueue.async { [weak self] in
+                    guard let self else {
+                        completeAll(nil)
+                        return
+                    }
+                    guard let writer = self.assetWriter else {
+                        self.resetWriterReferencesLocked()
+                        completeAll(nil)
+                        return
+                    }
+
+                    let hadSession = self.sessionStarted && self.appendedVideoFrameCount > 0
+                    if !hadSession || writer.status != .writing {
+                        writer.cancelWriting()
+                        try? FileManager.default.removeItem(at: outputURL)
+                        self.resetWriterReferencesLocked()
+                        self.stateLock.withLock {
+                            self._currentOutputURL = nil
+                        }
+                        completeAll(nil)
+                        return
+                    }
+
+                    // End the writer session cleanly at the last video frame + 1 frame duration so trailing pauses never stretch output.
+                    if self.lastAdjustedVideoPTS.isValid {
+                        let endPTS = CMTimeAdd(
+                            self.lastAdjustedVideoPTS,
+                            CMTime(value: 1, timescale: CMTimeScale(max(1, self.targetFPS)))
+                        )
+                        writer.endSession(atSourceTime: endPTS)
+                    }
+
+                    self.videoInput?.markAsFinished()
+                    self.audioInput?.markAsFinished()
+
+                    writer.finishWriting { [weak self] in
+                        let finalStatus = writer.status
+                        let writerError = writer.error
+                        let resultURL: URL? = (finalStatus == .completed) ? outputURL : nil
+                        guard let self else {
+                            completeAll(resultURL)
+                            return
+                        }
+                        self.writerQueue.async { [weak self] in
+                            guard let self else {
+                                completeAll(resultURL)
+                                return
+                            }
+                            self.resetWriterReferencesLocked()
+                            self.stateLock.withLock {
+                                if finalStatus != .completed {
+                                    self._lastError = writerError?.localizedDescription ?? "Recording failed to finalize."
+                                }
+                            }
+                            completeAll(resultURL)
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// Stops recording (or awaits any already-in-flight finalization) and validates the resulting container via `AVURLAsset` (FIX-03 / NEW-04).
+    public func stopRecordingAndValidate() async -> RecordedTakeSummary? {
+        let wasActive = isRecording || isFinalizing
+        guard wasActive else { return nil }
+        let candidateURL = currentOutputURL
+        guard let url = await stopRecording() else {
+            if let url = candidateURL, FileManager.default.fileExists(atPath: url.path) {
+                return await Self.validateRecordedFile(at: url, isRecoveredCandidate: true)
+            }
+            return nil
+        }
+        return await Self.validateRecordedFile(at: url, isRecoveredCandidate: false)
+    }
+
+    /// Inspects a recorded MP4/MOV file with AVFoundation to confirm playability, duration, and tracks.
+    public static func validateRecordedFile(at url: URL, isRecoveredCandidate: Bool = false) async -> RecordedTakeSummary {
+        let fileSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard FileManager.default.fileExists(atPath: url.path), fileSize > 0 else {
+            return RecordedTakeSummary(
+                url: url,
+                isPlayable: false,
+                durationSeconds: 0,
+                hasVideo: false,
+                hasAudio: false,
+                fileSizeBytes: fileSize,
+                errorMessage: "Recording file is missing or empty.",
+                isRecoveredCandidate: isRecoveredCandidate
+            )
+        }
+        let asset = AVURLAsset(url: url)
+        do {
+            let isPlayable = try await asset.load(.isPlayable)
+            let duration = try await asset.load(.duration)
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            let durSeconds = duration.isNumeric ? max(0, CMTimeGetSeconds(duration)) : 0
+            let ok = isPlayable && !videoTracks.isEmpty && durSeconds > 0
+            return RecordedTakeSummary(
+                url: url,
+                isPlayable: ok,
+                durationSeconds: durSeconds,
+                hasVideo: !videoTracks.isEmpty,
+                hasAudio: !audioTracks.isEmpty,
+                fileSizeBytes: fileSize,
+                errorMessage: ok ? nil : "Recording file could not be verified as playable.",
+                isRecoveredCandidate: isRecoveredCandidate
+            )
+        } catch {
+            return RecordedTakeSummary(
+                url: url,
+                isPlayable: false,
+                durationSeconds: 0,
+                hasVideo: false,
+                hasAudio: false,
+                fileSizeBytes: fileSize,
+                errorMessage: error.localizedDescription,
+                isRecoveredCandidate: isRecoveredCandidate
+            )
+        }
+    }
+
+    /// Scans `directory` for recent fragmented PrismCam recordings and reports any unreadable or
+    /// recently interrupted takes for startup recovery review (NEW-04).
+    public static func scanRecentRecordings(in directoryPath: String, maxCount: Int = 5) async -> [RecordedTakeSummary] {
+        let expanded = (directoryPath as NSString).expandingTildeInPath
+        let dirURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        let media = items.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return (ext == "mp4" || ext == "mov") && url.lastPathComponent.hasPrefix("PrismCam_")
+        }.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+
+        var results: [RecordedTakeSummary] = []
+        for url in media.prefix(maxCount) {
+            let summary = await validateRecordedFile(at: url, isRecoveredCandidate: true)
+            results.append(summary)
+        }
+        return results
     }
 
     // MARK: - Private Helpers
@@ -517,9 +761,12 @@ public final class VideoRecorder: @unchecked Sendable {
         lastRawVideoPTS = .invalid
         lastAdjustedVideoPTS = .invalid
         lastAdjustedAudioPTS = .invalid
+        audioClockOffset = nil
+        hasReceivedRealAudio = false
         totalPausedCMDuration = .zero
         pauseAnchorPTS = .invalid
         pendingPauseSync = false
+        isPausedOnWriterQueue = false
         appendedVideoFrameCount = 0
         appendedAudioSampleCount = 0
     }

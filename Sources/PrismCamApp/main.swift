@@ -107,7 +107,56 @@ private func runSmokeTest() -> Never {
         Foundation.exit(1)
     }
 
-    print("PRISMCAM_SMOKE_TEST_OK resolution=\(finalCG.width)x\(finalCG.height) gpu=\"\(engine.compositor.gpuName)\" frames=\(renderedPixelBufferCount)")
+    // FIX-08: Verify Auto-Tune stable UUID Undo survives preset reordering
+    if let firstPresetID = engine.project.presets.first?.id,
+       let firstLayer = engine.project.presets.first?.layers.first {
+        let origExposure = firstLayer.color.exposure
+        engine.applyAILookRecipe(AIStudioLookRecipe(exposure: origExposure + 0.35), sourceLabel: "SmokeAutoTune")
+        guard engine.canRevertAILook else {
+            fputs("PRISMCAM_SMOKE_TEST_FAILED: Auto-Tune undo stack did not record snapshot.\n", stderr)
+            Foundation.exit(1)
+        }
+        // Reorder presets so array index changes — UUID-keyed undo MUST still find & revert the exact layer!
+        engine.project.presets.reverse()
+        engine.revertAILookRecipe()
+        if let revertedPreset = engine.project.presets.first(where: { $0.id == firstPresetID }),
+           let revertedLayer = revertedPreset.layers.first(where: { $0.id == firstLayer.id }) {
+            guard abs(revertedLayer.color.exposure - origExposure) < 0.001 else {
+                fputs("PRISMCAM_SMOKE_TEST_FAILED: Auto-Tune undo failed to restore exact layer after preset reorder.\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+        engine.project.presets.reverse()
+    }
+
+    // NEW-03: Verify Privacy Hold toggles cleanly and restores master audio mute state
+    let wasMasterMuted = engine.isMasterMuted
+    engine.togglePrivacyHold()
+    guard engine.isPrivacyHoldActive && engine.isMasterMuted else {
+        fputs("PRISMCAM_SMOKE_TEST_FAILED: Privacy Hold did not engage and mute master audio.\n", stderr)
+        Foundation.exit(1)
+    }
+    engine.togglePrivacyHold()
+    guard !engine.isPrivacyHoldActive && engine.isMasterMuted == wasMasterMuted else {
+        fputs("PRISMCAM_SMOKE_TEST_FAILED: Privacy Hold did not cleanly restore prior mute state.\n", stderr)
+        Foundation.exit(1)
+    }
+
+    // FIX-10: Headless SwiftUI layout fit verification at 1120x680, 1280x800, and 1460x880
+    for targetSize in [CGSize(width: 1120, height: 680), CGSize(width: 1280, height: 800), CGSize(width: 1460, height: 880)] {
+        let rootHost = NSHostingView(rootView: StudioRootView(engine: engine))
+        rootHost.frame = NSRect(origin: .zero, size: targetSize)
+        rootHost.layoutSubtreeIfNeeded()
+        let toolbarHost = NSHostingView(rootView: TopToolbarView(engine: engine))
+        toolbarHost.frame = NSRect(x: 0, y: 0, width: targetSize.width, height: 48)
+        toolbarHost.layoutSubtreeIfNeeded()
+        guard toolbarHost.fittingSize.width <= targetSize.width + 2 else {
+            fputs("PRISMCAM_SMOKE_TEST_FAILED: TopToolbarView overflowed at width \(targetSize.width) (fitting=\(toolbarHost.fittingSize.width)).\n", stderr)
+            Foundation.exit(1)
+        }
+    }
+
+    print("PRISMCAM_SMOKE_TEST_OK resolution=\(finalCG.width)x\(finalCG.height) gpu=\"\(engine.compositor.gpuName)\" frames=\(renderedPixelBufferCount) ui_layouts=3")
     fflush(stdout)
     Foundation.exit(0)
 }
@@ -452,6 +501,33 @@ private func runBenchmarkSuite() -> Never {
         })
     }
 
+    // 4d. tier1_metal_pip_shadow_1080p (OPT-02: Screen + PiP Bubble with analytical SDF drop shadow — zero CoreImage!)
+    let pipShadowBG = SceneLayer(name: "Screen 1080p", sourceID: UUID(), transform: LayerTransform(rect: .full))
+    let pipShadowFG = SceneLayer(
+        name: "PiP Bubble Shadow",
+        sourceID: UUID(),
+        transform: LayerTransform(
+            rect: NormalizedRect(x: 0.68, y: 0.64, width: 0.28, height: 0.28),
+            cornerRadius: 20,
+            borderWidth: 2,
+            borderColor: .white,
+            dropShadow: true
+        )
+    )
+    let inputPiPShadow = [
+        MetalFastCompositor.FastLayerInput(layer: pipShadowBG, pixelBuffer: pb1080),
+        MetalFastCompositor.FastLayerInput(layer: pipShadowFG, pixelBuffer: pbGreen1080)
+    ]
+    results.append(measureTier(name: "tier1_metal_pip_shadow_1080p", budgetP95Ms: 8.0) { _ in
+        compositor.fastMetal.renderSync(
+            layers: inputPiPShadow,
+            backgroundColor: bgColor,
+            overlayCGImage: nil,
+            canvasSize: size1080,
+            outputFormat: .bgra32
+        ) != nil
+    })
+
     let tier1LazyCIInvariant = !compositor.isCIContextInitialized
 
     // 4b. tier1_studio_mode_overlay (alternating 1080p + 720p NV12 Studio Mode + zero-copy IOSurface animated overlay)
@@ -626,10 +702,13 @@ private func runBenchmarkSuite() -> Never {
 // MARK: - Native macOS Application Delegate
 
 @MainActor
-final class StudioAppDelegate: NSObject, NSApplicationDelegate {
+final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engine: StudioEngine?
     private var mainWindow: NSWindow?
     private var occlusionObserver: NSObjectProtocol?
+    private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
+    private var hasCompletedAsyncShutdown: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -670,11 +749,52 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         studioEngine.startEngine()
+        setupStatusBarItem()
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Keeps live virtual-camera calls & recordings alive in the menu bar when the user closes the main window (`NEW-02`).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        guard let engine else { return true }
+        let extViewers = engine.virtualCamera.externalViewerStatus.count
+        let hasLiveConsumer = engine.isRecording || engine.isStreaming || extViewers > 0
+        if hasLiveConsumer {
+            engine.setMainWindowVisible(false)
+            return false
+        }
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindowAction()
+        }
+        return true
+    }
+
+    /// Defers quit cleanly while finalizing an active recording or draining RTMP streams (`FIX-03`),
+    /// bounded by a 10-second safety deadline so a wedged writer can never block macOS quit forever.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let engine, !hasCompletedAsyncShutdown else { return .terminateNow }
+        if engine.isRecording || engine.isFinalizingRecording || engine.isStreaming {
+            var didReply = false
+            let replyOnce: @MainActor () -> Void = { [weak self] in
+                guard !didReply else { return }
+                didReply = true
+                self?.hasCompletedAsyncShutdown = true
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            Task { @MainActor in
+                await engine.shutdownAsync()
+                replyOnce()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                replyOnce()
+            }
+            return .terminateLater
+        }
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -682,7 +802,123 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(obs)
             occlusionObserver = nil
         }
-        engine?.shutdown()
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+        if !hasCompletedAsyncShutdown {
+            engine?.shutdown()
+            hasCompletedAsyncShutdown = true
+        }
+    }
+
+    // MARK: - Menu Bar Quick Control (NEW-02)
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "PrismCam Studio")
+            button.toolTip = "PrismCam Studio Quick Control"
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        self.statusItem = item
+        self.statusMenu = menu
+        rebuildStatusBarMenu()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === statusMenu {
+            rebuildStatusBarMenu()
+        }
+    }
+
+    private func rebuildStatusBarMenu() {
+        guard let menu = statusMenu else { return }
+        menu.removeAllItems()
+        guard let engine else { return }
+
+        let vcamLabel = engine.telemetry.virtualCameraViewerStatus.shortLabel
+        let statusTitle: String
+        if engine.isPrivacyHoldActive {
+            statusTitle = "Status: Privacy Hold Active"
+        } else if engine.isRecording {
+            statusTitle = "Status: Recording · Camera \(vcamLabel)"
+        } else {
+            statusTitle = "Virtual Camera: \(vcamLabel)"
+        }
+        let statusRow = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusRow.isEnabled = false
+        menu.addItem(statusRow)
+        menu.addItem(NSMenuItem.separator())
+
+        let camItem = NSMenuItem(title: "Return to Camera", action: #selector(returnToCameraAction), keyEquivalent: "")
+        camItem.target = self
+        menu.addItem(camItem)
+
+        let presentItem = NSMenuItem(title: "Present Screen (Bubble)", action: #selector(presentScreenAction), keyEquivalent: "")
+        presentItem.target = self
+        menu.addItem(presentItem)
+
+        let holdTitle = engine.isPrivacyHoldActive ? "Resume Camera (End Hold)" : "Privacy Hold (Back Shortly)"
+        let holdItem = NSMenuItem(title: holdTitle, action: #selector(togglePrivacyHoldAction), keyEquivalent: "")
+        holdItem.target = self
+        menu.addItem(holdItem)
+
+        let recTitle = engine.isRecording ? "Stop Recording" : "Start Recording"
+        let recItem = NSMenuItem(title: recTitle, action: #selector(toggleRecordingAction), keyEquivalent: "")
+        recItem.target = self
+        menu.addItem(recItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let showItem = NSMenuItem(title: "Show PrismCam Studio", action: #selector(showMainWindowAction), keyEquivalent: "")
+        showItem.target = self
+        menu.addItem(showItem)
+
+        let quitItem = NSMenuItem(title: "Quit PrismCam Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quitItem)
+
+        if let button = statusItem?.button {
+            let symbolName: String
+            if engine.isPrivacyHoldActive {
+                symbolName = "eye.slash.fill"
+            } else if engine.isRecording {
+                symbolName = "record.circle.fill"
+            } else {
+                symbolName = "video.fill"
+            }
+            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "PrismCam Studio")
+        }
+    }
+
+    @objc private func showMainWindowAction() {
+        guard let window = mainWindow else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        engine?.setMainWindowVisible(true)
+    }
+
+    @objc private func returnToCameraAction() {
+        engine?.returnToCameraScene()
+        rebuildStatusBarMenu()
+    }
+
+    @objc private func presentScreenAction() {
+        engine?.shareScreenWithPresenterBubble()
+        rebuildStatusBarMenu()
+    }
+
+    @objc private func togglePrivacyHoldAction() {
+        engine?.togglePrivacyHold()
+        rebuildStatusBarMenu()
+    }
+
+    @objc private func toggleRecordingAction() {
+        engine?.toggleRecording()
+        rebuildStatusBarMenu()
     }
 
     // MARK: - Menu Bar Actions

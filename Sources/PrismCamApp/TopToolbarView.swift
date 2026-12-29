@@ -4,13 +4,13 @@ import UniformTypeIdentifiers
 import PrismCamCore
 import PrismCamVirtualCam
 
-/// Sleek native macOS studio top toolbar housing project branding, output format controls,
-/// live recording / multi-RTMP / snapshot / clean-feed / virtual camera controls,
-/// real-time GPU telemetry, appearance switching, and project persistence.
+/// Native macOS studio top toolbar housing workspace identity, output format pickers,
+/// pinned live controls (Privacy Hold, Record, Go Live, Virtual Camera), and adaptive
+/// overflow for secondary controls below 1260 px so critical controls never clip or wrap.
 public struct TopToolbarView: View {
     @ObservedObject var engine: StudioEngine
 
-    @State private var showRenameSheet: Bool = false
+    @State private var showRenamePopover: Bool = false
     @State private var projectNameDraft: String = ""
     @State private var snapshotFlash: Bool = false
     @State private var copiedBrewUpgrade: Bool = false
@@ -20,23 +20,25 @@ public struct TopToolbarView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            leftSection
-            Spacer(minLength: 4)
-            centerActionSection
-            Spacer(minLength: 4)
-            rightSection
+        GeometryReader { geo in
+            let isCompact = geo.size.width < 1260
+
+            HStack(spacing: 8) {
+                leftSection(isCompact: isCompact)
+                Spacer(minLength: 4)
+                centerActionSection(isCompact: isCompact)
+                Spacer(minLength: 4)
+                rightSection(isCompact: isCompact)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: geo.size.width, height: 52)
         }
-        .padding(.horizontal, 10)
         .frame(height: 52)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Color.primary.opacity(0.10))
                 .frame(height: 1)
-        }
-        .sheet(isPresented: $showRenameSheet) {
-            renameProjectSheet
         }
         .sheet(isPresented: $engine.showingUpdateSheet) {
             if let release = engine.availableUpdate {
@@ -45,55 +47,38 @@ public struct TopToolbarView: View {
         }
     }
 
-    // MARK: - Left: Logo, Project Name, Resolution, FPS, Studio Dual-View
+    // MARK: - Left: Workspace Identity, Resolution, FPS, Studio Dual-View
 
-    private var leftSection: some View {
+    private func leftSection(isCompact: Bool) -> some View {
         HStack(spacing: 6) {
-            // PrismCam Studio Emblem + Project Name
             Button {
                 projectNameDraft = engine.project.name
-                showRenameSheet = true
+                showRenamePopover = true
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.16, green: 0.62, blue: 1.0),
-                                        Color(red: 0.42, green: 0.34, blue: 0.96)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
-                            )
-                            .shadow(color: Color.blue.opacity(0.32), radius: 4, y: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor)
+                            .frame(width: 26, height: 26)
 
                         Image(systemName: "camera.aperture")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                     }
 
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("PRISMCAM STUDIO")
-                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
-                            .tracking(0.8)
-                            .foregroundStyle(.secondary)
-                        Text(engine.project.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .frame(maxWidth: 112, alignment: .leading)
-                    }
+                    Text(engine.project.name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: isCompact ? 92 : 124, alignment: .leading)
                 }
             }
             .buttonStyle(.plain)
-            .help("Click to rename workspace project")
+            .help("Rename workspace")
+            .accessibilityLabel("Workspace \(engine.project.name)")
+            .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
+                renameProjectPopover
+            }
 
             toolbarDivider
 
@@ -121,7 +106,7 @@ public struct TopToolbarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .frame(height: 28)
                 .background(pillBackground(active: false))
                 .overlay(pillBorder(active: false))
             }
@@ -153,7 +138,7 @@ public struct TopToolbarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .frame(height: 28)
                 .background(pillBackground(active: false))
                 .overlay(pillBorder(active: false))
             }
@@ -163,19 +148,19 @@ public struct TopToolbarView: View {
 
             // Studio Dual-View Toggle
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
+                withAnimation(.easeInOut(duration: 0.16)) {
                     engine.project.studioModeEnabled.toggle()
                 }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "rectangle.split.2x1")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     Text("Studio")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(engine.project.studioModeEnabled ? .white : .primary)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .frame(height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(engine.project.studioModeEnabled ? Color.accentColor : Color.primary.opacity(0.07))
@@ -183,7 +168,7 @@ public struct TopToolbarView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(
-                            engine.project.studioModeEnabled ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.12),
+                            engine.project.studioModeEnabled ? Color.accentColor : Color.primary.opacity(0.12),
                             lineWidth: 1
                         )
                 )
@@ -193,24 +178,54 @@ public struct TopToolbarView: View {
         }
     }
 
-    // MARK: - Center: Record, Pause, Go Live, Snapshot, Clean Feed, Virtual Cam
+    // MARK: - Center: Pinned Live Output Controls (Hold, Record, Go Live, Virtual Camera)
 
-    private var centerActionSection: some View {
+    private func centerActionSection(isCompact: Bool) -> some View {
         HStack(spacing: 6) {
+            // Instant Privacy Hold (NEW-03)
+            Button {
+                engine.togglePrivacyHold()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: engine.isPrivacyHoldActive ? "eye.slash.fill" : "eye.slash")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(engine.isPrivacyHoldActive ? "On Hold" : "Hold")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(engine.isPrivacyHoldActive ? .white : .primary)
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(engine.isPrivacyHoldActive ? Color.orange : Color.primary.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(engine.isPrivacyHoldActive ? Color.orange : Color.primary.opacity(0.12), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(engine.isPrivacyHoldActive ? "Resume camera & PrismCam audio (⇧⌘H)" : "Pause camera & show Back Shortly card (⇧⌘H)")
+
             // Record + Pause Group
             HStack(spacing: 4) {
                 Button {
                     engine.toggleRecording()
                 } label: {
                     HStack(spacing: 6) {
-                        if engine.isRecording {
+                        if engine.isFinalizingRecording {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Saving…")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        } else if engine.isRecording {
                             Circle()
                                 .fill(engine.isRecordingPaused ? Color.orange : Color.red)
-                                .frame(width: 8, height: 8)
+                                .frame(width: 7, height: 7)
                             ToolbarRecordingDurationText(store: engine.telemetryStore)
                         } else {
                             Image(systemName: "record.circle")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(Color.red)
                             Text("Record")
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -218,34 +233,35 @@ public struct TopToolbarView: View {
                     }
                     .foregroundStyle(engine.isRecording ? Color.red : Color.primary)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .frame(height: 28)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(engine.isRecording ? Color.red.opacity(0.16) : Color.primary.opacity(0.07))
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(engine.isRecording ? Color.red.opacity(0.14) : Color.primary.opacity(0.07))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(engine.isRecording ? Color.red.opacity(0.65) : Color.primary.opacity(0.12), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(engine.isRecording ? Color.red.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(engine.isFinalizingRecording)
                 .help(engine.isRecording ? "Stop Recording (⇧⌘R)" : "Start Hardware Recording (⇧⌘R)")
 
-                if engine.isRecording {
+                if engine.isRecording && !engine.isFinalizingRecording {
                     Button {
                         engine.toggleRecordingPause()
                     } label: {
                         Image(systemName: engine.isRecordingPaused ? "play.fill" : "pause.fill")
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(engine.isRecordingPaused ? .orange : .primary)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 28, height: 28)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(engine.isRecordingPaused ? Color.orange.opacity(0.18) : Color.primary.opacity(0.08))
+                                    .fill(engine.isRecordingPaused ? Color.orange.opacity(0.16) : Color.primary.opacity(0.07))
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(engine.isRecordingPaused ? Color.orange.opacity(0.55) : Color.primary.opacity(0.14), lineWidth: 1)
+                                    .strokeBorder(engine.isRecordingPaused ? Color.orange.opacity(0.55) : Color.primary.opacity(0.12), lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -257,13 +273,13 @@ public struct TopToolbarView: View {
             Button {
                 engine.toggleStreaming()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(engine.isStreaming ? .white : Color.orange)
 
-                    Text(engine.isStreaming ? "LIVE" : "Go Live")
-                        .font(.system(size: 11.5, weight: .bold))
+                    Text(engine.isStreaming ? "Live" : "Go Live")
+                        .font(.system(size: 11.5, weight: .semibold))
 
                     ToolbarStreamCountBadge(
                         store: engine.telemetryStore,
@@ -273,82 +289,75 @@ public struct TopToolbarView: View {
                 }
                 .foregroundStyle(engine.isStreaming ? .white : .primary)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .frame(height: 28)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            engine.isStreaming
-                                ? LinearGradient(colors: [Color.red, Color.orange], startPoint: .leading, endPoint: .trailing)
-                                : LinearGradient(colors: [Color.primary.opacity(0.07), Color.primary.opacity(0.07)], startPoint: .leading, endPoint: .trailing)
-                        )
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(engine.isStreaming ? Color.red : Color.primary.opacity(0.07))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(engine.isStreaming ? Color.red.opacity(0.8) : Color.primary.opacity(0.12), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(engine.isStreaming ? Color.red : Color.primary.opacity(0.12), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
             .help(engine.isStreaming ? "Stop RTMP Multi-Stream (⇧⌘L)" : "Start Live RTMP Broadcast (⇧⌘L)")
 
-            // Snapshot Button
-            Button {
-                snapshotFlash = true
-                engine.takeSnapshot()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                    snapshotFlash = false
-                }
-            } label: {
-                Image(systemName: "camera.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(snapshotFlash ? Color.accentColor : Color.primary)
-                    .frame(width: 30, height: 26)
-                    .background(pillBackground(active: snapshotFlash))
-                    .overlay(pillBorder(active: snapshotFlash))
-            }
-            .buttonStyle(.plain)
-            .help("Save Instant Snapshot (⇧⌘P)")
-
-            // Clean Feed Popout Window Toggle
-            Button {
-                engine.toggleCleanFeedWindow {
-                    CleanFeedPopoutView(engine: engine)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "macwindow.on.rectangle")
+            if !isCompact {
+                // Snapshot Button
+                Button {
+                    snapshotFlash = true
+                    engine.takeSnapshot()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        snapshotFlash = false
+                    }
+                } label: {
+                    Image(systemName: "camera.fill")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("Clean Feed")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(snapshotFlash ? Color.accentColor : Color.primary)
+                        .frame(width: 28, height: 28)
+                        .background(pillBackground(active: snapshotFlash))
+                        .overlay(pillBorder(active: snapshotFlash))
                 }
-                .foregroundStyle(engine.isCleanFeedWindowOpen ? Color.cyan : Color.primary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(engine.isCleanFeedWindowOpen ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.07))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(engine.isCleanFeedWindowOpen ? Color.cyan.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .help(engine.isCleanFeedWindowOpen ? "Close Clean Program Feed Popout" : "Open Clean Program Feed Popout for Zoom / OBS / Teams")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Save Snapshot")
+                .help("Save Instant Snapshot (⇧⌘P)")
 
-            // Virtual Camera Status Pill (isolated telemetry observer)
+                // Clean Feed Popout Window Toggle
+                Button {
+                    engine.toggleCleanFeedWindow {
+                        CleanFeedPopoutView(engine: engine)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Clean Feed")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(engine.isCleanFeedWindowOpen ? Color.accentColor : Color.primary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(pillBackground(active: engine.isCleanFeedWindowOpen))
+                    .overlay(pillBorder(active: engine.isCleanFeedWindowOpen))
+                }
+                .buttonStyle(.plain)
+                .help(engine.isCleanFeedWindowOpen ? "Close Clean Program Feed Popout" : "Open Clean Program Feed Popout")
+            }
+
+            // Virtual Camera Status Menu (unified terminology + honest viewer state)
             ToolbarVirtualCamMenu(engine: engine, store: engine.telemetryStore)
         }
     }
 
-    // MARK: - Right: Live Telemetry Pill, Appearance Button, Project Menu
+    // MARK: - Right: Active Exceptions, Telemetry, Overflow / Project Menu
 
-    private var rightSection: some View {
+    private func rightSection(isCompact: Bool) -> some View {
         HStack(spacing: 6) {
-            // Persistent AI Client Connected Indicator (always visible while an MCP client session is active)
+            // Active MCP Session Indicator (shown ONLY while an external AI client is connected)
             if engine.isMCPServerRunning, let aiClient = engine.activeMCPClientName {
                 Menu {
                     Text("Connected AI: \(aiClient)")
-                    Text("Can view program snapshots, adjust picture settings & switch scenes")
+                    Text("Can capture program snapshots, tune camera look & switch scenes")
                     Divider()
                     Button(role: .destructive) {
                         engine.disconnectActiveMCPSessions()
@@ -358,28 +367,24 @@ public struct TopToolbarView: View {
                     Button(role: .destructive) {
                         engine.setMCPServerEnabled(false)
                     } label: {
-                        Label("Turn Off Local AI Bridge (MCP)", systemImage: "power")
+                        Label("Turn Off Local AI Bridge", systemImage: "power")
                     }
                 } label: {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(engine.mcpSnapshotPulseActive ? Color.orange : Color.cyan)
-                            .frame(width: 6.5, height: 6.5)
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("AI: \(aiClient)")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .fill(engine.mcpSnapshotPulseActive ? Color.orange : Color.green)
+                            .frame(width: 6, height: 6)
+                        Image(systemName: "cpu")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(aiClient)
+                            .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .frame(height: 24)
                     .background(
-                        Capsule().fill(
-                            engine.mcpSnapshotPulseActive
-                                ? Color.orange.opacity(0.92)
-                                : Color.indigo.opacity(0.88)
-                        )
+                        Capsule().fill(engine.mcpSnapshotPulseActive ? Color.orange : Color.accentColor)
                     )
                 }
                 .menuStyle(.borderlessButton)
@@ -387,63 +392,99 @@ public struct TopToolbarView: View {
                 .help("\(aiClient) is connected via Local AI Bridge (MCP). Click to disconnect.")
             }
 
-            // Non-blocking Camera Extension update pill (shown only if installed extension is older than bundled build)
+            // Non-blocking Camera Extension update badge (shown only on real mismatch)
             if engine.hasCameraExtensionUpdateAvailable {
                 Button {
                     engine.openProTab(.broadcast)
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("Ext Update")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                    }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.orange.opacity(0.92)))
+                    Text("Camera Update")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(Color.orange))
                 }
                 .buttonStyle(.plain)
-                .help("Camera extension update available — install when you're not in a video call")
+                .help("Virtual Camera extension update available — install when not in a call")
             }
 
-            // Subtle update pill (shown ONLY when a newer GitHub Release exists and isn't dismissed)
+            // App update badge (shown only when a newer GitHub Release exists)
             if let update = engine.availableUpdate, engine.dismissedUpdateTag != update.tagName {
                 Button {
                     engine.showingUpdateSheet = true
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("v\(update.version)")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.green.opacity(0.88)))
+                    Text("v\(update.version)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(Color.green))
                 }
                 .buttonStyle(.plain)
-                .help("PrismCam Studio \(update.tagName) is available — click to view & download")
+                .help("PrismCam Studio \(update.tagName) is available")
             }
 
-            // Live Telemetry Pill (isolated 2 Hz observer — never re-layouts toolbar)
-            ToolbarTelemetryPillView(store: engine.telemetryStore)
+            if !isCompact {
+                ToolbarTelemetryPillView(store: engine.telemetryStore)
 
-            // Appearance Quick Toggle
-            Button {
-                cycleAppearanceMode()
-            } label: {
-                Image(systemName: appearanceIcon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 26)
-                    .background(pillBackground(active: false))
-                    .overlay(pillBorder(active: false))
+                Button {
+                    cycleAppearanceMode()
+                } label: {
+                    Image(systemName: appearanceIcon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(pillBackground(active: false))
+                        .overlay(pillBorder(active: false))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Appearance: \(engine.project.appearance.rawValue)")
+                .help("Appearance: \(engine.project.appearance.rawValue)")
+            } else {
+                // Compact overflow menu below 1260 px
+                Menu {
+                    Button {
+                        engine.takeSnapshot()
+                    } label: {
+                        Label("Save Snapshot", systemImage: "camera.fill")
+                    }
+                    Button {
+                        engine.toggleCleanFeedWindow {
+                            CleanFeedPopoutView(engine: engine)
+                        }
+                    } label: {
+                        Label(
+                            engine.isCleanFeedWindowOpen ? "Close Clean Feed" : "Open Clean Feed",
+                            systemImage: "macwindow.on.rectangle"
+                        )
+                    }
+                    Button {
+                        cycleAppearanceMode()
+                    } label: {
+                        Label("Appearance: \(engine.project.appearance.rawValue)", systemImage: appearanceIcon)
+                    }
+                    Divider()
+                    Text(
+                        String(
+                            format: "%.0f FPS · %.1f ms · %@",
+                            engine.telemetry.actualFPS,
+                            engine.telemetry.renderTimeMs,
+                            engine.telemetry.gpuName
+                        )
+                    )
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(pillBackground(active: false))
+                        .overlay(pillBorder(active: false))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("More Tools")
+                .help("Snapshot, Clean Feed, Appearance & Telemetry")
             }
-            .buttonStyle(.plain)
-            .help("Appearance: \(engine.project.appearance.rawValue) (Click to cycle)")
 
-            // Project Menu
+            // Project Menu (visible label + VoiceOver accessibility)
             Menu {
                 Button {
                     engine.saveProjectQuietly()
@@ -454,9 +495,9 @@ public struct TopToolbarView: View {
 
                 Button {
                     projectNameDraft = engine.project.name
-                    showRenameSheet = true
+                    showRenamePopover = true
                 } label: {
-                    Label("Rename Project…", systemImage: "pencil")
+                    Label("Rename Workspace…", systemImage: "pencil")
                 }
 
                 Divider()
@@ -472,13 +513,13 @@ public struct TopToolbarView: View {
                 Button {
                     exportProjectPanel()
                 } label: {
-                    Label("Export Project (.prismcam.json)…", systemImage: "square.and.arrow.up")
+                    Label("Export Project…", systemImage: "square.and.arrow.up")
                 }
 
                 Button {
                     importProjectPanel()
                 } label: {
-                    Label("Import Project (.prismcam.json)…", systemImage: "folder")
+                    Label("Import Project…", systemImage: "folder")
                 }
 
                 Divider()
@@ -494,51 +535,55 @@ public struct TopToolbarView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "folder")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
+                    if !isCompact {
+                        Text("Project")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .frame(height: 28)
                 .background(pillBackground(active: false))
                 .overlay(pillBorder(active: false))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("Project Save, Export & Import")
+            .accessibilityLabel("Project")
+            .help("Save, Export, Import & Refresh Devices")
         }
     }
 
-    // MARK: - Rename Project Sheet
+    // MARK: - Inline Rename Popover (replaces modal sheet)
 
-    private var renameProjectSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Workspace Project")
-                .font(.headline)
+    private var renameProjectPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Rename Workspace")
+                .font(.system(size: 12, weight: .semibold))
 
-            TextField("Project Name", text: $projectNameDraft)
+            TextField("Workspace Name", text: $projectNameDraft)
                 .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    commitProjectRename()
-                }
+                .onSubmit { commitProjectRename() }
 
             HStack {
                 Spacer()
                 Button("Cancel") {
-                    showRenameSheet = false
+                    showRenamePopover = false
                 }
-                .keyboardShortcut(.cancelAction)
+                .controlSize(.small)
 
-                Button("Save") {
+                Button("Rename Workspace") {
                     commitProjectRename()
                 }
-                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
                 .disabled(projectNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 340)
+        .padding(14)
+        .frame(width: 280)
     }
 
     private func commitProjectRename() {
@@ -546,8 +591,8 @@ public struct TopToolbarView: View {
         guard !trimmed.isEmpty else { return }
         engine.project.name = trimmed
         engine.saveProjectQuietly()
-        showRenameSheet = false
-        engine.notify("Renamed project to \(trimmed)")
+        showRenamePopover = false
+        engine.notify("Renamed workspace to \(trimmed).")
     }
 
     // MARK: - File Import / Export Panels
@@ -594,12 +639,12 @@ public struct TopToolbarView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 26))
+                    .font(.system(size: 24))
                     .foregroundStyle(Color.green)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("PrismCam Studio \(release.tagName) Available")
                         .font(.headline)
-                    Text("You are currently running v\(AppUpdateChecker.currentAppVersion()). Free & open source forever (GPLv3).")
+                    Text("Installed: v\(AppUpdateChecker.currentAppVersion())")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -620,10 +665,6 @@ public struct TopToolbarView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(0.05))
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-                )
             }
 
             HStack(spacing: 8) {
@@ -643,10 +684,8 @@ public struct TopToolbarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button {
+                Button("Release Notes") {
                     NSWorkspace.shared.open(release.releasePageURL)
-                } label: {
-                    Label("Release Notes", systemImage: "safari")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -659,18 +698,16 @@ public struct TopToolbarView: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button {
+                Button("Download DMG") {
                     NSWorkspace.shared.open(release.preferredDownloadURL)
                     engine.showingUpdateSheet = false
-                } label: {
-                    Label("Download DMG", systemImage: "arrow.down.circle.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 490)
+        .frame(width: 480)
     }
 
     // MARK: - Helpers & Styling
@@ -678,17 +715,17 @@ public struct TopToolbarView: View {
     private var toolbarDivider: some View {
         Rectangle()
             .fill(Color.primary.opacity(0.12))
-            .frame(width: 1, height: 22)
+            .frame(width: 1, height: 20)
     }
 
     private func pillBackground(active: Bool) -> some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(active ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.07))
+            .fill(active ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.07))
     }
 
     private func pillBorder(active: Bool) -> some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(active ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 1)
+            .strokeBorder(active ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.12), lineWidth: 1)
     }
 
     private var enabledRTMPCount: Int {
@@ -697,7 +734,7 @@ public struct TopToolbarView: View {
 
     private var appearanceIcon: String {
         switch engine.project.appearance {
-        case .dark: return "moon.stars.fill"
+        case .dark: return "moon.fill"
         case .light: return "sun.max.fill"
         case .system: return "circle.lefthalf.filled"
         }
@@ -727,18 +764,24 @@ private struct ToolbarStreamCountBadge: View {
     let enabledRTMPCount: Int
 
     var body: some View {
-        let badgeCount = isStreaming ? max(store.telemetry.activeStreamCount, enabledRTMPCount) : enabledRTMPCount
-        if badgeCount > 0 {
-            Text("\(badgeCount)")
-                .font(.system(size: 10, weight: .heavy, design: .rounded))
+        // Truthful sending count (`FIX-05`): never mask a failed destination with max(active, enabled)!
+        let total = max(store.telemetry.enabledStreamCount, enabledRTMPCount)
+        if isStreaming && total > 0 {
+            Text("\(store.telemetry.activeStreamCount)/\(total)")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(isStreaming ? Color.red : Color.primary)
+                .foregroundStyle(store.telemetry.activeStreamCount == total ? Color.red : Color.orange)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(
-                    Capsule()
-                        .fill(isStreaming ? Color.white : Color.primary.opacity(0.14))
-                )
+                .background(Capsule().fill(Color.white))
+        } else if !isStreaming && enabledRTMPCount > 0 {
+            Text("\(enabledRTMPCount)")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.primary.opacity(0.14)))
         }
     }
 }
@@ -747,41 +790,43 @@ private struct ToolbarVirtualCamMenu: View {
     @ObservedObject var engine: StudioEngine
     @ObservedObject var store: StudioTelemetryStore
 
+    private var status: VirtualCameraViewerStatus {
+        store.telemetry.virtualCameraViewerStatus
+    }
+
     private var dotColor: Color {
         if !engine.project.virtualCameraEnabled { return .secondary }
-        switch store.telemetry.virtualCameraState {
-        case .active: return .green
-        case .bridgeReady: return .cyan
-        case .activating: return .orange
-        case .needsApproval: return .yellow
-        case .error: return .red
-        case .inactive: return .secondary
+        switch status {
+        case .inUse: return .green
+        case .ready, .viewerStatusUnknown: return .blue
+        case .stalled: return .orange
+        case .disconnected: return .red
+        case .off: return .secondary
         }
     }
 
-    private var shortLabel: String {
-        if !engine.project.virtualCameraEnabled { return "VCam Off" }
+    private var labelText: String {
+        if !engine.project.virtualCameraEnabled { return "Camera Off" }
         switch store.telemetry.virtualCameraState {
-        case .active: return "VCam Live"
-        case .bridgeReady: return "VCam Ready"
-        case .activating: return "VCam..."
-        case .needsApproval: return "Approve VCam"
-        case .error: return "VCam Error"
-        case .inactive: return "VCam Off"
+        case .activating: return "Activating…"
+        case .needsApproval: return "Approve Camera"
+        case .error: return "Camera Disconnected"
+        default: return status.shortLabel
         }
     }
 
     var body: some View {
         Menu {
             Section("Virtual Camera") {
-                Text(store.telemetry.virtualCameraState.rawValue)
+                Text("Status: \(labelText)")
+                if store.telemetry.virtualCameraNegotiatedWidth > 0 && store.telemetry.virtualCameraNegotiatedHeight > 0 {
+                    Text("Negotiated: \(store.telemetry.virtualCameraNegotiatedWidth)×\(store.telemetry.virtualCameraNegotiatedHeight)")
+                }
+                if store.telemetry.virtualCameraLastFrameAgeSeconds > 0 && store.telemetry.virtualCameraLastFrameAgeSeconds < 600 {
+                    Text(String(format: "Last frame sent: %.1fs ago", store.telemetry.virtualCameraLastFrameAgeSeconds))
+                }
                 if !engine.virtualCamStatusMessage.isEmpty {
                     Text(engine.virtualCamStatusMessage)
-                }
-                if store.telemetry.virtualCameraState == .active || store.telemetry.virtualCameraState == .bridgeReady {
-                    Text("Select \"PrismCam Studio Virtual Camera\" in Zoom, Meet, Teams, or Chrome.")
-                } else if store.telemetry.virtualCameraState == .needsApproval {
-                    Text("Approve in System Settings → Login Items & Extensions → Camera Extensions.")
                 }
             }
             Divider()
@@ -789,14 +834,19 @@ private struct ToolbarVirtualCamMenu: View {
                 engine.toggleVirtualCameraBridge()
             } label: {
                 Label(
-                    engine.project.virtualCameraEnabled ? "Disable Frame Bridge" : "Enable Frame Bridge",
+                    engine.project.virtualCameraEnabled ? "Turn Off Virtual Camera" : "Turn On Virtual Camera",
                     systemImage: engine.project.virtualCameraEnabled ? "video.slash" : "video"
                 )
             }
             Button {
+                Task { await engine.runSetupCheck() }
+            } label: {
+                Label("Check Setup", systemImage: "checkmark.shield")
+            }
+            Button {
                 engine.installVirtualCameraExtension()
             } label: {
-                Label("Activate System Extension", systemImage: "arrow.down.app")
+                Label("Install / Update Virtual Camera", systemImage: "arrow.down.app")
             }
             Button {
                 VirtualCameraController.openCameraExtensionsSettings()
@@ -813,19 +863,18 @@ private struct ToolbarVirtualCamMenu: View {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 7, height: 7)
-                    .shadow(color: dotColor.opacity(0.6), radius: 3)
-                Text(shortLabel)
-                    .font(.system(size: 11, weight: .semibold))
+                Text(labelText)
+                    .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .frame(height: 28)
             .background(Capsule().fill(dotColor.opacity(0.12)))
-            .overlay(Capsule().strokeBorder(dotColor.opacity(0.35), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(dotColor.opacity(0.32), lineWidth: 1))
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Virtual Camera: \(store.telemetry.virtualCameraState.rawValue)\(engine.virtualCamStatusMessage.isEmpty ? "" : "\n\(engine.virtualCamStatusMessage)")")
+        .help("Virtual Camera: \(labelText)")
     }
 }
 
@@ -838,12 +887,6 @@ private struct ToolbarTelemetryPillView: View {
         if ratio >= 0.88 { return .green }
         if ratio >= 0.60 { return .orange }
         return .red
-    }
-
-    private var compactGPUName: String {
-        let raw = store.telemetry.gpuName
-        if raw.hasPrefix("Apple ") { return raw }
-        return raw.replacingOccurrences(of: " Renderer", with: "")
     }
 
     var body: some View {
@@ -865,12 +908,12 @@ private struct ToolbarTelemetryPillView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .frame(height: 28)
         .background(Capsule().fill(Color.primary.opacity(0.06)))
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
         .help(
             "Output: \(store.telemetry.outputWidth)×\(store.telemetry.outputHeight) @ \(store.telemetry.targetFPS) fps\n" +
-            "Actual: \(String(format: "%.1f", store.telemetry.actualFPS)) FPS · Render: \(String(format: "%.2f", store.telemetry.renderTimeMs)) ms\n" +
+            "Completed: \(String(format: "%.1f", store.telemetry.actualFPS)) FPS · Render: \(String(format: "%.2f", store.telemetry.renderTimeMs)) ms\n" +
             "GPU: \(store.telemetry.gpuName)"
         )
     }
@@ -892,16 +935,5 @@ private extension TopToolbarView {
         case .qhd1440: return "1440p"
         case .uhd4K: return "4K"
         }
-    }
-
-    private func formattedDuration(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        if h > 0 {
-            return String(format: "%02d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%02d:%02d", m, s)
     }
 }

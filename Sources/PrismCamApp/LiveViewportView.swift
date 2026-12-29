@@ -93,29 +93,18 @@ private struct StudioTransitionColumn: View {
                 engine.triggerStudioTransition(instantCut: false)
             } label: {
                 VStack(spacing: 2) {
-                    Image(systemName: "wand.and.rays")
+                    Image(systemName: "arrow.left.arrow.right")
                         .font(.system(size: 11, weight: .bold))
                     Text("AUTO")
-                        .font(.system(size: 11, weight: .heavy, design: .rounded))
-                        .tracking(0.6)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .tracking(0.5)
                 }
                 .foregroundStyle(.white)
-                .frame(width: 64, height: 44)
+                .frame(width: 64, height: 42)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.accentColor, Color.blue.opacity(0.85)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
+                        .fill(Color.accentColor)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
-                )
-                .shadow(color: Color.accentColor.opacity(0.32), radius: 5, y: 2)
             }
             .buttonStyle(.plain)
             .help("Run \(engine.project.transitionKind.rawValue) Transition (⇧⌘T)")
@@ -196,10 +185,9 @@ private struct StudioMonitorPane: View {
                     Circle()
                         .fill(tallyColor)
                         .frame(width: 7, height: 7)
-                        .shadow(color: tallyColor.opacity(0.7), radius: 3)
                     Text(tallyLabel)
-                        .font(.system(size: 10, weight: .heavy, design: .rounded))
-                        .tracking(0.9)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.8)
                         .foregroundStyle(tallyColor)
                 }
                 .padding(.horizontal, 8)
@@ -246,14 +234,17 @@ private struct StudioMonitorPane: View {
                     .background(Capsule().fill(Color.red.opacity(0.16)))
                 }
 
-                if isInteractive && !engine.project.studioModeEnabled {
-                    Text("INTERACTIVE")
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                        .tracking(0.6)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                if role == .program && engine.isPrivacyHoldActive {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.orange).frame(width: 5, height: 5)
+                        Text("HOLD")
+                            .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                            .tracking(0.6)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.16)))
                 }
 
                 if !engine.project.studioModeEnabled {
@@ -278,9 +269,9 @@ private struct StudioMonitorPane: View {
 
                         VStack(spacing: 8) {
                             Image(systemName: "camera.aperture")
-                                .font(.system(size: 28, weight: .light))
-                                .foregroundStyle(.white.opacity(0.45))
-                            Text("Initializing Apple Silicon Metal Compositor…")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundStyle(.white.opacity(0.4))
+                            Text("Starting camera…")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.5))
                         }

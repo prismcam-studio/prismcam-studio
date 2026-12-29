@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v1.3.0)'
+        description: 'Release tag to build (e.g. v1.7.0)'
         required: true
         type: string
+      draft:
+        description: 'Create as Draft release for real-Mac verification before publishing (recommended)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -288,13 +293,16 @@ jobs:
         with:
           subject-path: '${{ runner.temp }}/release_assets/PrismCamStudio-*.dmg'
 
-      - name: Publish GitHub Release
+      - name: Publish Draft GitHub Release Candidate (for real-Mac verification before promotion)
         if: steps.creds.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_DRAFT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.draft || 'true' }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
+          TAG_SHA="$(git rev-parse HEAD)"
+          WORKFLOW_SHA="${{ github.sha }}"
           OUT_DIR="$RUNNER_TEMP/release_assets"
           NOTES_FILE="$RUNNER_TEMP/release_notes.md"
           awk -v ver="## [${VERSION}]" -v tag="## [${TAG}]" '
@@ -303,19 +311,35 @@ jobs:
             found { print }
           ' CHANGELOG.md > "$NOTES_FILE" || true
 
+          {
+            echo ""
+            echo "---"
+            echo "### Build Provenance"
+            echo "- **Tag commit**: \`${TAG_SHA}\`"
+            echo "- **Workflow commit**: \`${WORKFLOW_SHA}\`"
+            echo "- **Verification**: Run \`PRE_RELEASE_CHECKLIST.md\` against this exact DMG before publishing out of draft, then run \`./Packaging/sync_release_metadata.sh ${TAG}\`."
+          } >> "$NOTES_FILE"
+
+          DRAFT_FLAGS=()
+          if [[ "$PUBLISH_DRAFT" != "false" ]]; then
+            DRAFT_FLAGS+=(--draft)
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "ERROR: Release '${TAG}' already exists. Refusing to overwrite published release assets." >&2
+            echo "ERROR: Release '${TAG}' already exists. Refusing to overwrite existing release assets." >&2
             exit 1
           elif [[ -s "$NOTES_FILE" ]]; then
             gh release create "$TAG" \
               "$OUT_DIR"/PrismCamStudio-*.dmg \
               "$OUT_DIR/SHA256SUMS.txt" \
+              "${DRAFT_FLAGS[@]}" \
               --title "PrismCam Studio ${TAG}" \
               --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" \
               "$OUT_DIR"/PrismCamStudio-*.dmg \
               "$OUT_DIR/SHA256SUMS.txt" \
+              "${DRAFT_FLAGS[@]}" \
               --title "PrismCam Studio ${TAG}" \
               --generate-notes
           fi

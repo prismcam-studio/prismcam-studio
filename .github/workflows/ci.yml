@@ -5,14 +5,71 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  detect-changes:
+    name: Classify Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether Swift, Metal, Extension, or Packaging files changed
+        id: filter
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_REF="${{ github.event.before }}"
+          fi
+          if [[ -z "$BASE_REF" || "$BASE_REF" == "0000000000000000000000000000000000000000" ]]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BASE_REF" HEAD 2>/dev/null || echo 'Sources/')"
+          if [[ -z "$CHANGED" ]] || echo "$CHANGED" | grep -qEv '^(docs/|README\.md$|CHANGELOG\.md$|PRE_RELEASE_CHECKLIST\.md$|LICENSE$|MCP/SKILL\.md$|\.github/ISSUE_TEMPLATE/)'; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs-sanity:
+    name: Docs & Website Sanity (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Verify website HTML, JSON-LD, and docs presence
+        run: |
+          python3 - <<'PY'
+          import json, re, pathlib
+          html = pathlib.Path("docs/index.html").read_text(encoding="utf-8")
+          m = re.search(r'<script type="application/ld\+json">(.*?)</script>', html, re.S)
+          assert m, "Missing JSON-LD block in docs/index.html"
+          json.loads(m.group(1))
+          assert pathlib.Path("docs/llms.txt").exists()
+          assert pathlib.Path("docs/llms-full.txt").exists()
+          assert pathlib.Path("README.md").exists()
+          print("Docs & JSON-LD sanity checks passed.")
+          PY
+
   build-and-test:
     name: Swift Build & Automated Tests (macOS arm64)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.code_changed == 'true'
     runs-on: macos-26
 
     steps:

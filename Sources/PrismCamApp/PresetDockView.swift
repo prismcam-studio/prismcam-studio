@@ -21,40 +21,34 @@ public struct PresetDockView: View {
             presetsStrip
         }
         .background(.ultraThinMaterial)
-        .sheet(item: $renamingPreset) { preset in
-            renamePresetSheet(for: preset)
-        }
     }
 
     // MARK: - Dock Header Bar
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            // Left: PRESETS + count badge + New Preset button
+            // Left: SCENES + count + New Scene button
             HStack(spacing: 7) {
-                Text("PRESETS")
-                    .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                    .tracking(0.9)
+                Text("SCENES")
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .tracking(0.8)
                     .foregroundStyle(.secondary)
 
                 Text("\(engine.project.presets.count)")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(Color.primary.opacity(0.10)))
+                    .foregroundStyle(.secondary)
 
                 Button {
                     engine.addPreset()
                 } label: {
-                    Label("New Preset", systemImage: "plus")
-                        .font(.system(size: 11, weight: .semibold))
+                    Label("New Scene", systemImage: "plus")
+                        .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .frame(height: 24)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.primary.opacity(0.08))
+                                .fill(Color.primary.opacity(0.07))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -62,18 +56,14 @@ public struct PresetDockView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Add a new scene preset")
+                .help("Add a new scene")
             }
 
             Spacer(minLength: 8)
 
-            // Right: Transition Picker + Compact Duration Slider + Cut / Auto buttons
-            HStack(spacing: 7) {
-                HStack(spacing: 4) {
-                    Image(systemName: "wand.and.rays")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-
+            // Right: Broadcast Transition + Cut/Auto controls (hidden in Simple Mode unless Studio Dual-View is active)
+            if engine.project.interfaceMode == .pro || engine.project.studioModeEnabled {
+                HStack(spacing: 7) {
                     Picker("Transition", selection: $engine.project.transitionKind) {
                         ForEach(TransitionKind.allCases) { kind in
                             Text(kind.rawValue).tag(kind)
@@ -83,66 +73,59 @@ public struct PresetDockView: View {
                     .pickerStyle(.menu)
                     .controlSize(.small)
                     .frame(width: 96)
-                }
 
-                HStack(spacing: 4) {
-                    Slider(value: $engine.project.transitionDuration, in: 0.1...2.0, step: 0.05)
-                        .controlSize(.small)
-                        .frame(width: 68)
-                        .help("Transition Duration (0.1s – 2.0s)")
+                    HStack(spacing: 4) {
+                        Slider(value: $engine.project.transitionDuration, in: 0.1...2.0, step: 0.05)
+                            .controlSize(.small)
+                            .frame(width: 68)
+                            .help("Transition Duration (0.1s – 2.0s)")
 
-                    Text(String(format: "%.1fs", engine.project.transitionDuration))
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, alignment: .trailing)
-                }
-
-                Divider()
-                    .frame(height: 15)
-
-                HStack(spacing: 5) {
-                    Button {
-                        engine.triggerStudioTransition(instantCut: true)
-                    } label: {
-                        Text("Cut")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.primary.opacity(0.10))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
-                            )
+                        Text(String(format: "%.1fs", engine.project.transitionDuration))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, alignment: .trailing)
                     }
-                    .buttonStyle(.plain)
-                    .help("Instant Cut to Program")
 
-                    Button {
-                        engine.triggerStudioTransition(instantCut: false)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if engine.transitionState.isActive {
-                                Circle()
-                                    .fill(Color.white)
-                                    .frame(width: 5, height: 5)
-                            }
-                            Text("Auto")
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                    Divider()
+                        .frame(height: 15)
+
+                    HStack(spacing: 5) {
+                        Button {
+                            engine.triggerStudioTransition(instantCut: true)
+                        } label: {
+                            Text("Cut")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.primary.opacity(0.08))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                                )
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.accentColor)
-                        )
+                        .buttonStyle(.plain)
+                        .help("Instant Cut to Program")
+
+                        Button {
+                            engine.triggerStudioTransition(instantCut: false)
+                        } label: {
+                            Text("Auto")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.accentColor)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Auto Transition (\(engine.project.transitionKind.rawValue))")
                     }
-                    .buttonStyle(.plain)
-                    .help("Auto Transition (\(engine.project.transitionKind.rawValue))")
                 }
             }
         }
@@ -166,6 +149,18 @@ public struct PresetDockView: View {
                         isLive: isLive,
                         isPreview: isPreview,
                         canDelete: engine.project.presets.count > 1,
+                        isRenaming: Binding(
+                            get: { renamingPreset?.id == preset.id },
+                            set: { active in
+                                if !active && renamingPreset?.id == preset.id {
+                                    renamingPreset = nil
+                                }
+                            }
+                        ),
+                        renameDraft: $renameDraft,
+                        onHoverChanged: { hovering in
+                            engine.setHoveredPresetForPreload(hovering ? preset.id : nil)
+                        },
                         onSelect: {
                             engine.selectPreset(preset.id)
                         },
@@ -178,6 +173,9 @@ public struct PresetDockView: View {
                         onRename: {
                             renameDraft = preset.name
                             renamingPreset = preset
+                        },
+                        onCommitRename: {
+                            commitRename(for: preset)
                         },
                         onDuplicate: {
                             engine.duplicatePreset(preset.id)
@@ -194,37 +192,6 @@ public struct PresetDockView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Rename Modal Sheet
-
-    private func renamePresetSheet(for preset: ScenePreset) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Rename Preset")
-                .font(.headline)
-
-            TextField("Preset Name", text: $renameDraft)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    commitRename(for: preset)
-                }
-
-            HStack {
-                Spacer()
-                Button("Cancel") {
-                    renamingPreset = nil
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("Save") {
-                    commitRename(for: preset)
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 320)
-    }
-
     private func commitRename(for preset: ScenePreset) {
         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -233,7 +200,7 @@ public struct PresetDockView: View {
     }
 }
 
-// MARK: - Individual 16:9 Preset Card
+// MARK: - Individual 16:9 Scene Card
 
 private struct PresetCardView: View {
     let preset: ScenePreset
@@ -242,11 +209,15 @@ private struct PresetCardView: View {
     let isLive: Bool
     let isPreview: Bool
     let canDelete: Bool
+    @Binding var isRenaming: Bool
+    @Binding var renameDraft: String
 
+    let onHoverChanged: (Bool) -> Void
     let onSelect: () -> Void
     let onDoubleClickCut: () -> Void
     let onTransitionLive: () -> Void
     let onRename: () -> Void
+    let onCommitRename: () -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
 
@@ -274,26 +245,13 @@ private struct PresetCardView: View {
                         .frame(width: 168, height: 94.5)
                         .clipped()
                 } else {
-                    LinearGradient(
-                        colors: [
-                            Color(rgba: preset.backgroundColor),
-                            Color(rgba: preset.backgroundColor).opacity(0.65),
-                            Color.black.opacity(0.85)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .frame(width: 168, height: 94.5)
-                    .overlay {
-                        VStack(spacing: 4) {
+                    Color(rgba: preset.backgroundColor)
+                        .frame(width: 168, height: 94.5)
+                        .overlay {
                             Image(systemName: "rectangle.stack")
-                                .font(.system(size: 18, weight: .light))
-                                .foregroundStyle(.white.opacity(0.55))
-                            Text("\(preset.layers.count) \(preset.layers.count == 1 ? "Layer" : "Layers")")
-                                .font(.system(size: 9.5, weight: .medium))
+                                .font(.system(size: 16, weight: .light))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
-                    }
                 }
 
                 if let liveChannel: VideoSurfaceChannel = isLive ? .program : (isPreview ? .preview : nil) {
@@ -375,15 +333,11 @@ private struct PresetCardView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                } else {
-                    Text("\(preset.layers.count)L")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.tertiary)
                 }
             }
             .padding(.horizontal, 8)
             .frame(width: 168, height: 24)
-            .background(Color.primary.opacity(0.06))
+            .background(Color.primary.opacity(0.05))
         }
         .frame(width: 168)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -391,16 +345,32 @@ private struct PresetCardView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: borderWidth)
         )
-        .shadow(
-            color: isLive ? Color.red.opacity(0.32) : (isPreview ? Color.green.opacity(0.28) : Color.black.opacity(0.18)),
-            radius: isLive || isPreview ? 6 : 3,
-            y: 2
-        )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.12)) {
                 isHovered = hovering
             }
+            onHoverChanged(hovering)
+        }
+        .popover(isPresented: $isRenaming, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Rename Scene")
+                    .font(.system(size: 12, weight: .semibold))
+                TextField("Scene Name", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { onCommitRename() }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { isRenaming = false }
+                        .controlSize(.small)
+                    Button("Rename Scene") { onCommitRename() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
+            .frame(width: 240)
         }
         .onTapGesture(count: 2) {
             onDoubleClickCut()
@@ -425,7 +395,7 @@ private struct PresetCardView: View {
         Button {
             onTransitionLive()
         } label: {
-            Label("Transition Live", systemImage: "wand.and.rays")
+            Label("Transition Live", systemImage: "arrow.left.arrow.right")
         }
 
         Divider()
@@ -433,13 +403,13 @@ private struct PresetCardView: View {
         Button {
             onRename()
         } label: {
-            Label("Rename…", systemImage: "pencil")
+            Label("Rename Scene…", systemImage: "pencil")
         }
 
         Button {
             onDuplicate()
         } label: {
-            Label("Duplicate", systemImage: "plus.square.on.square")
+            Label("Duplicate Scene", systemImage: "plus.square.on.square")
         }
 
         Divider()
@@ -447,7 +417,7 @@ private struct PresetCardView: View {
         Button(role: .destructive) {
             onDelete()
         } label: {
-            Label("Delete Preset", systemImage: "trash")
+            Label("Delete Scene", systemImage: "trash")
         }
         .disabled(!canDelete)
     }
@@ -460,10 +430,14 @@ private struct PresetCardThumbnailBridge: View {
     let isLive: Bool
     let isPreview: Bool
     let canDelete: Bool
+    @Binding var isRenaming: Bool
+    @Binding var renameDraft: String
+    let onHoverChanged: (Bool) -> Void
     let onSelect: () -> Void
     let onDoubleClickCut: () -> Void
     let onTransitionLive: () -> Void
     let onRename: () -> Void
+    let onCommitRename: () -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
 
@@ -475,10 +449,14 @@ private struct PresetCardThumbnailBridge: View {
             isLive: isLive,
             isPreview: isPreview,
             canDelete: canDelete,
+            isRenaming: $isRenaming,
+            renameDraft: $renameDraft,
+            onHoverChanged: onHoverChanged,
             onSelect: onSelect,
             onDoubleClickCut: onDoubleClickCut,
             onTransitionLive: onTransitionLive,
             onRename: onRename,
+            onCommitRename: onCommitRename,
             onDuplicate: onDuplicate,
             onDelete: onDelete
         )

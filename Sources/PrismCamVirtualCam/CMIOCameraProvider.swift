@@ -784,6 +784,9 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
     private var lastLiveFrameTimeNanos: UInt64 = 0
     private var lastSinkFrameTimeNanos: UInt64 = 0
     private var lastBridgeOpenAttemptNanos: UInt64 = 0
+    private var estimatedInputFPS: Double = 0
+    private var lastImmediateSentNanos: UInt64 = 0
+    private var receivedUniqueInputFrameCount: UInt64 = 0
     private var lastLivePixelBuffer: CVPixelBuffer?
     private var sentFirstFrame: Bool = false
 
@@ -824,17 +827,41 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
             self?.deviceSource.streamSource.isStreaming ?? false
         }
 
-        // Zero-latency direct-forward: as soon as PrismCam Studio delivers a live frame over the sink,
-        // forward it immediately to active external video clients without waiting for a second pump timer!
+        // Zero-latency cadence-matched direct-forward (OPT-03):
+        // - At matching rates (e.g. 30->30, 60->60): forwards immediately with sub-ms age.
+        // - At faster integer input (e.g. 60->30): skips surplus arrivals BEFORE pixel conversion!
+        // - At uneven non-integer ratios (e.g. 60->50): stores newest frame for clocked pump delivery.
         self.deviceSource.sinkStreamSource.onReceivedPixelBuffer = { [weak self] pixelBuffer in
             guard let self else { return }
             self.pumpQueue.async { [weak self] in
                 guard let self else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
+                if self.lastSinkFrameTimeNanos > 0 {
+                    let deltaSec = Double(now &- self.lastSinkFrameTimeNanos) / 1_000_000_000.0
+                    if deltaSec > 0.005 && deltaSec < 0.5 {
+                        let instFPS = 1.0 / deltaSec
+                        self.estimatedInputFPS = (self.estimatedInputFPS <= 0)
+                            ? instFPS
+                            : (self.estimatedInputFPS * 0.8 + instFPS * 0.2)
+                    }
+                }
                 self.lastLivePixelBuffer = pixelBuffer
                 self.lastLiveFrameTimeNanos = now
                 self.lastSinkFrameTimeNanos = now
-                if self.deviceSource.streamSource.isStreaming {
+                self.receivedUniqueInputFrameCount &+= 1
+                guard self.deviceSource.streamSource.isStreaming else { return }
+
+                let requestedFPS = max(1, self.activeFPS)
+                if Self.shouldUseClockedPacing(estimatedInputFPS: self.estimatedInputFPS, requestedFPS: requestedFPS) {
+                    // Let high-precision timer pump pace uneven ratios evenly (e.g. 60 -> 50 fps).
+                    return
+                }
+                if Self.shouldForwardImmediateFrame(
+                    lastSentNanos: self.lastImmediateSentNanos,
+                    nowNanos: now,
+                    requestedFPS: requestedFPS
+                ) {
+                    self.lastImmediateSentNanos = now
                     self.deliverBufferImmediatelyLocked(pixelBuffer)
                 }
             }
@@ -904,13 +931,32 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
     }
 
     private static func normalizePumpFPS(_ requestedFPS: Int) -> Int {
-        // Clamp to smooth broadcast rates (24..60fps, favoring 30 or 60)
-        if requestedFPS >= 45 {
-            return 60
-        } else if requestedFPS >= 28 {
-            return 30
-        }
-        return max(15, requestedFPS)
+        // Honor exact negotiated consumer rate in 15...60 fps (OPT-03: don't round 50 fps up to 60!)
+        return max(15, min(60, requestedFPS))
+    }
+
+    /// Pure cadence gate (OPT-03): skips early surplus arrivals BEFORE `VTPixelTransferSession` conversion
+    /// when input cadence exceeds the consumer's negotiated `requestedFPS` (e.g. 60 fps in -> 30 fps out).
+    public static func shouldForwardImmediateFrame(
+        lastSentNanos: UInt64,
+        nowNanos: UInt64,
+        requestedFPS: Int
+    ) -> Bool {
+        guard lastSentNanos > 0 else { return true }
+        let targetIntervalNanos = UInt64(1_000_000_000 / max(1, requestedFPS))
+        // Allow 18% jitter tolerance so matching 30->30 or 60->60 never drops a valid frame,
+        // while 60->30 (16.6ms arrival vs 27.3ms threshold) skips every alternate surplus frame.
+        let minSpacingNanos = (targetIntervalNanos * 82) / 100
+        return (nowNanos &- lastSentNanos) >= minSpacingNanos
+    }
+
+    /// Pure pacing selector (OPT-03): returns `true` for uneven non-integer ratios (e.g. 60 -> 50 fps)
+    /// where clocked 1-frame-buffer delivery yields smoother spacing than direct arrival gating.
+    public static func shouldUseClockedPacing(estimatedInputFPS: Double, requestedFPS: Int) -> Bool {
+        guard estimatedInputFPS > Double(requestedFPS) + 3.0 else { return false }
+        let ratio = estimatedInputFPS / Double(max(1, requestedFPS))
+        let nearestInt = round(ratio)
+        return abs(ratio - nearestInt) > 0.12
     }
 
     private func startFramePumpLocked(fps: Int) {
@@ -919,6 +965,7 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         let normalizedFPS = Self.normalizePumpFPS(fps)
         activeFPS = normalizedFPS
         sentFirstFrame = false
+        lastImmediateSentNanos = 0
 
         _ = frameBridge.openForReading()
 
@@ -942,6 +989,9 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
     private func stopFramePumpLocked() {
         stopTimerOnlyLocked()
         lastLivePixelBuffer = nil
+        estimatedInputFPS = 0
+        lastImmediateSentNanos = 0
+        receivedUniqueInputFrameCount = 0
         cachedStandbyBuffer = nil
         cachedStandbyKey = ""
         scalePool = nil
@@ -1037,9 +1087,10 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
     private func pumpFrameLocked() {
         let nowMonotonicNanos = DispatchTime.now().uptimeNanoseconds
 
-        // Direct-forward fast path: when sink frames are actively streaming (<250ms old),
-        // `deliverBufferImmediatelyLocked` already forwarded them with zero timer lag — skip duplicate send!
-        if lastSinkFrameTimeNanos > 0 && (nowMonotonicNanos &- lastSinkFrameTimeNanos) < 250_000_000 {
+        // Direct-forward fast path: skip timer send ONLY when direct immediate forwarding is actively
+        // handling cadence; for uneven clocked ratios (e.g. 60->50), let the timer deliver evenly!
+        let useClocked = Self.shouldUseClockedPacing(estimatedInputFPS: estimatedInputFPS, requestedFPS: max(1, activeFPS))
+        if !useClocked && lastSinkFrameTimeNanos > 0 && (nowMonotonicNanos &- lastSinkFrameTimeNanos) < 250_000_000 {
             return
         }
 

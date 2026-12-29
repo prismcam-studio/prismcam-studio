@@ -19,6 +19,27 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
     private var _frameSequence: UInt64 = 0
     private var _hardwareSettings: CameraHardwareSettings
     private var _onNewFrame: (() -> Void)?
+    private var _onTargetLost: ((SourceTargetLossInfo) -> Void)?
+    private var _isTargetMissing: Bool = false
+
+    public var onTargetLost: ((SourceTargetLossInfo) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onTargetLost
+        }
+        set {
+            stateLock.lock()
+            _onTargetLost = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public var isTargetMissing: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isTargetMissing
+    }
 
     public var onNewFrame: (() -> Void)? {
         get {
@@ -501,7 +522,35 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
 
         let currentConfig = config
         guard let device = resolveCameraDevice(preferredUniqueID: currentConfig.deviceUniqueID) else {
-            setState(running: false, status: "No camera device found")
+            let hadExplicitTarget = !(currentConfig.deviceUniqueID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let available = Self.discoverCameras()
+            let candidates = available.map { cam in
+                SourceReplacementCandidate(
+                    id: "cam-\(cam.uniqueID)",
+                    label: cam.name,
+                    subtitle: cam.isExternal ? "External Camera" : (cam.isVirtual ? "Virtual Camera" : "Built-in Camera"),
+                    cameraUniqueID: cam.uniqueID
+                )
+            }
+            let callback: ((SourceTargetLossInfo) -> Void)?
+            stateLock.lock()
+            _isRunning = false
+            _isTargetMissing = hadExplicitTarget
+            _latestPixelBuffer = nil
+            _latestImage = nil
+            _latestImageSequence = 0
+            _statusText = hadExplicitTarget ? "Camera disconnected (\(currentConfig.name)) — off air" : "No camera device found"
+            callback = hadExplicitTarget ? _onTargetLost : nil
+            stateLock.unlock()
+            if let callback {
+                callback(SourceTargetLossInfo(
+                    sourceID: sourceID,
+                    sourceName: currentConfig.name,
+                    kind: .webcam,
+                    missingTargetLabel: currentConfig.name,
+                    candidates: candidates
+                ))
+            }
             return
         }
 
@@ -619,24 +668,33 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         stateLock.unlock()
     }
 
+    /// Pure, unit-testable camera resolver (FIX-01):
+    /// - When `preferredUniqueID` is explicitly configured, matches ONLY that exact device (returns `nil` if unplugged).
+    /// - Only chooses a default camera on first-run setup (`preferredUniqueID == nil` or empty).
+    public static func selectCamera(
+        from cameras: [DiscoveredCameraDevice],
+        preferredUniqueID: String?,
+        systemDefaultID: String? = nil
+    ) -> DiscoveredCameraDevice? {
+        if let preferred = preferredUniqueID?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            return cameras.first(where: { $0.uniqueID == preferred })
+        }
+        let sorted = sortDiscoveredCameras(cameras, systemDefaultID: systemDefaultID)
+        return sorted.first(where: { !$0.isVirtual }) ?? sorted.first
+    }
+
     private func resolveCameraDevice(preferredUniqueID: String?) -> AVCaptureDevice? {
-        if let preferredUniqueID, !preferredUniqueID.isEmpty {
-            if let exact = AVCaptureDevice(uniqueID: preferredUniqueID) {
-                return exact
-            }
+        if let preferred = preferredUniqueID?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            // Explicit device configured: never silently substitute an unrelated camera if unplugged.
+            return AVCaptureDevice(uniqueID: preferred)
         }
         let discovered = Self.discoverCameras()
-        if let firstPhysicalID = discovered.first(where: { !$0.isVirtual })?.uniqueID,
-           let physical = AVCaptureDevice(uniqueID: firstPhysicalID) {
-            return physical
+        let defaultID = AVCaptureDevice.default(for: .video)?.uniqueID
+        if let chosen = Self.selectCamera(from: discovered, preferredUniqueID: nil, systemDefaultID: defaultID),
+           let dev = AVCaptureDevice(uniqueID: chosen.uniqueID) {
+            return dev
         }
-        if let defaultDevice = AVCaptureDevice.default(for: .video) {
-            return defaultDevice
-        }
-        if let firstID = discovered.first?.uniqueID {
-            return AVCaptureDevice(uniqueID: firstID)
-        }
-        return nil
+        return AVCaptureDevice.default(for: .video)
     }
 
     /// Eliminates `VTPixelTransferSession` conversion inside `CMIOBaseUnits`:
@@ -849,7 +907,30 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         ) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
-                self.teardownSessionOnSessionQueue(status: "Camera disconnected")
+                let disconnectedName = device.localizedName
+                self.teardownSessionOnSessionQueue(status: "Camera disconnected — \(disconnectedName)")
+                let (cfg, callback) = self.stateLock.withLock { () -> (VideoSourceConfig, ((SourceTargetLossInfo) -> Void)?) in
+                    self._isTargetMissing = true
+                    return (self._config, self._onTargetLost)
+                }
+                if let callback {
+                    let remaining = Self.discoverCameras().filter { !$0.isVirtual }
+                    let candidates = remaining.map { cam in
+                        SourceReplacementCandidate(
+                            id: "cam-\(cam.uniqueID)",
+                            label: cam.name,
+                            subtitle: cam.isExternal ? "External Camera" : "Built-in Camera",
+                            cameraUniqueID: cam.uniqueID
+                        )
+                    }
+                    callback(SourceTargetLossInfo(
+                        sourceID: self.sourceID,
+                        sourceName: cfg.name,
+                        kind: .webcam,
+                        missingTargetLabel: disconnectedName,
+                        candidates: candidates
+                    ))
+                }
             }
         }
 

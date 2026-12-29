@@ -4,7 +4,7 @@ import SwiftUI
 import CoreImage
 import CoreVideo
 import CoreMedia
-import AVFoundation
+@preconcurrency import AVFoundation
 import Combine
 import os
 @preconcurrency import PrismCamCore
@@ -102,10 +102,31 @@ public final class StudioEngine: ObservableObject {
             }
             projectRevision &+= 1
             syncRenderSnapshot()
+            if oldValue.activePresetID != project.activePresetID ||
+               oldValue.previewPresetID != project.previewPresetID ||
+               oldValue.studioModeEnabled != project.studioModeEnabled ||
+               oldValue.interfaceMode != project.interfaceMode ||
+               oldValue.virtualCameraEnabled != project.virtualCameraEnabled ||
+               oldValue.virtualAudioRoutingEnabled != project.virtualAudioRoutingEnabled ||
+               oldValue.virtualAudioOutputUID != project.virtualAudioOutputUID ||
+               oldValue.audioChannels != project.audioChannels ||
+               oldValue.lanBroadcastEnabled != project.lanBroadcastEnabled ||
+               oldValue.ndiOutputEnabled != project.ndiOutputEnabled ||
+               oldValue.motionDetection != project.motionDetection ||
+               oldValue.sources != project.sources ||
+               oldValue.presets != project.presets ||
+               oldValue.globalLayers != project.globalLayers {
+                reconcileDemandState()
+            }
         }
     }
     @Published public var selectedTab: InspectorTab = .sources {
-        didSet { syncRenderSnapshot() }
+        didSet {
+            syncRenderSnapshot()
+            if oldValue == .audio || selectedTab == .audio {
+                reconcileDemandState()
+            }
+        }
     }
     @Published public var selectedLayerID: UUID?
     @Published public var selectedSourceID: UUID?
@@ -165,13 +186,37 @@ public final class StudioEngine: ObservableObject {
     @Published public var isStreaming: Bool = false
     @Published public var isRecording: Bool = false
     @Published public var isRecordingPaused: Bool = false
+    @Published public var isFinalizingRecording: Bool = false
+    @Published public var lastCompletedRecording: RecordedTakeSummary?
+    @Published public var recentRecordings: [RecordedTakeSummary] = []
+    @Published public var isPrivacyHoldActive: Bool = false {
+        didSet {
+            syncRenderSnapshot()
+            reconcileDemandState()
+        }
+    }
+    @Published public var lostSourceAlerts: [SourceTargetLossInfo] = []
+    @Published public var isRunningSetupCheck: Bool = false
+    @Published public var lastSetupCheckResult: SetupCheckResult?
     @Published public var motionEvents: [MotionEvent] = []
     @Published public var lastNotification: String?
     @Published public var isCleanFeedWindowOpen: Bool = false {
-        didSet { syncRenderSnapshot() }
+        didSet {
+            syncRenderSnapshot()
+            reconcileDemandState()
+        }
     }
     @Published public var virtualCamStatusMessage: String = ""
     @Published public var hasCameraExtensionUpdateAvailable: Bool = false
+    private var preHoldMasterMuted: Bool = false
+    private var setupCheckOverlayFrameCounter: Int = 0
+    private var hoveredPresetID: UUID? {
+        didSet {
+            if hoveredPresetID != oldValue {
+                reconcileDemandState()
+            }
+        }
+    }
 
     // Live Local MCP server & connected AI client session status
     @Published public var isMCPServerRunning: Bool = false
@@ -210,6 +255,7 @@ public final class StudioEngine: ObservableObject {
     private var deferredNetworkSourceIDs: Set<UUID> = []
 
     // MARK: - Subsystems
+    public nonisolated let demandController = StudioDemandController(gracePeriodSeconds: 10.0)
     public nonisolated let sourceManager = SourceManager()
     public nonisolated let compositor = StudioCompositor()
     public nonisolated let audioMixer = AudioMixerEngine()
@@ -221,10 +267,57 @@ public final class StudioEngine: ObservableObject {
     public nonisolated let virtualCamera = VirtualCameraController()
     public nonisolated let mcpServer = LocalMCPServer()
     public let hotkeyManager = HotkeyManager()
+    private var demandReconcileTimer: Timer?
+    private var isEngineStarted: Bool = false
+    private var didRequestLazyMicPermission: Bool = false
 
-    // AI Studio Director live state & 1-click Undo snapshot
+    // 10-second live end-to-end Setup Check result (NEW-01)
+    public struct SetupCheckResult: Equatable, Sendable {
+        public var passed: Bool
+        public var firstFrameLatencyMs: Double?
+        public var uniqueFrameCount: Int
+        public var isFrozen: Bool
+        public var negotiatedWidth: Int
+        public var negotiatedHeight: Int
+        public var microphoneName: String
+        public var microphonePermissionGranted: Bool
+        public var screenPermissionGranted: Bool
+        public var virtualCameraStatus: VirtualCameraViewerStatus
+        public var summary: String
+        public var guidance: [String]
+
+        public init(
+            passed: Bool,
+            firstFrameLatencyMs: Double? = nil,
+            uniqueFrameCount: Int = 0,
+            isFrozen: Bool = false,
+            negotiatedWidth: Int = 0,
+            negotiatedHeight: Int = 0,
+            microphoneName: String = "System Default",
+            microphonePermissionGranted: Bool = false,
+            screenPermissionGranted: Bool = false,
+            virtualCameraStatus: VirtualCameraViewerStatus = .off,
+            summary: String,
+            guidance: [String] = []
+        ) {
+            self.passed = passed
+            self.firstFrameLatencyMs = firstFrameLatencyMs
+            self.uniqueFrameCount = uniqueFrameCount
+            self.isFrozen = isFrozen
+            self.negotiatedWidth = negotiatedWidth
+            self.negotiatedHeight = negotiatedHeight
+            self.microphoneName = microphoneName
+            self.microphonePermissionGranted = microphonePermissionGranted
+            self.screenPermissionGranted = screenPermissionGranted
+            self.virtualCameraStatus = virtualCameraStatus
+            self.summary = summary
+            self.guidance = guidance
+        }
+    }
+
+    // AI Studio Director live state & stable per-layer 1-click Undo stack (FIX-08)
     public struct AILookUndoSnapshot {
-        public let presetIndex: Int
+        public let presetID: UUID
         public let layerID: UUID
         public let sourceID: UUID
         public let color: ColorAdjustment
@@ -235,8 +328,9 @@ public final class StudioEngine: ObservableObject {
     @Published public var lastAIRecipe: AIStudioLookRecipe?
     @Published public var canRevertAILook: Bool = false
     @Published public var isComparingOriginalLook: Bool = false
-    private var aiUndoSnapshot: AILookUndoSnapshot?
-    private var aiAppliedLookBackup: (color: ColorAdjustment, face: FaceTrackingConfig, virtualBG: VirtualBackgroundConfig)?
+    private var aiUndoStacksByLayer: [UUID: [AILookUndoSnapshot]] = [:]
+    private var aiLastEditedLayerID: UUID?
+    private var aiAppliedLookBackup: (presetID: UUID, layerID: UUID, color: ColorAdjustment, face: FaceTrackingConfig, virtualBG: VirtualBackgroundConfig)?
 
     // MARK: - Off-Main-Thread Render Loop Internals
     private struct RenderSnapshot {
@@ -249,6 +343,10 @@ public final class StudioEngine: ObservableObject {
         var transitionStartTime: CFTimeInterval
         var systemAudioChannelID: UUID?
         var mediaAudioChannelID: UUID?
+        var activeAudioSourceIDs: Set<UUID>
+        var isPrivacyHoldActive: Bool
+        var isRunningSetupCheck: Bool
+        var setupCheckFrameIndex: Int
         var clockUserRevision: UInt64
         var projectRevision: UInt64
         var thumbnailVisualRevision: UInt64
@@ -281,6 +379,12 @@ public final class StudioEngine: ObservableObject {
     private nonisolated(unsafe) var lastFrameTick: CFTimeInterval = CACurrentMediaTime()
     private nonisolated(unsafe) var fpsAccumulator: Double = 0
     private nonisolated(unsafe) var fpsFrameCount: Int = 0
+    private nonisolated let completedFrameLock = NSLock()
+    private nonisolated(unsafe) var completedFrameCountSinceTelemetry: Int = 0
+    private nonisolated(unsafe) var skippedBusyFrameCount: UInt64 = 0
+    private nonisolated(unsafe) var fallbackTier2FrameCount: UInt64 = 0
+    private nonisolated(unsafe) var cachedPrivacyHoldPB: CVPixelBuffer?
+    private nonisolated(unsafe) var cachedPrivacyHoldSize: CGSize = .zero
     private nonisolated(unsafe) var frameCounter: UInt64 = 0
     private nonisolated(unsafe) var lastThumbnailUpdate: CFTimeInterval = 0
     private nonisolated(unsafe) var lastThumbnailVisualRevision: UInt64 = .max
@@ -290,13 +394,14 @@ public final class StudioEngine: ObservableObject {
     private nonisolated(unsafe) var lastAudioMeterUpdate: CFTimeInterval = 0
     private nonisolated(unsafe) var lastTransitionUIUpdate: CFTimeInterval = 0
     private nonisolated(unsafe) var lastClockSyncTime: CFTimeInterval = 0
-    private nonisolated(unsafe) var lastTimerTick: CFTimeInterval = CACurrentMediaTime()
     private nonisolated(unsafe) var localClockRevision: UInt64 = 0
-    private nonisolated(unsafe) var localCountdownRemaining: Double = 0
-    private nonisolated(unsafe) var localStopwatchElapsed: Double = 0
+    private nonisolated(unsafe) var localClockBaseCountdown: Double = 0
+    private nonisolated(unsafe) var localClockBaseStopwatch: Double = 0
+    private nonisolated(unsafe) var localClockAnchorTime: CFTimeInterval = CACurrentMediaTime()
     private nonisolated(unsafe) var localTimerRunning: Bool = false
     private nonisolated(unsafe) var wasAnyWindowVisible: Bool = true
     private nonisolated(unsafe) var lastMemoryTrimTime: CFTimeInterval = CACurrentMediaTime()
+    private var lastSyncedActiveAudioSourceIDs: Set<UUID> = []
 
     private var cleanFeedWindowController: NSWindowController?
     private var deviceObservers: [NSObjectProtocol] = []
@@ -369,6 +474,10 @@ public final class StudioEngine: ObservableObject {
             transitionStartTime: transitionStartTime,
             systemAudioChannelID: project.audioChannels.first(where: { $0.kind == .systemAudio })?.id,
             mediaAudioChannelID: project.audioChannels.first(where: { $0.kind == .mediaAudio })?.id,
+            activeAudioSourceIDs: lastSyncedActiveAudioSourceIDs,
+            isPrivacyHoldActive: isPrivacyHoldActive,
+            isRunningSetupCheck: isRunningSetupCheck,
+            setupCheckFrameIndex: setupCheckOverlayFrameCounter,
             clockUserRevision: clockUserRevision,
             projectRevision: projectRevision,
             thumbnailVisualRevision: thumbnailVisualRevision,
@@ -387,12 +496,96 @@ public final class StudioEngine: ObservableObject {
         guard isMainWindowVisible != visible else { return }
         isMainWindowVisible = visible
         syncRenderSnapshot()
+        reconcileDemandState()
         if visible {
             let fps = max(15, project.frameRate.rawValue)
             renderQueue.async { [weak self] in
                 self?.configureRenderTimerOnRenderQueue(standby: false, fps: fps)
                 self?.renderTickOnRenderQueue(isTimerTick: false)
             }
+        }
+    }
+
+    /// Hints the demand controller to pre-warm a scene when hovering or preparing to switch (`OPT-01`).
+    public func setHoveredPresetForPreload(_ presetID: UUID?) {
+        hoveredPresetID = presetID
+    }
+
+    /// Computes the current unified demand-driven resource plan (`OPT-01` through `OPT-04`).
+    public func currentDemandPlan(now: TimeInterval = CACurrentMediaTime()) -> StudioDemandPlan {
+        let extStatus = virtualCamera.externalViewerStatus
+        let dims = virtualCamera.activeConsumerDimensions
+        let input = StudioDemandInput(
+            project: project,
+            isMainWindowVisible: isMainWindowVisible,
+            isCleanFeedWindowOpen: isCleanFeedWindowOpen,
+            isTransitionActive: transitionState.isActive,
+            transitionFromPresetID: transitionState.fromPresetID,
+            isRecording: recorder.isRecording,
+            isStreaming: rtmpStreamer.isStreaming,
+            isNDISending: ndiBroadcaster.isSending,
+            isLANClientActive: lanBroadcaster.wantsFrameNow,
+            isVirtualCamSinkConnected: virtualCamera.isSinkConnected,
+            virtualCamActiveViewerCount: extStatus.count + (isRunningSetupCheck ? 1 : 0),
+            virtualCamViewerStatusKnown: extStatus.isKnown,
+            virtualCamNegotiatedWidth: dims?.width,
+            virtualCamNegotiatedHeight: dims?.height,
+            virtualCamNegotiatedFPS: virtualCamera.activeConsumerFPS,
+            virtualCamSourceIsBGRAOnly: true,
+            isPrivacyHoldActive: isPrivacyHoldActive,
+            isAudioTabVisible: (project.interfaceMode == .pro && selectedTab == .audio) || isRunningSetupCheck || audioMixer.isSoundboardPlaying,
+            hoveredOrNextPresetID: hoveredPresetID
+        )
+        return demandController.evaluate(input: input, now: now)
+    }
+
+    /// Reconciles active sources, audio engine, LAN discovery, and capture FPS against live demand (`OPT-01`–`OPT-04`).
+    public func reconcileDemandState() {
+        let plan = currentDemandPlan()
+        if lastSyncedActiveAudioSourceIDs != plan.activeAudioSourceIDs {
+            lastSyncedActiveAudioSourceIDs = plan.activeAudioSourceIDs
+            syncRenderSnapshot()
+        }
+        guard isEngineStarted else { return }
+
+        let persistedPaused = Set(
+            project.sources
+                .filter { $0.requiresConnectionConfirmation && StudioProject.isNetworkActiveSourceKind($0.kind) }
+                .map(\.id)
+        )
+        let deferred = deferredNetworkSourceIDs.union(persistedPaused)
+        sourceManager.syncSources(
+            project.sources,
+            activeIDs: plan.runningSourceIDs,
+            deferredStartIDs: deferred
+        )
+        sourceManager.setTargetCaptureFPS(plan.effectiveFPS)
+
+        // Lazy AudioMixerEngine lifecycle (OPT-01): 0 audio wakeups when idle/video-only
+        if plan.needsAudioEngine {
+            if !didRequestLazyMicPermission && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                didRequestLazyMicPermission = true
+                Task { [weak self] in
+                    let granted = await AudioMixerEngine.requestMicrophonePermission()
+                    if granted {
+                        await MainActor.run {
+                            self?.reconcileDemandState()
+                        }
+                    }
+                }
+            }
+            if !audioMixer.isRunning {
+                audioMixer.start()
+            }
+        } else if audioMixer.isRunning {
+            audioMixer.stop()
+        }
+
+        // Lazy LAN Bonjour discovery (OPT-01): only browse when LAN broadcast or LAN source is configured
+        if plan.needsLANDiscovery {
+            lanDiscovery.start()
+        } else {
+            lanDiscovery.stop()
         }
     }
 
@@ -408,8 +601,10 @@ public final class StudioEngine: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.telemetry.virtualCameraState = state
+                self.telemetry.virtualCameraViewerStatus = self.virtualCamera.currentViewerStatus
                 self.virtualCamStatusMessage = message
                 self.hasCameraExtensionUpdateAvailable = self.virtualCamera.hasExtensionUpdateAvailable
+                self.reconcileDemandState()
             }
         }
 
@@ -419,19 +614,34 @@ public final class StudioEngine: ObservableObject {
             }
         }
 
-        sourceManager.onSystemAudioSampleBuffer = { [weak self] sampleBuffer in
+        // Strict active-source audio gating (OPT-01 & NEW-03): inactive scenes, warm-grace sources,
+        // and Privacy Hold NEVER leak audio into AudioMixerEngine!
+        sourceManager.onSystemAudioFromSource = { [weak self] sourceID, sampleBuffer in
             guard let self else { return }
             let snap = self.readRenderSnapshot()
+            guard !snap.isPrivacyHoldActive, snap.activeAudioSourceIDs.contains(sourceID) else { return }
             if let sysChannelID = snap.systemAudioChannelID {
                 self.audioMixer.ingestExternalAudio(channelID: sysChannelID, sampleBuffer: sampleBuffer)
             }
         }
 
-        sourceManager.onMediaAudioSampleBuffer = { [weak self] sampleBuffer in
+        sourceManager.onMediaAudioFromSource = { [weak self] sourceID, sampleBuffer in
             guard let self else { return }
             let snap = self.readRenderSnapshot()
+            guard !snap.isPrivacyHoldActive, snap.activeAudioSourceIDs.contains(sourceID) else { return }
             if let mediaChannelID = snap.mediaAudioChannelID {
                 self.audioMixer.ingestExternalAudio(channelID: mediaChannelID, sampleBuffer: sampleBuffer)
+            }
+        }
+
+        // Privacy-safe lost-source alerts (FIX-01): never silently fall back to another window/display/camera!
+        sourceManager.onTargetLost = { [weak self] info in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lostSourceAlerts.removeAll { $0.sourceID == info.sourceID }
+                self.lostSourceAlerts.append(info)
+                self.notify("\(info.sourceName): \(info.missingTargetLabel) unavailable — choose replacement.")
+                self.markThumbnailVisualChanged()
             }
         }
 
@@ -489,26 +699,36 @@ public final class StudioEngine: ObservableObject {
     // MARK: - Lifecycle
 
     public func startEngine() {
+        isEngineStarted = true
         compositor.configurePixelBufferPool(for: project.resolution)
         sourceManager.setPreferredCapture(resolution: project.resolution, fps: project.frameRate.rawValue)
         virtualCamera.isEnabled = project.virtualCameraEnabled
         hasCameraExtensionUpdateAvailable = virtualCamera.hasExtensionUpdateAvailable
-        syncAllSources()
         syncAudioChannels()
         audioMixer.configureVirtualAudioOutput(
             uid: project.virtualAudioOutputUID,
             enabled: project.virtualAudioRoutingEnabled
         )
-        Task { [weak self] in
-            let granted = await AudioMixerEngine.requestMicrophonePermission()
-            if granted {
-                await MainActor.run {
-                    self?.audioMixer.start()
+        reconcileDemandState()
+
+        if currentDemandPlan().needsAudioEngine {
+            Task { [weak self] in
+                let granted = await AudioMixerEngine.requestMicrophonePermission()
+                if granted {
+                    await MainActor.run {
+                        self?.reconcileDemandState()
+                    }
                 }
             }
         }
-        audioMixer.start()
-        lanDiscovery.start()
+
+        // Periodic lightweight timer (every 2.5s) to expire 10s warm-grace sources and sync demand changes
+        demandReconcileTimer?.invalidate()
+        demandReconcileTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconcileDemandState()
+            }
+        }
 
         if project.lanBroadcastEnabled {
             let persistedToken = KeychainSecretStore.loadOrCreateLANBroadcastToken()
@@ -529,6 +749,7 @@ public final class StudioEngine: ObservableObject {
 
         Task {
             await refreshDevicesAndScreens()
+            await refreshRecentRecordings()
         }
 
         // Automatically re-check Camera & Screen Recording permissions when returning from System Settings
@@ -594,7 +815,13 @@ public final class StudioEngine: ObservableObject {
         }
     }
 
-    public func shutdown() {
+    /// Asynchronous shutdown path invoked from `applicationShouldTerminate(_:)` so active recordings
+    /// finalize cleanly on disk before the process exits (`FIX-03`).
+    public func shutdownAsync() async {
+        isEngineStarted = false
+        demandReconcileTimer?.invalidate()
+        demandReconcileTimer = nil
+
         for obs in deviceObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -603,6 +830,52 @@ public final class StudioEngine: ObservableObject {
             isShuttingDown = true
             renderTimer?.cancel()
             renderTimer = nil
+        }
+
+        if recorder.isRecording || recorder.isFinalizing {
+            isFinalizingRecording = true
+            if let summary = await recorder.stopRecordingAndValidate() {
+                lastCompletedRecording = summary
+            }
+            isRecording = false
+            isRecordingPaused = false
+            isFinalizingRecording = false
+        }
+
+        hotkeyManager.stop()
+        rtmpStreamer.stopStreaming()
+        lanBroadcaster.stop()
+        mcpServer.stop()
+        ndiBroadcaster.stop()
+        lanDiscovery.stop()
+        audioMixer.stop()
+        sourceManager.stopAll()
+        saveProjectQuietly()
+    }
+
+    public func shutdown() {
+        isEngineStarted = false
+        demandReconcileTimer?.invalidate()
+        demandReconcileTimer = nil
+        for obs in deviceObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        deviceObservers.removeAll()
+        renderQueue.sync {
+            isShuttingDown = true
+            renderTimer?.cancel()
+            renderTimer = nil
+        }
+        // Last-resort synchronous finalization if called outside `shutdownAsync()` (FIX-03)
+        if recorder.isRecording {
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached { [recorder = self.recorder] in
+                _ = await recorder.stopRecording()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 4.0)
+            isRecording = false
+            isRecordingPaused = false
         }
         hotkeyManager.stop()
         rtmpStreamer.stopStreaming()
@@ -731,13 +1004,54 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func syncAllSources() {
+        if isEngineStarted {
+            reconcileDemandState()
+            return
+        }
         let persistedPaused = Set(
             project.sources
                 .filter { $0.requiresConnectionConfirmation && StudioProject.isNetworkActiveSourceKind($0.kind) }
                 .map(\.id)
         )
         let deferred = deferredNetworkSourceIDs.union(persistedPaused)
-        sourceManager.syncSources(project.sources, deferredStartIDs: deferred)
+        let plan = currentDemandPlan()
+        sourceManager.syncSources(project.sources, activeIDs: plan.runningSourceIDs, deferredStartIDs: deferred)
+    }
+
+    /// Explicitly confirms a user-selected replacement for a closed window, disconnected display,
+    /// or unplugged camera (`FIX-01`). Never called automatically.
+    public func confirmSourceReplacement(sourceID: UUID, candidate: SourceReplacementCandidate) {
+        guard let idx = project.sources.firstIndex(where: { $0.id == sourceID }) else { return }
+        switch project.sources[idx].kind {
+        case .appWindow:
+            if let wid = candidate.windowID {
+                project.sources[idx].windowID = wid
+                project.sources[idx].windowTitle = candidate.windowTitle ?? candidate.label
+                project.sources[idx].windowOwnerBundleID = candidate.ownerBundleID
+                project.sources[idx].windowOwnerAppName = candidate.ownerAppName
+                project.sources[idx].name = candidate.label
+            }
+        case .screenDisplay, .screenRegion:
+            if let did = candidate.displayID {
+                project.sources[idx].displayID = did
+                project.sources[idx].name = candidate.label
+            }
+        case .webcam:
+            if let uid = candidate.cameraUniqueID {
+                project.sources[idx].deviceUniqueID = uid
+                project.sources[idx].name = candidate.label
+            }
+        default:
+            break
+        }
+        lostSourceAlerts.removeAll { $0.sourceID == sourceID }
+        syncAllSources()
+        sourceManager.startProvider(for: sourceID)
+        notify("Switched source to \(candidate.label).")
+    }
+
+    public func dismissLostSourceAlert(sourceID: UUID) {
+        lostSourceAlerts.removeAll { $0.sourceID == sourceID }
     }
 
     // MARK: - Computed Helpers
@@ -997,6 +1311,8 @@ public final class StudioEngine: ObservableObject {
         } else if kind == .appWindow {
             config.windowID = windows.first?.windowID
             config.windowTitle = windows.first?.title
+            config.windowOwnerBundleID = windows.first?.ownerBundleID
+            config.windowOwnerAppName = windows.first?.appName
             if windows.isEmpty {
                 userRequestedScreenPermission = true
                 Task { [weak self] in
@@ -1173,13 +1489,116 @@ public final class StudioEngine: ObservableObject {
 
     /// Adds a 1080p-auto-fitted presentation screen as the background layer (index 0)
     /// and places your webcam cleanly in the Presenter Bubble overlay (index 1).
-    public func shareScreenWithPresenterBubble() {
-        let screenSrc = addSource(kind: .screenDisplay, name: "Presentation Display", addLayerToCurrentPreset: false)
+    public func shareScreenWithPresenterBubble(displayID: UInt32? = nil, window: DiscoveredWindow? = nil) {
         guard let pIdx = editingPresetIndex else { return }
+        // Remove any prior screen/window layer in this scene so re-sharing cleanly replaces it
+        let priorScreenIDs = Set(project.sources.filter {
+            $0.kind == .screenDisplay || $0.kind == .appWindow || $0.kind == .screenRegion
+        }.map(\.id))
+        project.presets[pIdx].layers.removeAll { priorScreenIDs.contains($0.sourceID) }
+
+        let screenSrc: VideoSourceConfig
+        if let window {
+            var cfg = addSource(kind: .appWindow, name: window.title.isEmpty ? window.appName : window.title, addLayerToCurrentPreset: false)
+            cfg.windowID = window.windowID
+            cfg.windowTitle = window.title
+            cfg.windowOwnerBundleID = window.ownerBundleID
+            cfg.windowOwnerAppName = window.appName
+            updateSource(cfg)
+            screenSrc = cfg
+        } else {
+            var cfg = addSource(kind: .screenDisplay, name: "Presentation Display", addLayerToCurrentPreset: false)
+            if let displayID {
+                cfg.displayID = displayID
+                updateSource(cfg)
+            }
+            screenSrc = cfg
+        }
+
         let screenLayer = SceneLayer(name: screenSrc.name, sourceID: screenSrc.id, isVisible: true)
         project.presets[pIdx].layers.insert(screenLayer, at: 0)
         applyLayoutTemplate(.presenterBubble)
-        notify("Sharing screen (1080p Smart Fit) with Presenter Bubble.")
+        syncAllSources()
+        notify("Sharing \(screenSrc.name) with Presenter Bubble.")
+    }
+
+    /// Returns to the primary full-screen camera scene in 1 click (NEW-02 / FIX-10).
+    public func returnToCameraScene() {
+        if isPrivacyHoldActive {
+            togglePrivacyHold()
+        }
+        if let camOnlyPreset = project.presets.first(where: { preset in
+            let visible = preset.layers.filter(\.isVisible)
+            return visible.count == 1 && project.sources.first(where: { $0.id == visible[0].sourceID })?.kind == .webcam
+        }) {
+            selectPreset(camOnlyPreset.id, instantCut: true)
+            return
+        }
+        if let firstPreset = project.presets.first {
+            selectPreset(firstPreset.id, instantCut: true)
+        }
+    }
+
+    /// Instant Privacy Hold (`NEW-03`): switches all outputs to a clean `"Back Shortly"` card,
+    /// suspends camera/screen/media capture, hides private overlays, and mutes PrismCam audio buses.
+    /// Immediately overwrites cached program buffers so MCP/user snapshots can never leak a pre-hold frame.
+    public func togglePrivacyHold() {
+        if !isPrivacyHoldActive {
+            preHoldMasterMuted = isMasterMuted
+            isPrivacyHoldActive = true
+            isMasterMuted = true
+            audioMixer.setMasterMuted(true)
+            let holdSize = project.resolution.size
+            let fps = max(15, project.frameRate.rawValue)
+            renderQueue.async { [weak self] in
+                guard let self else { return }
+                let hostPTS = CMClockGetTime(CMClockGetHostTimeClock())
+                if let holdPB = self.makePrivacyHoldPixelBufferOnRenderQueue(size: holdSize) {
+                    self.snapshotLock.lock()
+                    self.lastProgramPixelBuffer = holdPB
+                    self.snapshotLock.unlock()
+                    self.videoSurfaceBus.enqueue(pixelBuffer: holdPB, channel: .program, presentationTime: hostPTS)
+                    if self.virtualCamera.shouldPublishFrames {
+                        self.virtualCamera.publishFrame(holdPB, fps: fps)
+                    }
+                } else {
+                    self.snapshotLock.lock()
+                    self.lastProgramPixelBuffer = nil
+                    self.snapshotLock.unlock()
+                }
+            }
+            notify("Privacy Hold active — camera & PrismCam audio paused.")
+        } else {
+            isPrivacyHoldActive = false
+            isMasterMuted = preHoldMasterMuted
+            audioMixer.setMasterMuted(preHoldMasterMuted)
+            notify("Returned from Privacy Hold.")
+        }
+    }
+
+    /// Saves the active camera layer's current look as the remembered default for this physical camera (`NEW-04`).
+    public func saveDeviceLookPresetForActiveCamera() {
+        guard let target = resolveAITargetLayerLocation(),
+              let src = project.sources.first(where: { $0.id == target.layer.sourceID }),
+              let uid = src.deviceUniqueID, !uid.isEmpty else {
+            notify("Select a physical webcam first.")
+            return
+        }
+        project.deviceLookPresets[uid] = target.layer.color
+        saveProjectQuietly()
+        notify("Saved look preset for \(src.name).")
+    }
+
+    /// Applies a previously saved per-camera look preset when switching hardware cameras (`NEW-04`).
+    public func applySavedDeviceLookPresetIfAvailable(for sourceID: UUID) {
+        guard let src = project.sources.first(where: { $0.id == sourceID }),
+              let uid = src.deviceUniqueID,
+              let savedColor = project.deviceLookPresets[uid] else { return }
+        for pIdx in project.presets.indices {
+            for lIdx in project.presets[pIdx].layers.indices where project.presets[pIdx].layers[lIdx].sourceID == sourceID {
+                project.presets[pIdx].layers[lIdx].color = savedColor
+            }
+        }
     }
 
     public func isSourceFlippedHorizontal(_ sourceID: UUID) -> Bool {
@@ -1331,6 +1750,8 @@ public final class StudioEngine: ObservableObject {
     // MARK: - Audio, Recording, Streaming, Snapshots, Virtual Cam & LAN
 
     public func syncAudioChannels() {
+        audioMixer.setActiveMicrophoneDevice(uniqueID: project.activeMicrophoneDeviceUniqueID)
+        audioMixer.setVirtualAudioMixMinus(project.virtualAudioMixMinusEnabled)
         audioMixer.updateChannels(project.audioChannels)
         audioMixer.setMasterVolume(masterVolume)
         audioMixer.setMasterMuted(isMasterMuted)
@@ -1349,6 +1770,30 @@ public final class StudioEngine: ObservableObject {
         }
     }
 
+    public func setActiveMicrophone(uniqueID: String?) {
+        project.activeMicrophoneDeviceUniqueID = uniqueID
+        // Keep legacy per-strip microphone UID aligned for backward compatibility
+        for idx in project.audioChannels.indices where project.audioChannels[idx].kind == .microphone {
+            project.audioChannels[idx].deviceUniqueID = uniqueID
+        }
+        syncAudioChannels()
+    }
+
+    public func setVirtualAudioMixMinus(_ enabled: Bool) {
+        project.virtualAudioMixMinusEnabled = enabled
+        audioMixer.setVirtualAudioMixMinus(enabled)
+    }
+
+    public func restartRTMPDestination(_ destinationID: UUID) {
+        rtmpStreamer.restartDestination(destinationID)
+        notify("Reconnecting stream destination…")
+    }
+
+    public func refreshRecentRecordings() async {
+        let summaries = await VideoRecorder.scanRecentRecordings(in: project.recording.outputDirectory, maxCount: 8)
+        recentRecordings = summaries
+    }
+
     public func toggleMasterMute() {
         isMasterMuted.toggle()
         audioMixer.setMasterMuted(isMasterMuted)
@@ -1359,15 +1804,28 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func toggleRecording() {
+        if isFinalizingRecording {
+            notify("Finalizing previous recording…")
+            return
+        }
         if recorder.isRecording {
-            Task {
-                if let url = await recorder.stopRecording() {
-                    isRecording = false
-                    isRecordingPaused = false
-                    notify("Saved recording: \(url.lastPathComponent)")
-                } else {
-                    isRecording = false
-                    isRecordingPaused = false
+            isFinalizingRecording = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let summary = await self.recorder.stopRecordingAndValidate()
+                self.isRecording = false
+                self.isRecordingPaused = false
+                self.isFinalizingRecording = false
+                self.reconcileDemandState()
+                if let summary {
+                    self.lastCompletedRecording = summary
+                    await self.refreshRecentRecordings()
+                    if summary.isPlayable {
+                        let audioTag = summary.hasAudio ? "video + audio" : "video only"
+                        self.notify("Saved \(summary.url.lastPathComponent) (\(String(format: "%.1fs", summary.durationSeconds)), \(audioTag))")
+                    } else {
+                        self.notify("Recording saved with warning: \(summary.errorMessage ?? "could not verify")")
+                    }
                 }
             }
         } else {
@@ -1375,10 +1833,12 @@ public final class StudioEngine: ObservableObject {
                 let url = try recorder.startRecording(
                     config: project.recording,
                     resolution: project.resolution,
-                    fps: project.frameRate.rawValue
+                    fps: project.frameRate.rawValue,
+                    includeAudio: project.recording.includeAudio
                 )
                 isRecording = true
                 isRecordingPaused = false
+                reconcileDemandState()
                 notify("Recording started → \(url.lastPathComponent)")
             } catch {
                 notify("Recording failed: \(error.localizedDescription)")
@@ -1426,6 +1886,7 @@ public final class StudioEngine: ObservableObject {
             rtmpStreamer.stopStreaming()
             isStreaming = false
             streamStatuses = rtmpStreamer.statuses()
+            reconcileDemandState()
             notify("Live streaming stopped.")
         } else {
             let enabled = project.rtmpDestinations.filter { $0.enabled && !$0.fullRTMPURL.isEmpty }
@@ -1440,7 +1901,8 @@ public final class StudioEngine: ObservableObject {
                     fps: project.frameRate.rawValue
                 )
                 isStreaming = true
-                notify("Live streaming to \(enabled.count) destination(s).")
+                reconcileDemandState()
+                notify("Connecting to \(enabled.count) stream destination(s)…")
             } catch {
                 notify("Streaming failed: \(error.localizedDescription)")
             }
@@ -1595,24 +2057,36 @@ public final class StudioEngine: ObservableObject {
 
     // MARK: - AI Studio Director & Local MCP Integration
 
-    /// Resolves the primary camera/editable layer targeted by AI Studio Director & MCP tools.
-    private func resolveAITargetLayerLocation() -> (presetIndex: Int, layerIndex: Int, layer: SceneLayer)? {
+    /// Human-readable label of the exact layer & scene Auto-Tune will modify (`FIX-08`).
+    public var currentAITargetDescription: String {
+        guard let target = resolveAITargetLayerLocation() else {
+            return "No active camera layer"
+        }
+        let presetName = project.presets[target.presetIndex].name
+        let scope = project.studioModeEnabled ? "Preview" : "Program"
+        return "\(target.layer.name) · \(presetName) (\(scope))"
+    }
+
+    /// Resolves the primary camera/editable layer targeted by Auto-Tune & MCP tools, using stable IDs (`FIX-08`).
+    private func resolveAITargetLayerLocation() -> (presetID: UUID, presetIndex: Int, layerIndex: Int, layer: SceneLayer)? {
         guard let pIdx = editingPresetIndex ?? activePresetIndex,
               project.presets.indices.contains(pIdx) else {
             return nil
         }
+        let presetID = project.presets[pIdx].id
         let layers = project.presets[pIdx].layers
         if let selID = selectedLayerID,
            let lIdx = layers.firstIndex(where: { $0.id == selID }) {
-            return (pIdx, lIdx, layers[lIdx])
+            return (presetID, pIdx, lIdx, layers[lIdx])
         }
         if let camIdx = layers.firstIndex(where: { layer in
-            project.sources.first(where: { $0.id == layer.sourceID })?.kind == .webcam
+            let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind
+            return kind == .webcam || kind == .mobileCompanion
         }) {
-            return (pIdx, camIdx, layers[camIdx])
+            return (presetID, pIdx, camIdx, layers[camIdx])
         }
         guard !layers.isEmpty else { return nil }
-        return (pIdx, 0, layers[0])
+        return (presetID, pIdx, 0, layers[0])
     }
 
     public func currentAITargetColorAndHardware() -> (ColorAdjustment, CameraHardwareSettings?) {
@@ -1624,7 +2098,9 @@ public final class StudioEngine: ObservableObject {
     }
 
     /// Captures a clean, resized vision-ready JPEG of the current live program/camera frame.
+    /// Refuses capture while Privacy Hold is active so pre-hold camera/screen frames never leak (`NEW-03`).
     public func captureVisionSnapshotJPEG(maxWidth: Int = 768) -> Data? {
+        guard !isPrivacyHoldActive else { return nil }
         guard let pb = latestProgramPixelBufferSnapshot() else { return nil }
         guard let cg = compositor.createCGImage(from: pb) else { return nil }
         return AIStudioDirectorClient.encodeVisionJPEG(from: cg, maxWidth: maxWidth)
@@ -1637,11 +2113,19 @@ public final class StudioEngine: ObservableObject {
         return pb ?? videoSurfaceBus.latestPixelBuffer(for: .program)
     }
 
-    /// Runs instant, 100% offline Face-Aware Apple Silicon Auto-Tune on the live frame and applies it cleanly.
+    /// Runs instant, 100% offline Face-Aware Apple Silicon Auto-Tune on the **target layer's actual source frame**
+    /// (so Studio Mode Preview tunes the preview feed, never the on-air program feed) (`FIX-08`).
     @discardableResult
     public func runOnDeviceFaceAwareAutoTune(goal: AIStudioGoal) -> AIStudioLookRecipe? {
-        guard let pb = latestProgramPixelBufferSnapshot(),
-              let target = resolveAITargetLayerLocation() else {
+        guard let target = resolveAITargetLayerLocation() else {
+            notify("No camera layer available to auto-tune.")
+            return nil
+        }
+        let targetPB: CVPixelBuffer? =
+            sourceManager.pixelBuffer(for: target.layer.sourceID) ??
+            (project.studioModeEnabled ? videoSurfaceBus.latestPixelBuffer(for: .preview) : nil) ??
+            latestProgramPixelBufferSnapshot()
+        guard let pb = targetPB else {
             notify("No live camera frame available yet to analyze.")
             return nil
         }
@@ -1650,28 +2134,31 @@ public final class StudioEngine: ObservableObject {
             currentColor: target.layer.color,
             goal: goal
         )
-        applyAILookRecipe(recipe, sourceLabel: "On-Device Auto-Tune")
+        applyAILookRecipe(recipe, sourceLabel: "Auto-Tune")
         return recipe
     }
 
-    /// Safely applies a clamped `AIStudioLookRecipe` (software Metal grading, subtle beauty/blur,
-    /// and optional UVC hardware focus/exposure/WB) while preserving a 1-click Undo snapshot.
-    public func applyAILookRecipe(_ recipe: AIStudioLookRecipe, sourceLabel: String = "AI Director") {
+    /// Safely applies a clamped `AIStudioLookRecipe` keyed by stable `(presetID, layerID, sourceID)`
+    /// with an independent per-layer Undo stack (`FIX-08`).
+    public func applyAILookRecipe(_ recipe: AIStudioLookRecipe, sourceLabel: String = "Auto-Tune") {
         guard let target = resolveAITargetLayerLocation() else { return }
         let safe = recipe.clamped()
 
-        if aiUndoSnapshot == nil {
-            let srcHW = project.sources.first(where: { $0.id == target.layer.sourceID })?.cameraHardware
-            aiUndoSnapshot = AILookUndoSnapshot(
-                presetIndex: target.presetIndex,
-                layerID: target.layer.id,
-                sourceID: target.layer.sourceID,
-                color: target.layer.color,
-                face: target.layer.faceTracking,
-                virtualBG: target.layer.virtualBackground,
-                hardware: srcHW
-            )
-        }
+        let srcHW = project.sources.first(where: { $0.id == target.layer.sourceID })?.cameraHardware
+        let snap = AILookUndoSnapshot(
+            presetID: target.presetID,
+            layerID: target.layer.id,
+            sourceID: target.layer.sourceID,
+            color: target.layer.color,
+            face: target.layer.faceTracking,
+            virtualBG: target.layer.virtualBackground,
+            hardware: srcHW
+        )
+        var stack = aiUndoStacksByLayer[target.layer.id] ?? []
+        stack.append(snap)
+        if stack.count > 10 { stack.removeFirst() }
+        aiUndoStacksByLayer[target.layer.id] = stack
+        aiLastEditedLayerID = target.layer.id
         isComparingOriginalLook = false
 
         var updatedLayer = project.presets[target.presetIndex].layers[target.layerIndex]
@@ -1714,42 +2201,56 @@ public final class StudioEngine: ObservableObject {
             }
         }
 
-        aiAppliedLookBackup = (updatedLayer.color, updatedLayer.faceTracking, updatedLayer.virtualBackground)
+        aiAppliedLookBackup = (target.presetID, target.layer.id, updatedLayer.color, updatedLayer.faceTracking, updatedLayer.virtualBackground)
         lastAIRecipe = safe
         canRevertAILook = true
         notify("\(sourceLabel): \(safe.summary)")
     }
 
-    /// Toggles live Before / After comparison on the real video feed without losing the AI look.
+    private func activeUndoSnapshotForCompareOrRevert() -> AILookUndoSnapshot? {
+        if let target = resolveAITargetLayerLocation(),
+           let latest = aiUndoStacksByLayer[target.layer.id]?.last {
+            return latest
+        }
+        if let lastID = aiLastEditedLayerID,
+           let latest = aiUndoStacksByLayer[lastID]?.last {
+            return latest
+        }
+        return nil
+    }
+
+    /// Toggles live Before / After comparison on the real video feed without losing the tuned look (`FIX-08`).
     public func setCompareOriginalLook(_ showOriginal: Bool) {
-        guard let snap = aiUndoSnapshot,
-              project.presets.indices.contains(snap.presetIndex),
-              let lIdx = project.presets[snap.presetIndex].layers.firstIndex(where: { $0.id == snap.layerID }) else {
+        guard let snap = activeUndoSnapshotForCompareOrRevert(),
+              let pIdx = project.presets.firstIndex(where: { $0.id == snap.presetID }),
+              let lIdx = project.presets[pIdx].layers.firstIndex(where: { $0.id == snap.layerID }) else {
             return
         }
         if showOriginal && !isComparingOriginalLook {
-            let cur = project.presets[snap.presetIndex].layers[lIdx]
-            aiAppliedLookBackup = (cur.color, cur.faceTracking, cur.virtualBackground)
-            project.presets[snap.presetIndex].layers[lIdx].color = snap.color
-            project.presets[snap.presetIndex].layers[lIdx].faceTracking = snap.face
-            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = snap.virtualBG
+            let cur = project.presets[pIdx].layers[lIdx]
+            aiAppliedLookBackup = (snap.presetID, snap.layerID, cur.color, cur.faceTracking, cur.virtualBackground)
+            project.presets[pIdx].layers[lIdx].color = snap.color
+            project.presets[pIdx].layers[lIdx].faceTracking = snap.face
+            project.presets[pIdx].layers[lIdx].virtualBackground = snap.virtualBG
             isComparingOriginalLook = true
-        } else if !showOriginal && isComparingOriginalLook, let applied = aiAppliedLookBackup {
-            project.presets[snap.presetIndex].layers[lIdx].color = applied.color
-            project.presets[snap.presetIndex].layers[lIdx].faceTracking = applied.face
-            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = applied.virtualBG
+        } else if !showOriginal && isComparingOriginalLook,
+                  let applied = aiAppliedLookBackup,
+                  applied.layerID == snap.layerID {
+            project.presets[pIdx].layers[lIdx].color = applied.color
+            project.presets[pIdx].layers[lIdx].faceTracking = applied.face
+            project.presets[pIdx].layers[lIdx].virtualBackground = applied.virtualBG
             isComparingOriginalLook = false
         }
     }
 
-    /// Restores the exact pre-AI color, beauty, virtual background, and camera hardware settings.
+    /// Restores the exact pre-Auto-Tune settings for the targeted layer by stable UUID (`FIX-08`).
     public func revertAILookRecipe() {
-        guard let snap = aiUndoSnapshot else { return }
-        if project.presets.indices.contains(snap.presetIndex),
-           let lIdx = project.presets[snap.presetIndex].layers.firstIndex(where: { $0.id == snap.layerID }) {
-            project.presets[snap.presetIndex].layers[lIdx].color = snap.color
-            project.presets[snap.presetIndex].layers[lIdx].faceTracking = snap.face
-            project.presets[snap.presetIndex].layers[lIdx].virtualBackground = snap.virtualBG
+        guard let snap = activeUndoSnapshotForCompareOrRevert() else { return }
+        if let pIdx = project.presets.firstIndex(where: { $0.id == snap.presetID }),
+           let lIdx = project.presets[pIdx].layers.firstIndex(where: { $0.id == snap.layerID }) {
+            project.presets[pIdx].layers[lIdx].color = snap.color
+            project.presets[pIdx].layers[lIdx].faceTracking = snap.face
+            project.presets[pIdx].layers[lIdx].virtualBackground = snap.virtualBG
         }
         if let hw = snap.hardware,
            let sIdx = project.sources.firstIndex(where: { $0.id == snap.sourceID }) {
@@ -1758,11 +2259,267 @@ public final class StudioEngine: ObservableObject {
                 camProvider.applyHardwareSettings(hw)
             }
         }
-        aiUndoSnapshot = nil
+        if var stack = aiUndoStacksByLayer[snap.layerID], !stack.isEmpty {
+            stack.removeLast()
+            if stack.isEmpty {
+                aiUndoStacksByLayer.removeValue(forKey: snap.layerID)
+            } else {
+                aiUndoStacksByLayer[snap.layerID] = stack
+            }
+        }
         aiAppliedLookBackup = nil
         isComparingOriginalLook = false
-        canRevertAILook = false
-        notify("Restored original picture settings.")
+        canRevertAILook = !aiUndoStacksByLayer.isEmpty
+        notify("Restored previous picture settings.")
+    }
+
+    // MARK: - 10-Second Local "Check My Setup" Self-Test (NEW-01)
+
+    /// Verifies PrismCam's virtual camera end-to-end by opening an independent local `AVCaptureSession`
+    /// reading `"PrismCam Studio Camera"` while rendering moving numbered frames, plus checking mic & permissions.
+    public func runSetupCheck() async {
+        guard !isRunningSetupCheck else { return }
+
+        let micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        let activeMicName: String = {
+            if let uid = project.activeMicrophoneDeviceUniqueID,
+               let match = microphones.first(where: { $0.uniqueID == uid }) {
+                return match.name
+            }
+            return microphones.first?.name ?? "System Default"
+        }()
+
+        // Refuse to override an active call, recording, broadcast, or Privacy Hold with test frames (`NEW-01`).
+        if isPrivacyHoldActive {
+            lastSetupCheckResult = SetupCheckResult(
+                passed: false,
+                microphoneName: activeMicName,
+                microphonePermissionGranted: micGranted,
+                screenPermissionGranted: screenGranted,
+                virtualCameraStatus: virtualCamera.currentViewerStatus,
+                summary: "Turn off Privacy Hold before running Check Setup.",
+                guidance: ["Privacy Hold keeps your output locked to the Back Shortly card."]
+            )
+            return
+        }
+        if isRecording || isStreaming || virtualCamera.externalViewerStatus.count > 0 {
+            lastSetupCheckResult = SetupCheckResult(
+                passed: false,
+                microphoneName: activeMicName,
+                microphonePermissionGranted: micGranted,
+                screenPermissionGranted: screenGranted,
+                virtualCameraStatus: virtualCamera.currentViewerStatus,
+                summary: "Finish your active call, recording, or stream before running Check Setup.",
+                guidance: ["Check Setup temporarily sends numbered test frames to verify live virtual camera motion."]
+            )
+            return
+        }
+
+        isRunningSetupCheck = true
+        setupCheckOverlayFrameCounter = 0
+        syncRenderSnapshot()
+
+        let previousVCamEnabled = project.virtualCameraEnabled
+        if !previousVCamEnabled {
+            project.virtualCameraEnabled = true
+            virtualCamera.isEnabled = true
+        }
+        virtualCamera.internalTestViewerCount += 1
+        reconcileDemandState()
+
+        defer {
+            virtualCamera.internalTestViewerCount = max(0, virtualCamera.internalTestViewerCount - 1)
+            if !previousVCamEnabled {
+                project.virtualCameraEnabled = false
+                virtualCamera.isEnabled = false
+            }
+            isRunningSetupCheck = false
+            setupCheckOverlayFrameCounter = 0
+            syncRenderSnapshot()
+            reconcileDemandState()
+        }
+
+        // Locate PrismCam Studio Camera via AVCaptureDevice discovery
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.external, .builtInWideAngleCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        let vcamDevice = discovery.devices.first(where: {
+            $0.localizedName.localizedCaseInsensitiveContains("PrismCam") ||
+            $0.manufacturer.localizedCaseInsensitiveContains("PrismCam")
+        })
+
+        guard let vcamDevice else {
+            var tips: [String] = []
+            if virtualCamera.state != .active {
+                tips.append("Click Install Virtual Camera in the Virtual Camera menu and approve it in System Settings → Login Items & Extensions.")
+            } else {
+                tips.append("macOS has not exposed PrismCam Studio Camera to this process yet — quit and reopen PrismCam Studio if the camera extension was just installed or restarted.")
+            }
+            if !micGranted { tips.append("Grant Microphone access in System Settings → Privacy & Security.") }
+            lastSetupCheckResult = SetupCheckResult(
+                passed: false,
+                microphoneName: activeMicName,
+                microphonePermissionGranted: micGranted,
+                screenPermissionGranted: screenGranted,
+                virtualCameraStatus: virtualCamera.currentViewerStatus,
+                summary: "Virtual camera device not visible to macOS apps yet.",
+                guidance: tips
+            )
+            return
+        }
+
+        final class FrameProbeDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            let startTime = CACurrentMediaTime()
+            var firstFrameMs: Double?
+            var totalFrames: Int = 0
+            var uniqueHashes: Set<UInt64> = []
+            var width: Int = 0
+            var height: Int = 0
+
+            func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+                guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                let now = CACurrentMediaTime()
+                let w = CVPixelBufferGetWidth(pb)
+                let h = CVPixelBufferGetHeight(pb)
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                var hash: UInt64 = 1469598103934665603
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let bpr = CVPixelBufferGetBytesPerRow(pb)
+                    let ptr = base.assumingMemoryBound(to: UInt8.self)
+                    let stepY = max(1, h / 16)
+                    let stepX = max(1, w / 16)
+                    for y in stride(from: 0, to: h, by: stepY) {
+                        for x in stride(from: 0, to: w, by: stepX) {
+                            let off = y * bpr + x * 4
+                            if off + 2 < h * bpr {
+                                hash ^= UInt64(ptr[off]) | (UInt64(ptr[off + 1]) << 8) | (UInt64(ptr[off + 2]) << 16)
+                                hash &*= 1099511628211
+                            }
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+                lock.lock()
+                if firstFrameMs == nil {
+                    firstFrameMs = (now - startTime) * 1000.0
+                }
+                totalFrames += 1
+                uniqueHashes.insert(hash)
+                width = w
+                height = h
+                lock.unlock()
+            }
+
+            func snapshot() -> (firstMs: Double?, total: Int, unique: Int, w: Int, h: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (firstFrameMs, totalFrames, uniqueHashes.count, width, height)
+            }
+        }
+
+        let probe = FrameProbeDelegate()
+        let session = AVCaptureSession()
+        let output = AVCaptureVideoDataOutput()
+        let probeQueue = DispatchQueue(label: "com.prismcam.setupcheck.probe", qos: .userInitiated)
+        let sessionQueue = DispatchQueue(label: "com.prismcam.setupcheck.session", qos: .userInitiated)
+
+        // Configure and start AVCaptureSession off `@MainActor` so UI never stalls while CMIO connects (`NEW-01`).
+        let startError: Error? = await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                do {
+                    let input = try AVCaptureDeviceInput(device: vcamDevice)
+                    guard session.canAddInput(input) else {
+                        throw NSError(domain: "PrismCamSetupCheck", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot attach virtual camera input"])
+                    }
+                    session.addInput(input)
+                    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+                    output.setSampleBufferDelegate(probe, queue: probeQueue)
+                    guard session.canAddOutput(output) else {
+                        throw NSError(domain: "PrismCamSetupCheck", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot attach video probe output"])
+                    }
+                    session.addOutput(output)
+                    session.startRunning()
+                    continuation.resume(returning: nil)
+                } catch {
+                    continuation.resume(returning: error)
+                }
+            }
+        }
+        if let startError {
+            lastSetupCheckResult = SetupCheckResult(
+                passed: false,
+                microphoneName: activeMicName,
+                microphonePermissionGranted: micGranted,
+                screenPermissionGranted: screenGranted,
+                virtualCameraStatus: virtualCamera.currentViewerStatus,
+                summary: "Could not open PrismCam Studio Camera: \(startError.localizedDescription)",
+                guidance: ["Check Camera permission in System Settings → Privacy & Security."]
+            )
+            return
+        }
+
+        // Pump moving test counter for up to 5 seconds (stops early once >= 8 unique frames arrive!)
+        for step in 1...50 {
+            setupCheckOverlayFrameCounter = step
+            syncRenderSnapshot()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            let snap = probe.snapshot()
+            if snap.unique >= 8 && step >= 12 {
+                break
+            }
+        }
+
+        // Tear down probe delegate & AVCaptureSession cleanly off `@MainActor`.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionQueue.async {
+                output.setSampleBufferDelegate(nil, queue: nil)
+                if session.isRunning {
+                    session.stopRunning()
+                }
+                continuation.resume()
+            }
+        }
+
+        let finalSnap = probe.snapshot()
+        let isFrozen = finalSnap.total > 0 && finalSnap.unique <= 1
+        let passed = finalSnap.total >= 5 && !isFrozen && finalSnap.w > 0 && finalSnap.h > 0
+        var guidance: [String] = []
+        if finalSnap.total == 0 {
+            guidance.append("No frames reached PrismCam Studio Camera. Confirm Virtual Camera is active or relaunch PrismCam Studio.")
+        } else if isFrozen {
+            guidance.append("Frames arrived but stayed identical (frozen). Check your selected webcam or scene source.")
+        }
+        if !micGranted {
+            guidance.append("Microphone permission is not granted (only needed for recording, streaming, or virtual audio output).")
+        }
+        if !screenGranted {
+            guidance.append("Screen Recording permission is not granted yet (only needed when sharing your screen or window).")
+        }
+
+        let latencyStr = finalSnap.firstMs.map { String(format: "%.0f ms", $0) } ?? "—"
+        let summary = passed
+            ? "Verified live video (\(finalSnap.w)×\(finalSnap.h), first frame \(latencyStr), \(finalSnap.unique) unique frames). Mic: \(activeMicName)."
+            : (finalSnap.total == 0 ? "No video frames received from Virtual Camera." : "Virtual camera frame appeared frozen (\(finalSnap.total) identical frames).")
+
+        lastSetupCheckResult = SetupCheckResult(
+            passed: passed,
+            firstFrameLatencyMs: finalSnap.firstMs,
+            uniqueFrameCount: finalSnap.unique,
+            isFrozen: isFrozen,
+            negotiatedWidth: finalSnap.w,
+            negotiatedHeight: finalSnap.h,
+            microphoneName: activeMicName,
+            microphonePermissionGranted: micGranted,
+            screenPermissionGranted: screenGranted,
+            virtualCameraStatus: virtualCamera.currentViewerStatus,
+            summary: summary,
+            guidance: guidance
+        )
     }
 
     public func setMCPServerEnabled(_ enabled: Bool) {
@@ -2052,6 +2809,7 @@ public final class StudioEngine: ObservableObject {
         case .toggleStreaming: toggleStreaming()
         case .takeSnapshot: takeSnapshot()
         case .toggleMuteMaster: toggleMasterMute()
+        case .togglePrivacyHold: togglePrivacyHold()
         case .toggleLowerThird: project.overlays.lowerThird.enabled.toggle()
         case .toggleAnnotation: project.overlays.annotationEnabled.toggle()
         case .toggleVirtualBG:
@@ -2140,39 +2898,34 @@ public final class StudioEngine: ObservableObject {
 
         guard let programPreset = snap.activePreset else { return }
 
-        // Advance countdown/stopwatch timers locally on renderQueue, syncing UI at ~4 Hz only when running.
-        let dt = max(0, min(0.25, tickStart - lastTimerTick))
-        lastTimerTick = tickStart
+        // Advance countdown/stopwatch timers using monotonic wall clock (FIX-12: stays exact across 1 Hz standby!).
         var overlays = project.overlays
         if snap.clockUserRevision != localClockRevision {
             localClockRevision = snap.clockUserRevision
-            localCountdownRemaining = overlays.clock.countdownRemainingSeconds
-            localStopwatchElapsed = overlays.clock.stopwatchElapsedSeconds
+            localClockBaseCountdown = overlays.clock.countdownRemainingSeconds
+            localClockBaseStopwatch = overlays.clock.stopwatchElapsedSeconds
+            localClockAnchorTime = tickStart
             localTimerRunning = overlays.clock.isTimerRunning
         }
         if localTimerRunning {
-            var finishedCountdown = false
-            switch overlays.clock.mode {
-            case .countdown:
-                localCountdownRemaining = max(0, localCountdownRemaining - dt)
-                if localCountdownRemaining <= 0 {
-                    localTimerRunning = false
-                    finishedCountdown = true
-                }
-            case .stopwatch:
-                localStopwatchElapsed += dt
-            default:
-                break
-            }
-            overlays.clock.countdownRemainingSeconds = localCountdownRemaining
-            overlays.clock.stopwatchElapsedSeconds = localStopwatchElapsed
-            overlays.clock.isTimerRunning = localTimerRunning
+            let eval = MonotonicOverlayClock.evaluate(
+                mode: overlays.clock.mode,
+                isRunning: localTimerRunning,
+                baseStopwatchSeconds: localClockBaseStopwatch,
+                baseCountdownSeconds: localClockBaseCountdown,
+                anchorTime: localClockAnchorTime,
+                now: tickStart
+            )
+            localTimerRunning = eval.isRunning
+            overlays.clock.countdownRemainingSeconds = eval.countdownRemainingSeconds
+            overlays.clock.stopwatchElapsedSeconds = eval.stopwatchElapsedSeconds
+            overlays.clock.isTimerRunning = eval.isRunning
 
-            if finishedCountdown || (tickStart - lastClockSyncTime) >= 0.25 {
+            if eval.didFinishCountdown || (tickStart - lastClockSyncTime) >= 0.25 {
                 lastClockSyncTime = tickStart
-                let rem = localCountdownRemaining
-                let sw = localStopwatchElapsed
-                let running = localTimerRunning
+                let rem = eval.countdownRemainingSeconds
+                let sw = eval.stopwatchElapsedSeconds
+                let running = eval.isRunning
                 let expectedRev = localClockRevision
                 Task { @MainActor [weak self] in
                     guard let self, self.clockUserRevision == expectedRev else { return }
@@ -2214,22 +2967,34 @@ public final class StudioEngine: ObservableObject {
         let shouldPresentDisplay = snap.isMainWindowVisible || snap.isCleanFeedWindowOpen
         let wantsVirtualCam = project.virtualCameraEnabled && virtualCamera.shouldPublishFrames
 
-        // Dynamic Consumer-Matched Canvas Resolution:
-        // When canvas is >1080p (e.g. 4K/1440p) and autoMatchOutputResolution is ON, render at 1080p during
-        // preview-only or <=1080p video calls (~4x lower IOSurface memory), automatically jumping to full
-        // configured resolution for Recording, RTMP, NDI, Clean Feed, or 4K virtual-camera consumers.
-        let needsFullResolution = recorder.isRecording || rtmpStreamer.isStreaming ||
-            (project.ndiOutputEnabled && ndiBroadcaster.isSending) ||
-            snap.isCleanFeedWindowOpen
-        let consumerDims: (width: Int, height: Int)? = wantsVirtualCam
-            ? (virtualCamera.activeConsumerDimensions ?? (Int(project.resolution.size.width), Int(project.resolution.size.height)))
-            : nil
-        let canvasSize = StudioProject.resolveEffectiveCanvasSize(
-            configured: project.resolution.size,
-            autoMatch: project.autoMatchOutputResolution,
-            needsFullResolution: needsFullResolution,
-            consumerDimensions: consumerDims
+        // Unified Demand-Driven Canvas, FPS & Pixel-Format Policy (OPT-03 & OPT-04)
+        let extStatus = virtualCamera.externalViewerStatus
+        let vcamDims = virtualCamera.activeConsumerDimensions
+        let demandPlan = demandController.evaluate(
+            input: StudioDemandInput(
+                project: project,
+                isMainWindowVisible: snap.isMainWindowVisible,
+                isCleanFeedWindowOpen: snap.isCleanFeedWindowOpen,
+                isTransitionActive: activeTransition.isActive,
+                transitionFromPresetID: activeTransition.fromPresetID,
+                isRecording: recorder.isRecording,
+                isStreaming: rtmpStreamer.isStreaming,
+                isNDISending: ndiBroadcaster.isSending,
+                isLANClientActive: lanBroadcaster.wantsFrameNow,
+                isVirtualCamSinkConnected: virtualCamera.isSinkConnected,
+                virtualCamActiveViewerCount: extStatus.count + (snap.isRunningSetupCheck ? 1 : 0),
+                virtualCamViewerStatusKnown: extStatus.isKnown,
+                virtualCamNegotiatedWidth: vcamDims?.width,
+                virtualCamNegotiatedHeight: vcamDims?.height,
+                virtualCamNegotiatedFPS: virtualCamera.activeConsumerFPS,
+                virtualCamSourceIsBGRAOnly: true,
+                isPrivacyHoldActive: snap.isPrivacyHoldActive,
+                isAudioTabVisible: snap.selectedTab == .audio || snap.isRunningSetupCheck
+            ),
+            now: tickStart
         )
+        let canvasSize = demandPlan.effectiveCanvasSize
+        let effectiveFPS = max(15, demandPlan.effectiveFPS)
 
         let sourcesByID = snap.sourcesByID
         let srcMgr = self.sourceManager
@@ -2276,32 +3041,42 @@ public final class StudioEngine: ObservableObject {
             compositor.trimMemory(clearAllPools: false)
         }
 
-        if isTimerTick && allSourcesHaveSequences && !activeTransition.isActive && !hasAnimatedOverlay && !needsSteadyOutput {
+        if isTimerTick && allSourcesHaveSequences && !activeTransition.isActive && !hasAnimatedOverlay && !needsSteadyOutput && !snap.isPrivacyHoldActive && !snap.isRunningSetupCheck {
             let sameFrame = (seqHash == lastRenderedSourceSeqHash && snap.projectRevision == lastRenderedProjectRevision)
             let recentlyRendered = (tickStart - lastRenderDispatchTime) < 0.45
             if sameFrame && recentlyRendered {
                 // Still keep audio meters & telemetry alive without burning GPU on a duplicate frame.
-                updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: 0, countedFrame: false)
+                updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: 0)
                 return
             }
         }
 
         // If window is hidden AND no output consumer (VCam/Rec/RTMP/NDI/LAN/Motion) is active, drop to 1 Hz standby sleep!
-        if !shouldPresentDisplay && !wantsVirtualCam && !needsSteadyOutput && !project.motionDetection.enabled {
-            configureRenderTimerOnRenderQueue(standby: true, fps: max(15, project.frameRate.rawValue))
+        if demandPlan.isStandby {
+            configureRenderTimerOnRenderQueue(standby: true, fps: effectiveFPS)
             return
-        } else if isRenderTimerStandby {
-            configureRenderTimerOnRenderQueue(standby: false, fps: max(15, project.frameRate.rawValue))
+        } else if isRenderTimerStandby || activeTimerFPS != effectiveFPS {
+            configureRenderTimerOnRenderQueue(standby: false, fps: effectiveFPS)
         }
 
         lastRenderDispatchTime = tickStart
         lastRenderedSourceSeqHash = seqHash
         lastRenderedProjectRevision = snap.projectRevision
 
-        let fps = project.frameRate.rawValue
-        let publishBuffer: (CVPixelBuffer, CMTime) -> Void = { [weak self] pixelBuffer, mediaPTS in
+        let fps = effectiveFPS
+        let isHoldRender = snap.isPrivacyHoldActive
+        let publishBuffer: (CVPixelBuffer) -> Void = { [weak self] pixelBuffer in
             guard let self else { return }
+            // Drop any in-flight non-hold GPU frame that finished after Privacy Hold became active (`NEW-03`).
+            if !isHoldRender && self.readRenderSnapshot().isPrivacyHoldActive {
+                return
+            }
             let hostPTS = CMClockGetTime(CMClockGetHostTimeClock())
+
+            // Count ONLY actually completed & published frames (FIX-11)
+            self.completedFrameLock.lock()
+            self.completedFrameCountSinceTelemetry += 1
+            self.completedFrameLock.unlock()
 
             self.snapshotLock.lock()
             self.lastProgramPixelBuffer = pixelBuffer
@@ -2317,9 +3092,9 @@ public final class StudioEngine: ObservableObject {
                 self.virtualCamera.publishFrame(pixelBuffer, fps: fps)
             }
 
-            // 3. 4K60 VideoToolbox Hardware Recorder
+            // 3. 4K60 VideoToolbox Hardware Recorder (unified monotonic host clock domain — FIX-02)
             if self.recorder.isRecording && !self.recorder.isPaused {
-                self.recorder.appendVideoFrame(pixelBuffer, presentationTime: mediaPTS)
+                self.recorder.appendVideoFrame(pixelBuffer, presentationTime: hostPTS)
             }
 
             // 4. Multi-RTMP Hardware Streamer
@@ -2340,7 +3115,25 @@ public final class StudioEngine: ObservableObject {
             }
         }
 
-        let mediaPTS = CMTime(seconds: elapsed, preferredTimescale: 600)
+        // Instant Privacy Hold (`NEW-03`) or Check My Setup moving test card (`NEW-01`)
+        if snap.isPrivacyHoldActive {
+            if let holdPB = makePrivacyHoldPixelBufferOnRenderQueue(size: canvasSize) {
+                publishBuffer(holdPB)
+                frameCounter &+= 1
+            }
+            let renderMs = (CACurrentMediaTime() - tickStart) * 1000.0
+            updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: renderMs)
+            return
+        }
+        if snap.isRunningSetupCheck {
+            if let testPB = makeSetupCheckPixelBufferOnRenderQueue(size: canvasSize, frameNumber: snap.setupCheckFrameIndex) {
+                publishBuffer(testPB)
+                frameCounter &+= 1
+            }
+            let renderMs = (CACurrentMediaTime() - tickStart) * 1000.0
+            updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: renderMs)
+            return
+        }
 
         // Check eligibility for Tier 0 (Zero-Copy Raw Passthrough) or Tier 1 (Custom Fused TBDR Metal)
         var fastInputs: [MetalFastCompositor.FastLayerInput]? = nil
@@ -2381,14 +3174,12 @@ public final class StudioEngine: ObservableObject {
             }
         }
 
-        let requiresBGRAForConsumers =
-            (wantsVirtualCam && !virtualCamera.supportsNV12Output) ||
-            (project.ndiOutputEnabled && ndiBroadcaster.isSending) ||
-            (recorder.isRecording && project.recording.codec == .proRes422)
+        let requiresBGRAForConsumers = demandPlan.preferDirectBGRAForComposedOutput ||
+            (wantsVirtualCam && !virtualCamera.supportsNV12Output)
         let preferredOutputFormat: MetalFastCompositor.OutputPixelFormat =
             requiresBGRAForConsumers ? .bgra32 : .nv12VideoRange
 
-        var usedFastPath = false
+        var handledByFastPath = false
         if let fastInputs {
             let hasVisibleOverlay = compositor.overlayRenderer.hasActiveOverlay(overlays, elapsedTime: elapsed)
 
@@ -2404,7 +3195,7 @@ public final class StudioEngine: ObservableObject {
                     abs(t.rect.width - 1.0) <= 0.001 && abs(t.rect.height - 1.0) <= 0.001 &&
                     t.opacity >= 0.999 && !t.flipHorizontal && !t.flipVertical &&
                     t.zoom <= 1.001 && t.cornerRadius <= 0.5 && t.borderWidth <= 0.4 &&
-                    abs(t.rotationDegrees) <= 0.01 &&
+                    !t.dropShadow && abs(t.rotationDegrees) <= 0.01 &&
                     t.crop.left <= 0.0005 && t.crop.right <= 0.0005 && t.crop.top <= 0.0005 && t.crop.bottom <= 0.0005 &&
                     item.layer.color.isIdentity && !item.layer.chromaKey.enabled &&
                     item.layer.virtualBackground.mode == .off && !hasHWTrim
@@ -2420,15 +3211,15 @@ public final class StudioEngine: ObservableObject {
                 let rawCompatibleWithSteady = !needsSteadyOutput || (rawMatchesCanvas && (rawIsBGRA || (rawIsNV12 && !requiresBGRAForConsumers)))
 
                 if isCleanFullScreen && scaleMatchesRaw && rawCompatibleWithVCam && rawCompatibleWithSteady {
-                    publishBuffer(rawPB, mediaPTS)
-                    usedFastPath = true
+                    publishBuffer(rawPB)
+                    handledByFastPath = true
                 }
             }
 
-            // TIER 1: Custom Fused Apple Silicon TBDR Metal Uber-Shader (FP16 + Function Constants + NV12/BGRA, 0% CoreImage!)
-            // Rasterizes overlays lazily ONLY after acquiring a free GPU slot (zero wasted CPU work on dropped frames).
-            if !usedFastPath {
-                usedFastPath = compositor.fastMetal.renderAsync(
+            // TIER 1: Custom Fused Apple Silicon TBDR Metal Uber-Shader (FP16 + Function Constants + SDF Shadow + Direct BGRA/NV12)
+            // Uses `renderAsyncDetailed` (FIX-11): when GPU slots are busy, skips frame cleanly instead of falling back to Tier 2 CoreImage!
+            if !handledByFastPath {
+                let submission = compositor.fastMetal.renderAsyncDetailed(
                     layers: fastInputs,
                     backgroundColor: programPreset.backgroundColor,
                     overlayCGImage: nil,
@@ -2445,13 +3236,23 @@ public final class StudioEngine: ObservableObject {
                     canvasSize: canvasSize,
                     outputFormat: preferredOutputFormat
                 ) { renderedPB in
-                    publishBuffer(renderedPB, mediaPTS)
+                    publishBuffer(renderedPB)
+                }
+                switch submission {
+                case .submitted:
+                    handledByFastPath = true
+                case .skippedBusy:
+                    skippedBusyFrameCount &+= 1
+                    handledByFastPath = true // Never double-burn CPU/GPU via CoreImage fallback when Metal is busy!
+                case .unavailable:
+                    handledByFastPath = false
                 }
             }
         }
 
-        // TIER 2: Full CoreImage + Vision AI Fallback (Virtual BG, Face Tracking, Transitions, Media, Motion)
-        if !usedFastPath {
+        // TIER 2: Full CoreImage + Vision AI Fallback (Face Tracking, Transitions, Media, Whiteboards, Motion)
+        if !handledByFastPath {
+            fallbackTier2FrameCount &+= 1
             let lookup: (UUID) -> (VideoSourceConfig?, CIImage?) = { id in
                 (sourcesByID[id], srcMgr.frame(for: id))
             }
@@ -2493,7 +3294,7 @@ public final class StudioEngine: ObservableObject {
             )
 
             if let pixelBuffer = compositor.renderToPixelBuffer(programCI, size: canvasSize) {
-                publishBuffer(pixelBuffer, mediaPTS)
+                publishBuffer(pixelBuffer)
             }
 
             // Motion detection (~10x/sec when enabled; completely skipped when disabled)
@@ -2744,14 +3545,114 @@ public final class StudioEngine: ObservableObject {
         }
 
         let renderMs = (CACurrentMediaTime() - tickStart) * 1000.0
-        updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: renderMs, countedFrame: true)
+        updateMetersAndTelemetryOnRenderQueue(tickStart: tickStart, snap: snap, renderMs: renderMs)
+    }
+
+    private nonisolated func makePrivacyHoldPixelBufferOnRenderQueue(size: CGSize) -> CVPixelBuffer? {
+        let w = max(320, Int(size.width.rounded()))
+        let h = max(180, Int(size.height.rounded()))
+        if let cached = cachedPrivacyHoldPB,
+           Int(cachedPrivacyHoldSize.width) == w,
+           Int(cachedPrivacyHoldSize.height) == h {
+            return cached
+        }
+        let pb = Self.renderStatusCardPixelBuffer(
+            width: w,
+            height: h,
+            headline: "Back Shortly",
+            subtitle: "Camera & audio paused · PrismCam Studio",
+            accentDotX: nil
+        )
+        cachedPrivacyHoldPB = pb
+        cachedPrivacyHoldSize = CGSize(width: w, height: h)
+        return pb
+    }
+
+    private nonisolated func makeSetupCheckPixelBufferOnRenderQueue(size: CGSize, frameNumber: Int) -> CVPixelBuffer? {
+        let w = max(320, Int(size.width.rounded()))
+        let h = max(180, Int(size.height.rounded()))
+        let progress = Double(frameNumber % 25) / 25.0
+        return Self.renderStatusCardPixelBuffer(
+            width: w,
+            height: h,
+            headline: "Checking Virtual Camera · Frame #\(frameNumber)",
+            subtitle: "Verifying live non-frozen motion & resolution (\(w)×\(h))",
+            accentDotX: progress
+        )
+    }
+
+    private nonisolated static func renderStatusCardPixelBuffer(
+        width: Int,
+        height: Int,
+        headline: String,
+        subtitle: String,
+        accentDotX: Double?
+    ) -> CVPixelBuffer? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var pbOut: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOut) == kCVReturnSuccess,
+              let pb = pbOut else { return nil }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: base,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        // Clean neutral slate card
+        ctx.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let scale = CGFloat(height) / 1080.0
+        let titleFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, max(20, 56 * scale), nil)
+        let subFont = CTFontCreateWithName("HelveticaNeue" as CFString, max(14, 28 * scale), nil)
+
+        let drawCentered: (String, CTFont, CGColor, CGFloat) -> Void = { text, font, color, y in
+            let attr = NSAttributedString(string: text, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            let bounds = CTLineGetBoundsWithOptions(line, [])
+            ctx.textPosition = CGPoint(x: (CGFloat(width) - bounds.width) * 0.5, y: y)
+            CTLineDraw(line, ctx)
+        }
+
+        drawCentered(headline, titleFont, CGColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1.0), CGFloat(height) * 0.52)
+        drawCentered(subtitle, subFont, CGColor(red: 0.62, green: 0.66, blue: 0.72, alpha: 1.0), CGFloat(height) * 0.43)
+
+        if let dotProgress = accentDotX {
+            let trackW = CGFloat(width) * 0.42
+            let trackX = (CGFloat(width) - trackW) * 0.5
+            let trackY = CGFloat(height) * 0.34
+            ctx.setFillColor(CGColor(red: 0.22, green: 0.25, blue: 0.30, alpha: 1.0))
+            ctx.fill(CGRect(x: trackX, y: trackY, width: trackW, height: max(4, 8 * scale)))
+            let dotW = max(24, 48 * scale)
+            let dotX = trackX + CGFloat(dotProgress) * (trackW - dotW)
+            ctx.setFillColor(CGColor(red: 0.16, green: 0.68, blue: 0.96, alpha: 1.0))
+            ctx.fill(CGRect(x: dotX, y: trackY - 2 * scale, width: dotW, height: max(8, 12 * scale)))
+        }
+        return pb
     }
 
     private nonisolated func updateMetersAndTelemetryOnRenderQueue(
         tickStart: CFTimeInterval,
         snap: RenderSnapshot,
-        renderMs: Double,
-        countedFrame: Bool
+        renderMs: Double
     ) {
         // Audio VU meters at ~15 Hz ONLY while the Audio tab is visible and window is not occluded
         if snap.isMainWindowVisible && snap.selectedTab == .audio && (tickStart - lastAudioMeterUpdate) >= 0.066 {
@@ -2765,9 +3666,6 @@ public final class StudioEngine: ObservableObject {
             }
         }
 
-        if countedFrame {
-            fpsFrameCount += 1
-        }
         let frameDelta = tickStart - lastFrameTick
         lastFrameTick = tickStart
         fpsAccumulator += frameDelta
@@ -2775,8 +3673,12 @@ public final class StudioEngine: ObservableObject {
         let telemetryInterval = (recorder.isRecording || rtmpStreamer.isStreaming) ? 0.25 : 0.50
         if tickStart - lastTelemetryUpdate >= telemetryInterval {
             lastTelemetryUpdate = tickStart
-            let actualFPS = fpsAccumulator > 0 ? Double(fpsFrameCount) / fpsAccumulator : 0
-            fpsFrameCount = 0
+            completedFrameLock.lock()
+            let completedFrames = completedFrameCountSinceTelemetry
+            completedFrameCountSinceTelemetry = 0
+            completedFrameLock.unlock()
+
+            let actualFPS = fpsAccumulator > 0 ? Double(completedFrames) / fpsAccumulator : 0
             fpsAccumulator = 0
 
             let isRec = recorder.isRecording
@@ -2784,6 +3686,8 @@ public final class StudioEngine: ObservableObject {
             let recBytes = recorder.currentFileSizeBytes
             let rtmpLive = rtmpStreamer.isStreaming
             let activeStreams = rtmpStreamer.activeStreamCount
+            let enabledStreams = rtmpStreamer.enabledDestinationCount
+            let droppedStreamAudio = rtmpStreamer.totalOverwrittenAudioFrames
             let streamMap = rtmpStreamer.statuses()
             let lanURL = lanBroadcaster.broadcastURL
             let lanClients = lanBroadcaster.connectedClientCount
@@ -2791,6 +3695,12 @@ public final class StudioEngine: ObservableObject {
             let companionURL = sourceManager.activeMobileCompanionURL()
             let ndiStatus = ndiBroadcaster.statusText
             let rtmpAudioLive = rtmpStreamer.isLiveAudioActive
+            let vcamViewerStatus = virtualCamera.currentViewerStatus
+            let vcamExtCount = virtualCamera.externalViewerStatus.count
+            let vcamDims = virtualCamera.activeConsumerDimensions
+            let vcamFrameAge = virtualCamera.lastEnqueuedFrameAgeSeconds
+            let skippedBusy = skippedBusyFrameCount
+            let tier2Fallbacks = fallbackTier2FrameCount
             let roundedFPS = (actualFPS * 10.0).rounded() / 10.0
             let roundedRenderMs = (renderMs * 10.0).rounded() / 10.0
 
@@ -2806,6 +3716,15 @@ public final class StudioEngine: ObservableObject {
                 next.recordingDurationSeconds = recDur
                 next.recordingFileSizeBytes = recBytes
                 next.activeStreamCount = activeStreams
+                next.enabledStreamCount = enabledStreams
+                next.droppedStreamAudioFrames = UInt64(max(0, droppedStreamAudio))
+                next.skippedBusyFrameCount = skippedBusy
+                next.fallbackTier2FrameCount = tier2Fallbacks
+                next.virtualCameraViewerStatus = vcamViewerStatus
+                next.virtualCameraViewerCount = vcamExtCount
+                next.virtualCameraNegotiatedWidth = vcamDims?.width ?? 0
+                next.virtualCameraNegotiatedHeight = vcamDims?.height ?? 0
+                next.virtualCameraLastFrameAgeSeconds = vcamFrameAge
                 next.lanStreamURL = lanURL
                 next.lanConnectedClientCount = lanClients
                 next.lanLastError = lanErr

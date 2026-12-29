@@ -13,10 +13,23 @@ import os
 import PrismCamCore
 
 public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Sendable {
+    public struct PresentationExtractionResult: Sendable {
+        public let slidePaths: [String]
+        public let isApproximation: Bool
+        public let warningMessage: String?
+
+        public init(slidePaths: [String], isApproximation: Bool = false, warningMessage: String? = nil) {
+            self.slidePaths = slidePaths
+            self.isApproximation = isApproximation
+            self.warningMessage = warningMessage
+        }
+    }
+
     public let sourceID: UUID
 
     private let stateLock = NSLock()
     private let controlQueue = DispatchQueue(label: "com.prismcam.sources.media.control", qos: .userInitiated)
+    private let pdfPrefetchQueue = DispatchQueue(label: "com.prismcam.sources.media.pdfprefetch", qos: .utility)
 
     private var _config: VideoSourceConfig
     private var _isRunning: Bool = false
@@ -71,6 +84,16 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     private var _animatedTotalDuration: Double = 0.0
     private var _volume: Float = 1.0
     private var _isMuted: Bool = false
+    private var _isPresentationApproximation: Bool = false
+    private var _presentationWarningMessage: String?
+    private var _pdfPageCache: [String: CIImage] = [:]
+    private var _pdfPageCacheOrder: [String] = []
+    private let maxCachedPDFPages: Int = 12
+    private var _slideThumbCache: [String: CGImage] = [:]
+    private var _slideThumbCacheOrder: [String] = []
+    private let maxCachedSlideThumbs: Int = 80
+    private var _cachedThumbPDFPath: String?
+    private var _cachedThumbPDFDoc: CGPDFDocument?
 
     // Shuffle state (used on controlQueue)
     private var shuffleOrder: [Int] = []
@@ -134,6 +157,101 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         stateLock.lock()
         defer { stateLock.unlock() }
         return _items.count > 1 && _items.allSatisfy(\.isImage)
+    }
+
+    /// True when the active presentation deck (e.g. text-only PPTX or thumbnail fallback)
+    /// is an approximate rendering rather than pixel-exact slides.
+    public var isPresentationApproximation: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isPresentationApproximation
+    }
+
+    /// User-facing explanation when `isPresentationApproximation` is true.
+    public var presentationWarningMessage: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _presentationWarningMessage
+    }
+
+    /// Returns a cached slide thumbnail if already rasterized, without touching disk or CoreGraphics (`FIX-06`).
+    public func cachedSlideThumbnail(at index: Int, maxDimension: CGFloat = 120) -> CGImage? {
+        stateLock.withLock {
+            guard index >= 0 && index < _items.count else { return nil }
+            let key = "\(_items[index].filePath)#\(Int(maxDimension.rounded()))"
+            return _slideThumbCache[key]
+        }
+    }
+
+    /// Renders and caches a lightweight thumbnail for pre-flight slide deck inspection (`FIX-06`).
+    /// Reuses an open `CGPDFDocument` handle and a bounded 80-item LRU cache so SwiftUI redraws stay O(1).
+    public func slideThumbnail(at index: Int, maxDimension: CGFloat = 280) -> CGImage? {
+        let lookup: (path: String, key: String, cached: CGImage?)? = stateLock.withLock {
+            guard index >= 0 && index < _items.count else { return nil }
+            let path = _items[index].filePath
+            let key = "\(path)#\(Int(maxDimension.rounded()))"
+            return (path, key, _slideThumbCache[key])
+        }
+        guard let lookup else { return nil }
+        if let hit = lookup.cached {
+            return hit
+        }
+
+        let rendered: CGImage?
+        if let pdfRef = Self.parsePDFPageReference(lookup.path) {
+            let doc: CGPDFDocument? = stateLock.withLock {
+                if _cachedThumbPDFPath == pdfRef.pdfPath, let existing = _cachedThumbPDFDoc {
+                    return existing
+                }
+                let opened = CGPDFDocument(URL(fileURLWithPath: pdfRef.pdfPath) as CFURL)
+                _cachedThumbPDFPath = pdfRef.pdfPath
+                _cachedThumbPDFDoc = opened
+                return opened
+            }
+            rendered = doc.flatMap { Self.renderPDFPageCGImage(doc: $0, pageNumber: pdfRef.pageNumber, targetMaxDimension: maxDimension) }
+        } else {
+            let url = URL(fileURLWithPath: lookup.path)
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension),
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                rendered = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
+            } else {
+                rendered = nil
+            }
+        }
+
+        if let rendered {
+            stateLock.withLock {
+                _slideThumbCache[lookup.key] = rendered
+                _slideThumbCacheOrder.removeAll { $0 == lookup.key }
+                _slideThumbCacheOrder.append(lookup.key)
+                while _slideThumbCacheOrder.count > maxCachedSlideThumbs {
+                    let evicted = _slideThumbCacheOrder.removeFirst()
+                    _slideThumbCache.removeValue(forKey: evicted)
+                }
+            }
+        }
+        return rendered
+    }
+
+    /// Asynchronously renders a cached slide thumbnail off `@MainActor` so SwiftUI filmstrips never hitch (`FIX-06`).
+    public func slideThumbnailAsync(at index: Int, maxDimension: CGFloat = 120) async -> CGImage? {
+        if let hit = cachedSlideThumbnail(at: index, maxDimension: maxDimension) {
+            return hit
+        }
+        return await withCheckedContinuation { continuation in
+            pdfPrefetchQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let img = self.slideThumbnail(at: index, maxDimension: maxDimension)
+                continuation.resume(returning: img)
+            }
+        }
     }
 
     public var latestFrameSequence: UInt64 {
@@ -240,6 +358,12 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     }
 
     public func stop() {
+        stateLock.withLock {
+            _slideThumbCache.removeAll()
+            _slideThumbCacheOrder.removeAll()
+            _cachedThumbPDFPath = nil
+            _cachedThumbPDFDoc = nil
+        }
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.stopOnControlQueue()
@@ -247,6 +371,14 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     }
 
     public func updateConfig(_ newConfig: VideoSourceConfig) {
+        stateLock.withLock {
+            if newConfig.filePath != _config.filePath || newConfig.playlist.items != _config.playlist.items {
+                _slideThumbCache.removeAll()
+                _slideThumbCacheOrder.removeAll()
+                _cachedThumbPDFPath = nil
+                _cachedThumbPDFDoc = nil
+            }
+        }
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.updateConfigOnControlQueue(newConfig)
@@ -398,6 +530,8 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         _stillImage = nil
         _animatedFrames = []
         _animatedTotalDuration = 0
+        _pdfPageCache.removeAll()
+        _pdfPageCacheOrder.removeAll()
         stateLock.unlock()
     }
 
@@ -468,15 +602,15 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     }
 
     private func applyConfigFieldsToState(_ cfg: VideoSourceConfig, preserveCurrentIndex: Bool) {
-        // Expand presentation decks (.pptx / .key / .odp) outside stateLock to avoid holding lock during I/O
-        let resolvedItems: [PlaylistItem]
+        // Expand presentation decks (.pptx / .key / .odp / multi-page .pdf) outside stateLock
+        let expandedResult: (items: [PlaylistItem], isApprox: Bool, warning: String?)
         let resolvedLoopMode: PlaylistLoopMode
         let resolvedShuffle: Bool
         var mediaFilePath: String? = nil
 
         switch cfg.kind {
         case .mediaPlaylist:
-            resolvedItems = Self.expandPresentationItems(cfg.playlist.items)
+            expandedResult = Self.expandPresentationItemsDetailed(cfg.playlist.items)
             resolvedLoopMode = cfg.playlist.loopMode
             resolvedShuffle = cfg.playlist.shuffle
 
@@ -491,11 +625,11 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
                     isImage: Self.isImagePath(path),
                     durationSeconds: 10.0
                 )
-                resolvedItems = Self.expandPresentationItems([baseItem])
+                expandedResult = Self.expandPresentationItemsDetailed([baseItem])
             } else {
-                resolvedItems = []
+                expandedResult = ([], false, nil)
             }
-            if resolvedItems.count > 1 {
+            if expandedResult.items.count > 1 {
                 resolvedLoopMode = cfg.loopMedia ? .loopAll : .off
             } else {
                 resolvedLoopMode = cfg.loopMedia ? .loopOne : .off
@@ -503,10 +637,12 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             resolvedShuffle = false
 
         default:
-            resolvedItems = []
+            expandedResult = ([], false, nil)
             resolvedLoopMode = .off
             resolvedShuffle = false
         }
+
+        let resolvedItems = expandedResult.items
 
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -514,6 +650,8 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let previousMediaPath = _configuredMediaFilePath
         _configuredMediaFilePath = mediaFilePath
         _items = resolvedItems
+        _isPresentationApproximation = expandedResult.isApprox
+        _presentationWarningMessage = expandedResult.warning
         _loopMode = resolvedLoopMode
         _shuffle = resolvedShuffle
 
@@ -768,6 +906,52 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let currentVol = _volume
         let currentMuted = _isMuted
         stateLock.unlock()
+
+        // Lazy on-demand PDF page reference (FIX-06: zero upfront 250-page render stall or silent truncation!)
+        if let pdfRef = Self.parsePDFPageReference(item.filePath) {
+            let pdfURL = URL(fileURLWithPath: pdfRef.pdfPath)
+            guard FileManager.default.fileExists(atPath: pdfURL.path) else {
+                stateLock.lock()
+                _activeItemIsImage = true
+                _statusText = "File not found: \(pdfURL.lastPathComponent)"
+                stateLock.unlock()
+                return
+            }
+            let cacheKey = Self.pdfPageCacheKey(pdfPath: pdfRef.pdfPath, pageNumber: pdfRef.pageNumber)
+            let cachedPage: CIImage? = stateLock.withLock { _pdfPageCache[cacheKey] }
+            let rendered: CIImage?
+            if let cachedPage {
+                rendered = cachedPage
+            } else if let doc = CGPDFDocument(pdfURL as CFURL),
+                      let cg = Self.renderPDFPageCGImage(doc: doc, pageNumber: pdfRef.pageNumber) {
+                let ci = CIImage(cgImage: cg)
+                storePDFPageInCache(key: cacheKey, image: ci)
+                rendered = ci
+            } else {
+                rendered = nil
+            }
+            stateLock.lock()
+            _activeItemIsImage = true
+            _stillImage = rendered
+            _animatedFrames = []
+            _animatedTotalDuration = 0
+            _latestImage = rendered
+            _frameSequence &+= 1
+            let runningNow = _isRunning
+            if rendered == nil {
+                _statusText = "Could not render PDF page \(pdfRef.pageNumber): \(pdfURL.lastPathComponent)"
+            }
+            stateLock.unlock()
+            if rendered != nil {
+                updateStatusForCurrentItem()
+                onNewFrame?()
+                prefetchAdjacentPDFPages(aroundIndex: index)
+            }
+            if runningNow {
+                ensureSlideTimerRunning()
+            }
+            return
+        }
 
         let fileURL = URL(fileURLWithPath: item.filePath)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -1197,9 +1381,82 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     ]
 
     private static let presentationCacheLock = NSLock()
-    private static var presentationSlidesCache: [String: [String]] = [:]
+    private static var presentationSlidesCache: [String: PresentationExtractionResult] = [:]
+
+    private static let pdfPageRefPrefix = "prismcam-pdf-page://"
+
+    /// Creates a lazy virtual page reference for a multi-page PDF without eagerly rasterizing pages.
+    public static func makePDFPageReference(pdfPath: String, pageNumber: Int) -> String {
+        "\(pdfPageRefPrefix)\(max(1, pageNumber))|\(pdfPath)"
+    }
+
+    /// Parses a lazy PDF page reference created by `makePDFPageReference(pdfPath:pageNumber:)`.
+    public static func parsePDFPageReference(_ reference: String) -> (pdfPath: String, pageNumber: Int)? {
+        guard reference.hasPrefix(pdfPageRefPrefix) else { return nil }
+        let remainder = reference.dropFirst(pdfPageRefPrefix.count)
+        guard let sepIdx = remainder.firstIndex(of: "|") else { return nil }
+        let pageStr = String(remainder[..<sepIdx])
+        let pathStr = String(remainder[remainder.index(after: sepIdx)...])
+        guard let pageNum = Int(pageStr), pageNum >= 1, !pathStr.isEmpty else { return nil }
+        return (pathStr, pageNum)
+    }
+
+    private static func pdfPageCacheKey(pdfPath: String, pageNumber: Int) -> String {
+        "\(pdfPath)#\(pageNumber)"
+    }
+
+    private func storePDFPageInCache(key: String, image: CIImage) {
+        stateLock.lock()
+        _pdfPageCache[key] = image
+        _pdfPageCacheOrder.removeAll { $0 == key }
+        _pdfPageCacheOrder.append(key)
+        while _pdfPageCacheOrder.count > maxCachedPDFPages {
+            let evicted = _pdfPageCacheOrder.removeFirst()
+            _pdfPageCache.removeValue(forKey: evicted)
+        }
+        stateLock.unlock()
+    }
+
+    private func prefetchAdjacentPDFPages(aroundIndex center: Int) {
+        let candidates: [(pdfPath: String, pageNumber: Int)] = stateLock.withLock {
+            guard !_items.isEmpty else { return [] }
+            let offsets = [1, -1, 2, -2]
+            var result: [(String, Int)] = []
+            for offset in offsets {
+                let idx = center + offset
+                guard idx >= 0 && idx < _items.count else { continue }
+                if let ref = Self.parsePDFPageReference(_items[idx].filePath) {
+                    let key = Self.pdfPageCacheKey(pdfPath: ref.pdfPath, pageNumber: ref.pageNumber)
+                    if _pdfPageCache[key] == nil {
+                        result.append(ref)
+                    }
+                }
+            }
+            return result
+        }
+        guard !candidates.isEmpty else { return }
+        pdfPrefetchQueue.async { [weak self] in
+            guard let self else { return }
+            var openedPath: String?
+            var openedDoc: CGPDFDocument?
+            for cand in candidates {
+                let key = Self.pdfPageCacheKey(pdfPath: cand.pdfPath, pageNumber: cand.pageNumber)
+                let alreadyCached = self.stateLock.withLock { self._pdfPageCache[key] != nil || !self._isRunning }
+                if alreadyCached { continue }
+                if openedPath != cand.pdfPath {
+                    openedPath = cand.pdfPath
+                    openedDoc = CGPDFDocument(URL(fileURLWithPath: cand.pdfPath) as CFURL)
+                }
+                if let doc = openedDoc,
+                   let cg = Self.renderPDFPageCGImage(doc: doc, pageNumber: cand.pageNumber) {
+                    self.storePDFPageInCache(key: key, image: CIImage(cgImage: cg))
+                }
+            }
+        }
+    }
 
     public static func isImagePath(_ path: String) -> Bool {
+        if parsePDFPageReference(path) != nil { return true }
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
         return imageExtensions.contains(ext)
     }
@@ -1217,18 +1474,27 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     /// Extracts slide preview images from `.pptx`, `.key`, or `.odp` presentation decks
     /// into a deterministic per-user cache directory and returns sorted image paths.
     public static func extractPresentationSlides(from path: String) -> [String] {
+        extractPresentationResult(from: path).slidePaths
+    }
+
+    /// Extracts slides from `.pptx`, `.key`, or `.odp` along with fidelity metadata (`FIX-06`).
+    public static func extractPresentationResult(from path: String) -> PresentationExtractionResult {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isPresentationPath(trimmed) else { return [] }
+        guard !trimmed.isEmpty, isPresentationPath(trimmed) else {
+            return PresentationExtractionResult(slidePaths: [])
+        }
 
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: trimmed, isDirectory: &isDirectory) else { return [] }
+        guard fm.fileExists(atPath: trimmed, isDirectory: &isDirectory) else {
+            return PresentationExtractionResult(slidePaths: [])
+        }
 
         let cacheHash = presentationCacheKey(forPath: trimmed)
         presentationCacheLock.lock()
         if let cached = presentationSlidesCache[cacheHash],
-           !cached.isEmpty,
-           cached.allSatisfy({ fm.fileExists(atPath: $0) }) {
+           !cached.slidePaths.isEmpty,
+           cached.slidePaths.allSatisfy({ fm.fileExists(atPath: $0) }) {
             presentationCacheLock.unlock()
             return cached
         }
@@ -1237,20 +1503,11 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let rootCacheDir = slidesCacheRootDirectory
         let cacheDir = rootCacheDir.appendingPathComponent(cacheHash, isDirectory: true)
 
-        // Reuse existing deterministic disk cache if already populated
-        let existingSlides = sortedSlideImagePaths(in: cacheDir)
-        if !existingSlides.isEmpty {
-            presentationCacheLock.lock()
-            presentationSlidesCache[cacheHash] = existingSlides
-            presentationCacheLock.unlock()
-            return existingSlides
-        }
-
         do {
             try fm.createDirectory(at: rootCacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch {
-            return []
+            return PresentationExtractionResult(slidePaths: [])
         }
 
         let stagingDir = cacheDir.appendingPathComponent("_staging_\(UUID().uuidString)", isDirectory: true)
@@ -1263,7 +1520,6 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let sourceURL = URL(fileURLWithPath: trimmed)
         let ext = sourceURL.pathExtension.lowercased()
 
-        // Inspect either bundle directory directly (e.g. Keynote package) or unzipped archive contents
         let inspectRoot: URL?
         if isDirectory.boolValue {
             inspectRoot = sourceURL
@@ -1277,23 +1533,23 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             inspectRoot = (unzipStatus == 0) ? stagingDir : nil
         }
 
-        var producedPaths: [String] = []
+        var extraction = PresentationExtractionResult(slidePaths: [])
 
         if let root = inspectRoot {
             switch ext {
             case "pptx":
-                producedPaths = extractPPTXSlides(fromUnzippedRoot: root, into: cacheDir)
+                extraction = extractPPTXSlidesDetailed(fromUnzippedRoot: root, into: cacheDir)
             case "key":
-                producedPaths = extractKeynoteSlides(fromRoot: root, into: cacheDir)
+                extraction = extractKeynoteSlidesDetailed(fromRoot: root, into: cacheDir)
             case "odp":
-                producedPaths = extractODPSlides(fromUnzippedRoot: root, into: cacheDir)
+                extraction = extractODPSlidesDetailed(fromUnzippedRoot: root, into: cacheDir)
             default:
                 break
             }
         }
 
         // QuickLook fallback via `/usr/bin/qlmanage -t -s 1920 -o <tempDir>` if archive yielded no slide images
-        if producedPaths.isEmpty {
+        if extraction.slidePaths.isEmpty {
             try? fm.createDirectory(at: qlDir, withIntermediateDirectories: true)
             let qlStatus = runProcessWithTimeout(
                 executablePath: "/usr/bin/qlmanage",
@@ -1302,38 +1558,73 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             )
             if qlStatus == 0 {
                 let qlImages = findRasterImages(in: qlDir)
-                producedPaths = copySlideImages(qlImages, into: cacheDir)
+                let copied = copySlideImages(qlImages, into: cacheDir)
+                if !copied.isEmpty {
+                    extraction = PresentationExtractionResult(
+                        slidePaths: copied,
+                        isApproximation: true,
+                        warningMessage: "Only a single QuickLook preview thumbnail was available. Export to PDF for full multi-slide playback."
+                    )
+                }
             }
         }
 
-        let finalSorted = producedPaths.isEmpty ? sortedSlideImagePaths(in: cacheDir) : producedPaths.sorted()
-        if !finalSorted.isEmpty {
+        let finalPaths = extraction.slidePaths.isEmpty ? sortedSlideImagePaths(in: cacheDir) : extraction.slidePaths.sorted()
+        let finalResult = PresentationExtractionResult(
+            slidePaths: finalPaths,
+            isApproximation: extraction.isApproximation,
+            warningMessage: extraction.warningMessage
+        )
+        if !finalResult.slidePaths.isEmpty {
             presentationCacheLock.lock()
-            presentationSlidesCache[cacheHash] = finalSorted
+            presentationSlidesCache[cacheHash] = finalResult
             presentationCacheLock.unlock()
         }
-        return finalSorted
+        return finalResult
     }
 
-    private static func expandPresentationItems(_ items: [PlaylistItem]) -> [PlaylistItem] {
+    private static func expandPresentationItemsDetailed(_ items: [PlaylistItem]) -> (items: [PlaylistItem], isApprox: Bool, warning: String?) {
         var expanded: [PlaylistItem] = []
         expanded.reserveCapacity(items.count)
+        var anyApprox = false
+        var firstWarning: String? = nil
 
         for item in items {
             let ext = URL(fileURLWithPath: item.filePath).pathExtension.lowercased()
-            if isPresentationPath(item.filePath) || ext == "pdf" {
-                let slidePaths = ext == "pdf"
-                    ? extractPDFSlidePages(from: item.filePath)
-                    : extractPresentationSlides(from: item.filePath)
-                if slidePaths.count > 1 || (isPresentationPath(item.filePath) && !slidePaths.isEmpty) {
+            if ext == "pdf" {
+                let pageRefs = lazyPDFSlideReferences(from: item.filePath)
+                if pageRefs.count > 1 {
                     let baseTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? URL(fileURLWithPath: item.filePath).deletingPathExtension().lastPathComponent
                         : URL(fileURLWithPath: item.title).deletingPathExtension().lastPathComponent
                     let displayBase = baseTitle.isEmpty ? item.title : baseTitle
-                    for (slideIdx, slidePath) in slidePaths.enumerated() {
+                    for (slideIdx, pageRef) in pageRefs.enumerated() {
                         expanded.append(
                             PlaylistItem(
-                                title: "\(displayBase) · Slide \(slideIdx + 1)/\(slidePaths.count)",
+                                title: "\(displayBase) · Slide \(slideIdx + 1)/\(pageRefs.count)",
+                                filePath: pageRef,
+                                isImage: true,
+                                durationSeconds: max(0.5, item.durationSeconds)
+                            )
+                        )
+                    }
+                    continue
+                }
+            } else if isPresentationPath(item.filePath) {
+                let result = extractPresentationResult(from: item.filePath)
+                if result.isApproximation {
+                    anyApprox = true
+                    if firstWarning == nil { firstWarning = result.warningMessage }
+                }
+                if !result.slidePaths.isEmpty {
+                    let baseTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? URL(fileURLWithPath: item.filePath).deletingPathExtension().lastPathComponent
+                        : URL(fileURLWithPath: item.title).deletingPathExtension().lastPathComponent
+                    let displayBase = baseTitle.isEmpty ? item.title : baseTitle
+                    for (slideIdx, slidePath) in result.slidePaths.enumerated() {
+                        expanded.append(
+                            PlaylistItem(
+                                title: "\(displayBase) · Slide \(slideIdx + 1)/\(result.slidePaths.count)",
                                 filePath: slidePath,
                                 isImage: true,
                                 durationSeconds: max(0.5, item.durationSeconds)
@@ -1346,36 +1637,16 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             expanded.append(item)
         }
 
-        return expanded
+        return (expanded, anyApprox, firstWarning)
     }
 
-    private static func extractPDFSlidePages(from path: String) -> [String] {
+    /// Returns lazy page references for ALL pages of a multi-page PDF without eagerly rasterizing or truncating at 250 (`FIX-06`).
+    public static func lazyPDFSlideReferences(from path: String) -> [String] {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else { return [] }
         let url = URL(fileURLWithPath: trimmed)
         guard let doc = CGPDFDocument(url as CFURL), doc.numberOfPages > 1 else { return [] }
-
-        let cacheHash = presentationCacheKey(forPath: trimmed)
-        presentationCacheLock.lock()
-        if let cached = presentationSlidesCache[cacheHash],
-           !cached.isEmpty,
-           cached.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
-            presentationCacheLock.unlock()
-            return cached
-        }
-        presentationCacheLock.unlock()
-
-        let rootCacheDir = slidesCacheRootDirectory
-        let cacheDir = rootCacheDir.appendingPathComponent(cacheHash, isDirectory: true)
-        try? FileManager.default.createDirectory(at: rootCacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let pages = renderAllPDFPages(from: url, into: cacheDir)
-        if !pages.isEmpty {
-            presentationCacheLock.lock()
-            presentationSlidesCache[cacheHash] = pages
-            presentationCacheLock.unlock()
-        }
-        return pages
+        return (1...doc.numberOfPages).map { makePDFPageReference(pdfPath: trimmed, pageNumber: $0) }
     }
 
     private static func presentationCacheKey(forPath path: String) -> String {
@@ -1413,7 +1684,25 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    private static func extractPPTXSlides(fromUnzippedRoot root: URL, into cacheDir: URL) -> [String] {
+    /// Fast header-only dimension probe so small icons/logos in `ppt/media/*` are never misclassified as slides (`FIX-06`).
+    private static func imagePixelSize(at url: URL) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    private static func isFullSlideRasterImage(_ url: URL) -> Bool {
+        guard let dims = imagePixelSize(at: url) else { return false }
+        let ratio = Double(dims.width) / Double(max(1, dims.height))
+        return dims.width >= 960 && dims.height >= 540 && ratio >= 1.2 && ratio <= 2.5
+    }
+
+    private static func extractPPTXSlidesDetailed(fromUnzippedRoot root: URL, into cacheDir: URL) -> PresentationExtractionResult {
         let fm = FileManager.default
 
         let slidesDir = root.appendingPathComponent("ppt/slides", isDirectory: true)
@@ -1425,15 +1714,34 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             .filter { $0.pathExtension.lowercased() == "xml" && $0.lastPathComponent.lowercased().hasPrefix("slide") }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending } ?? []
 
-        // 1. Embedded media images inside `ppt/media/*`, when the deck is primarily full-slide raster images
+        // 1. Only treat `ppt/media/*` as full-slide raster slides when every image passes full-slide dimensions
+        // (>= 960x540, slide aspect ratio 1.2...2.5) AND matches the slide count without independent slide body text.
+        // This prevents icons, logos, and background swatches from being shown as slides (FIX-06).
         let mediaDir = root.appendingPathComponent("ppt/media", isDirectory: true)
         let allMediaImages = findRasterImages(in: mediaDir)
-        if !allMediaImages.isEmpty && (orderedXML.isEmpty || allMediaImages.count >= orderedXML.count) {
-            let ordered = orderPPTXMediaImages(allMediaImages, root: root)
-            return copySlideImages(ordered, into: cacheDir)
+        let fullSlideMedia = allMediaImages.filter { isFullSlideRasterImage($0) }
+        if !fullSlideMedia.isEmpty {
+            if orderedXML.isEmpty {
+                let ordered = orderPPTXMediaImages(fullSlideMedia, root: root)
+                let copied = copySlideImages(ordered, into: cacheDir)
+                if !copied.isEmpty {
+                    return PresentationExtractionResult(slidePaths: copied, isApproximation: false, warningMessage: nil)
+                }
+            } else if fullSlideMedia.count == orderedXML.count {
+                let extractedTextCounts = orderedXML.map { extractTextRunsFromSlideXML(at: $0).count }
+                let isImageOnlyDeck = extractedTextCounts.allSatisfy { $0 <= 1 }
+                if isImageOnlyDeck {
+                    let ordered = orderPPTXMediaImages(fullSlideMedia, root: root)
+                    let copied = copySlideImages(ordered, into: cacheDir)
+                    if copied.count == orderedXML.count {
+                        return PresentationExtractionResult(slidePaths: copied, isApproximation: false, warningMessage: nil)
+                    }
+                }
+            }
         }
 
         // 2. Text / vector `.pptx` slides (`ppt/slides/slide*.xml`) rendered to crisp 1920x1080 PNGs
+        // Explicitly labeled as approximate text preview so users know charts/animations aren't rendered.
         if !orderedXML.isEmpty {
             var renderedPaths: [String] = []
             for (idx, xmlURL) in orderedXML.enumerated() {
@@ -1449,13 +1757,24 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
                 }
             }
             if !renderedPaths.isEmpty {
-                return renderedPaths
+                return PresentationExtractionResult(
+                    slidePaths: renderedPaths,
+                    isApproximation: true,
+                    warningMessage: "PPTX text preview — charts, images, layouts, and animations are approximate. Export to PDF for exact slides."
+                )
             }
         }
 
-        if !allMediaImages.isEmpty {
-            let ordered = orderPPTXMediaImages(allMediaImages, root: root)
-            return copySlideImages(ordered, into: cacheDir)
+        if !fullSlideMedia.isEmpty {
+            let ordered = orderPPTXMediaImages(fullSlideMedia, root: root)
+            let copied = copySlideImages(ordered, into: cacheDir)
+            if !copied.isEmpty {
+                return PresentationExtractionResult(
+                    slidePaths: copied,
+                    isApproximation: true,
+                    warningMessage: "Showing full-size embedded PPTX images. Export to PDF for exact slides."
+                )
+            }
         }
 
         // 3. Embedded OOXML thumbnail (`docProps/thumbnail.jpeg` or `docProps/thumbnail.png`)
@@ -1466,10 +1785,17 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         ].filter { fm.fileExists(atPath: $0.path) }
 
         if !thumbnailCandidates.isEmpty {
-            return copySlideImages([thumbnailCandidates[0]], into: cacheDir)
+            let copied = copySlideImages([thumbnailCandidates[0]], into: cacheDir)
+            if !copied.isEmpty {
+                return PresentationExtractionResult(
+                    slidePaths: copied,
+                    isApproximation: true,
+                    warningMessage: "Only a single deck thumbnail was found in this PPTX. Export to PDF for full slides."
+                )
+            }
         }
 
-        return []
+        return PresentationExtractionResult(slidePaths: [])
     }
 
     private static func orderPPTXMediaImages(_ mediaImages: [URL], root: URL) -> [URL] {
@@ -1518,7 +1844,7 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         return ordered
     }
 
-    private static func extractKeynoteSlides(fromRoot root: URL, into cacheDir: URL) -> [String] {
+    private static func extractKeynoteSlidesDetailed(fromRoot root: URL, into cacheDir: URL) -> PresentationExtractionResult {
         let fm = FileManager.default
 
         // 1. Multi-page `QuickLook/Preview.pdf` embedded in Apple Keynote files
@@ -1526,15 +1852,19 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         if fm.fileExists(atPath: previewPDF.path) {
             let pdfSlides = renderAllPDFPages(from: previewPDF, into: cacheDir)
             if !pdfSlides.isEmpty {
-                return pdfSlides
+                return PresentationExtractionResult(slidePaths: pdfSlides, isApproximation: false, warningMessage: nil)
             }
         }
 
-        // 2. Embedded slide/media assets in `Data/`
+        // 2. Embedded full-slide assets in `Data/`
         let dataDir = root.appendingPathComponent("Data", isDirectory: true)
-        let dataImages = findRasterImages(in: dataDir)
+        let dataImages = findRasterImages(in: dataDir).filter { isFullSlideRasterImage($0) }
         if !dataImages.isEmpty {
-            return copySlideImages(dataImages, into: cacheDir)
+            return PresentationExtractionResult(
+                slidePaths: copySlideImages(dataImages, into: cacheDir),
+                isApproximation: true,
+                warningMessage: "Keynote deck had no embedded PDF preview; showing full-size media assets. Export to PDF for exact slides."
+            )
         }
 
         // 3. Embedded preview thumbnails (`preview.jpg`, `preview-web.jpg`, `QuickLook/Thumbnail.jpg`)
@@ -1547,19 +1877,27 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         ].filter { fm.fileExists(atPath: $0.path) }
 
         if !previewCandidates.isEmpty {
-            return copySlideImages([previewCandidates[0]], into: cacheDir)
+            return PresentationExtractionResult(
+                slidePaths: copySlideImages([previewCandidates[0]], into: cacheDir),
+                isApproximation: true,
+                warningMessage: "Only a Keynote cover thumbnail was found. Save with QuickLook preview enabled or export to PDF."
+            )
         }
 
-        return []
+        return PresentationExtractionResult(slidePaths: [])
     }
 
-    private static func extractODPSlides(fromUnzippedRoot root: URL, into cacheDir: URL) -> [String] {
+    private static func extractODPSlidesDetailed(fromUnzippedRoot root: URL, into cacheDir: URL) -> PresentationExtractionResult {
         let fm = FileManager.default
 
         let picturesDir = root.appendingPathComponent("Pictures", isDirectory: true)
-        let pictureImages = findRasterImages(in: picturesDir)
+        let pictureImages = findRasterImages(in: picturesDir).filter { isFullSlideRasterImage($0) }
         if !pictureImages.isEmpty {
-            return copySlideImages(pictureImages, into: cacheDir)
+            return PresentationExtractionResult(
+                slidePaths: copySlideImages(pictureImages, into: cacheDir),
+                isApproximation: true,
+                warningMessage: "ODP preview shows embedded full-size images only. Export to PDF for exact slides."
+            )
         }
 
         let thumbCandidates = [
@@ -1568,10 +1906,14 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         ].filter { fm.fileExists(atPath: $0.path) }
 
         if !thumbCandidates.isEmpty {
-            return copySlideImages([thumbCandidates[0]], into: cacheDir)
+            return PresentationExtractionResult(
+                slidePaths: copySlideImages([thumbCandidates[0]], into: cacheDir),
+                isApproximation: true,
+                warningMessage: "Only a single ODP cover thumbnail was found. Export to PDF for full slides."
+            )
         }
 
-        return []
+        return PresentationExtractionResult(slidePaths: [])
     }
 
     private static func findRasterImages(in directory: URL) -> [URL] {
@@ -1625,10 +1967,9 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         }
 
         var outputPaths: [String] = []
-        let maxPages = min(doc.numberOfPages, 250)
-        for pageNum in 1...maxPages {
+        for pageNum in 1...doc.numberOfPages {
             guard let cgImage = renderPDFPageCGImage(doc: doc, pageNumber: pageNum) else { continue }
-            let outURL = cacheDir.appendingPathComponent(String(format: "slide_%03d.png", pageNum))
+            let outURL = cacheDir.appendingPathComponent(String(format: "slide_%04d.png", pageNum))
             if writePNG(cgImage: cgImage, to: outURL) {
                 outputPaths.append(outURL.path)
             }
@@ -1884,7 +2225,14 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         return CIImage(cgImage: cgImage)
     }
 
-    private static func renderPDFPageCGImage(doc: CGPDFDocument, pageNumber: Int) -> CGImage? {
+    /// Renders a PDF page cleanly into a bitmap scaled BOTH up and down to fit `targetMaxDimension`,
+    /// honoring `cropBox` origin and clockwise `rotationAngle` (FIX-06: avoids `CGPDFPage.getDrawingTransform`'s
+    /// no-upscale behavior that left 960x540 slides centered inside white borders).
+    public static func renderPDFPageCGImage(
+        doc: CGPDFDocument,
+        pageNumber: Int,
+        targetMaxDimension: CGFloat = 1920.0
+    ) -> CGImage? {
         guard let page = doc.page(at: pageNumber) else {
             return nil
         }
@@ -1897,8 +2245,8 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             ? CGSize(width: baseBox.height, height: baseBox.width)
             : baseBox.size
 
-        let targetMaxDimension: CGFloat = 1920.0
-        let scale = min(targetMaxDimension / rotatedSize.width, targetMaxDimension / rotatedSize.height)
+        let maxDim = max(64.0, targetMaxDimension)
+        let scale = min(maxDim / rotatedSize.width, maxDim / rotatedSize.height)
         let pixelWidth = max(64, Int((rotatedSize.width * scale).rounded()))
         let pixelHeight = max(64, Int((rotatedSize.height * scale).rounded()))
 
@@ -1920,9 +2268,17 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(targetRect)
         ctx.interpolationQuality = .high
-        let drawTransform = page.getDrawingTransform(.cropBox, rect: targetRect, rotate: 0, preserveAspectRatio: true)
-        ctx.concatenate(drawTransform)
+
+        ctx.saveGState()
+        ctx.translateBy(x: targetRect.midX, y: targetRect.midY)
+        ctx.scaleBy(x: scale, y: scale)
+        if rotation != 0 {
+            ctx.rotate(by: -CGFloat(rotation) * .pi / 180.0)
+        }
+        ctx.translateBy(x: -baseBox.midX, y: -baseBox.midY)
+        ctx.clip(to: baseBox)
         ctx.drawPDFPage(page)
+        ctx.restoreGState()
 
         return ctx.makeImage()
     }

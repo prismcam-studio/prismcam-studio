@@ -158,6 +158,12 @@ code {
   align-items: start;
 }
 
+.hero-copy,
+.spec-sheet,
+.split-section > * {
+  min-width: 0;
+}
+
 .kicker {
   margin: 0 0 14px;
   font-family: var(--font-mono);
@@ -239,7 +245,9 @@ code {
   border-radius: 8px;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
+  width: 100%;
   max-width: 520px;
+  min-width: 0;
   margin-bottom: 12px;
 }
 
@@ -248,6 +256,7 @@ code {
   font-size: 0.84rem;
   color: var(--text-tertiary);
   user-select: none;
+  flex-shrink: 0;
 }
 
 .brew-row code {
@@ -256,6 +265,7 @@ code {
   font-size: 0.82rem;
   color: var(--text);
   flex: 1;
+  min-width: 0;
   overflow-x: auto;
   white-space: nowrap;
 }
@@ -677,13 +687,13 @@ code {
 @media (max-width: 860px) {
   .hero-grid,
   .split-section {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 28px;
   }
 
   .feature-index,
   .perms-list {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .nav {
@@ -702,6 +712,26 @@ code {
 
   .band {
     padding: 44px 0;
+  }
+
+  .actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .btn-main,
+  .btn-ghost {
+    width: 100%;
+    text-align: center;
+  }
+
+  .spec-list > div {
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .spec-list dd {
+    text-align: left;
   }
 
   .nav a:not(.nav-external) {

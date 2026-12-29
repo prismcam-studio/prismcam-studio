@@ -185,6 +185,7 @@ public final class LocalMCPServer: @unchecked Sendable {
     private var _isRunning: Bool = false
     private var _activePort: UInt16?
     private var _accessToken: String = ""
+    private var _usesEphemeralToken: Bool = false
     private var _lastError: String?
     private var _requestCount: UInt64 = 0
     private var handlers: ToolHandlers?
@@ -255,10 +256,13 @@ public final class LocalMCPServer: @unchecked Sendable {
         stop()
 
         let token: String
+        let isEphemeral: Bool
         if let provided = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines), provided.count >= 24 {
             token = provided
+            isEphemeral = true
         } else {
             token = KeychainSecretStore.loadOrCreateMCPBridgeToken()
+            isEphemeral = false
         }
 
         let effectivePort: UInt16 = (port == 0) ? Self.defaultPort : port
@@ -268,6 +272,7 @@ public final class LocalMCPServer: @unchecked Sendable {
             serverGeneration &+= 1
             sessionGeneration &+= 1
             _accessToken = token
+            _usesEphemeralToken = isEphemeral
             _lastError = nil
             _isRunning = false
             _activePort = nil
@@ -341,7 +346,22 @@ public final class LocalMCPServer: @unchecked Sendable {
     @discardableResult
     public func rotateToken() -> String {
         stopLivenessTimer()
-        let newToken = KeychainSecretStore.rotateMCPBridgeToken()
+        let usesEphemeral = stateLock.withLock { _usesEphemeralToken }
+        let newToken: String
+        if usesEphemeral {
+            // Preserve the user's live macOS Login Keychain when running isolated/test servers
+            // started with an explicit ephemeral token.
+            var bytes = [UInt8](repeating: 0, count: 32)
+            if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+                var rng = SystemRandomNumberGenerator()
+                for i in bytes.indices {
+                    bytes[i] = UInt8.random(in: 0...255, using: &rng)
+                }
+            }
+            newToken = bytes.map { String(format: "%02x", $0) }.joined()
+        } else {
+            newToken = KeychainSecretStore.rotateMCPBridgeToken()
+        }
         let sessionCb = stateLock.withLock { () -> (@Sendable (MCPClientSessionInfo?) -> Void)? in
             sessionGeneration &+= 1
             activePromptToken &+= 1

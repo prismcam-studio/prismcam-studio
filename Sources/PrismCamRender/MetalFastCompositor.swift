@@ -15,11 +15,19 @@ import PrismCamCore
 ///   private intermediate + fused 2×2 FP16 compute conversion, alongside zero-copy `32BGRA` output.
 public final class MetalFastCompositor: @unchecked Sendable {
 
-    // MARK: - Output Pixel Format
+    // MARK: - Output Pixel Format & Submission Result
 
     public enum OutputPixelFormat: UInt32, Hashable, Sendable {
         case bgra32 = 0
         case nv12VideoRange = 1
+    }
+
+    /// Explicit GPU submission outcome so callers distinguish completed frames, busy-GPU skips,
+    /// and Tier 2 fallback without over-counting ticks as rendered frames (FIX-11).
+    public enum RenderSubmissionResult: Equatable, Sendable {
+        case submitted
+        case skippedBusy
+        case unavailable
     }
 
     // MARK: - Function-Constant Specialization Keys
@@ -89,6 +97,8 @@ public final class MetalFastCompositor: @unchecked Sendable {
         var vbgParams: SIMD4<Float>
         // Virtual BG solid replacement color RGBA
         var vbgColor: SIMD4<Float>
+        // Analytical SDF soft drop shadow: (radiusPx, offsetYPx, opacity, enabled)
+        var shadowParams: SIMD4<Float>
     }
 
     private struct BlurUniforms {
@@ -142,6 +152,7 @@ public final class MetalFastCompositor: @unchecked Sendable {
         float4 lutParams;     // lutIntensity, lutScale, lutOffset, reserved
         float4 vbgParams;     // modeCode (0=off,1=remove,2=solid,3=textured), featherSoftness, bgUsesSourceUV, reserved
         float4 vbgColor;      // solidR, solidG, solidB, solidA
+        float4 shadowParams;  // radiusPx, offsetYPx, opacity, enabled
     };
 
     struct BlurUniforms {
@@ -173,7 +184,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
         float2 uv = corners[vid];
         float2 halfSize = u.destRect.zw * 0.5;
         float2 center = u.destRect.xy + halfSize;
-        float2 local = (uv - 0.5) * u.destRect.zw;
+        float shadowPad = (u.shadowParams.w > 0.5) ? (u.shadowParams.x * 1.8 + abs(u.shadowParams.y) + 2.0) : 0.0;
+        float2 expandedSize = u.destRect.zw + float2(shadowPad * 2.0);
+        float2 local = (uv - 0.5) * expandedSize;
+        float2 contentUV = (local + halfSize) / max(u.destRect.zw, float2(1.0));
 
         float rot = u.canvasAndRot.z;
         float2 rotated = local;
@@ -189,7 +203,7 @@ public final class MetalFastCompositor: @unchecked Sendable {
 
         VertexOut out;
         out.position = float4(ndcX, ndcY, 0.0, 1.0);
-        out.localUV = uv;
+        out.localUV = contentUV;
         out.localPx = local;
         return out;
     }
@@ -218,6 +232,17 @@ public final class MetalFastCompositor: @unchecked Sendable {
     static inline float roundedBoxSDF(float2 p, float2 halfExtent, float radius) {
         float2 q = abs(p) - (halfExtent - float2(radius));
         return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    }
+
+    static inline half computeDropShadowAlpha(float2 localPx, constant LayerUniforms &u) {
+        if (u.shadowParams.w <= 0.5f) { return 0.0h; }
+        float2 halfExtent = u.destRect.zw * 0.5f;
+        float clampedR = min(u.shapeParams.z, min(halfExtent.x, halfExtent.y));
+        float2 shifted = localPx - float2(0.0f, u.shadowParams.y);
+        float sDist = roundedBoxSDF(shifted, halfExtent, clampedR);
+        float sigma = max(1.0f, u.shadowParams.x * 0.48f);
+        float falloff = (sDist <= 0.0f) ? 1.0f : exp(-(sDist * sDist) / (2.0f * sigma * sigma));
+        return half(falloff * u.shadowParams.z);
     }
 
     static inline half2 rgbToCbCr(half3 rgb) {
@@ -345,10 +370,11 @@ public final class MetalFastCompositor: @unchecked Sendable {
             rgb = mix(rgb, lutRGB, half(u.lutParams.x));
         }
 
-        // 4. SDF Anti-Aliased Rounded Corners + Crisp Border Ring
+        // 4. SDF Anti-Aliased Rounded Corners + Crisp Border Ring + Analytical Soft Drop Shadow (OPT-02)
         float radius = u.shapeParams.z;
         float borderW = u.shapeParams.w;
-        if (radius > 0.5f || borderW > 0.4f) {
+        bool hasShadow = u.shadowParams.w > 0.5f;
+        if (radius > 0.5f || borderW > 0.4f || hasShadow) {
             float2 halfExtent = u.destRect.zw * 0.5f;
             float clampedR = min(radius, min(halfExtent.x, halfExtent.y));
             float dist = roundedBoxSDF(localPx, halfExtent, clampedR);
@@ -361,6 +387,13 @@ public final class MetalFastCompositor: @unchecked Sendable {
                 half4 borderCol = half4(u.borderColor);
                 rgb = mix(rgb, borderCol.rgb, borderMix * borderCol.a);
                 alpha = max(alpha, borderMix * borderCol.a);
+            }
+
+            if (hasShadow && dist > -0.75f && alpha < 0.999h) {
+                half sAlpha = computeDropShadowAlpha(localPx, u);
+                half outA = alpha + sAlpha * (1.0h - alpha);
+                rgb = (outA > 0.0005h) ? ((rgb * alpha) / outA) : half3(0.0h);
+                alpha = outA;
             }
         }
 
@@ -376,6 +409,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
         texture2d<half, access::sample> matteTex [[texture(3)]],
         texture2d<half, access::sample> bgTex [[texture(4)]]
     ) {
+        if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+            half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+            return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+        }
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float2 uv = computeSampleUV(in.localUV, u);
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
@@ -405,6 +442,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
         texture2d<half, access::sample> matteTex [[texture(3)]],
         texture2d<half, access::sample> bgTex [[texture(4)]]
     ) {
+        if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+            half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+            return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+        }
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float2 uv = computeSampleUV(in.localUV, u);
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
@@ -424,6 +465,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
         texture2d<half, access::sample> matteTex [[texture(3)]],
         texture2d<half, access::sample> bgTex [[texture(4)]]
     ) {
+        if (in.localUV.x < 0.0f || in.localUV.x > 1.0f || in.localUV.y < 0.0f || in.localUV.y > 1.0f) {
+            half sAlpha = computeDropShadowAlpha(in.localPx, u) * half(u.canvasAndRot.w);
+            return half4(0.0h, 0.0h, 0.0h, clamp(sAlpha, 0.0h, 1.0h));
+        }
         constexpr sampler sNearest(filter::nearest, address::clamp_to_edge);
         constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
         float2 uv = computeSampleUV(in.localUV, u);
@@ -861,11 +906,13 @@ public final class MetalFastCompositor: @unchecked Sendable {
     }
 
     /// Returns `true` when `layer` can be rendered in our Tier 1 FP16 Metal pipeline without CoreImage.
-    /// Supports all Virtual Background modes, Chroma Key, Color Grading, and hardware `.cube` 3D LUTs.
+    /// Supports Virtual Backgrounds, Chroma Key, Color Grading, `.cube` 3D LUTs, and analytical SDF drop shadows (OPT-02).
     public static func canRenderFast(layer: SceneLayer, sourceConfig: VideoSourceConfig?) -> Bool {
         guard !(layer.chromaKey.enabled && layer.chromaKey.edgeChoke > 0.01) else { return false }
+        // Keyed or background-removed transparent cutouts need silhouette drop shadows from CoreImage Tier 2,
+        // whereas opaque PiP/Bubble frames use Tier 1 analytical rounded-box SDF drop shadows (OPT-02).
+        guard !(layer.transform.dropShadow && (layer.chromaKey.enabled || layer.virtualBackground.mode == .remove)) else { return false }
         guard !layer.faceTracking.autoFraming && layer.faceTracking.faceEffect == .none else { return false }
-        guard !layer.transform.dropShadow else { return false }
         guard layer.color.filterPreset == .none else { return false }
         guard layer.color.sharpness <= 0.01 else { return false }
         if let cfg = sourceConfig {
@@ -881,14 +928,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
 
     // MARK: - Async Double-Buffered & Synchronous Rendering
 
-    /// Encodes a fused Apple Silicon TBDR Metal render pass (optional lossless-compressed NV12 output
-    /// and Tier 1 AI Virtual Background) and invokes `completion` asynchronously when GPU finishes.
-    /// - Parameters:
-    ///   - isThumbnail: Uses a dedicated thumbnail semaphore and returns `false` if busy (never steals
-    ///     live Program slots and lets the caller retry instead of silently dropping the thumbnail).
-    ///   - overlayCompletion: Invoked strictly after the Metal command buffer finishes sampling `overlayPixelBuffer`.
+    /// Encodes a fused Apple Silicon TBDR Metal render pass and returns an explicit `RenderSubmissionResult`
+    /// so callers can distinguish submitted GPU work from busy-GPU skips and unsupported fallback (FIX-11).
     @discardableResult
-    public func renderAsync(
+    public func renderAsyncDetailed(
         layers: [FastLayerInput],
         backgroundColor: RGBA,
         overlayCGImage: CGImage?,
@@ -899,17 +942,15 @@ public final class MetalFastCompositor: @unchecked Sendable {
         isThumbnail: Bool = false,
         overlayCompletion: (() -> Void)? = nil,
         completion: @escaping (CVPixelBuffer) -> Void
-    ) -> Bool {
+    ) -> RenderSubmissionResult {
         guard isAvailable else {
             overlayCompletion?()
-            return false
+            return .unavailable
         }
         let sem = isThumbnail ? thumbnailSemaphore : inFlightSemaphore
         guard sem.wait(timeout: .now()) == .success else {
             overlayCompletion?()
-            // For live Program/Preview frames, return true so busy GPU skips dropping to slow CoreImage;
-            // for thumbnails, return false so the caller keeps the preset pending and retries cleanly.
-            return !isThumbnail
+            return .skippedBusy
         }
 
         // Lazy overlay rasterization AFTER acquiring the GPU slot so dropped frames incur zero CPU overlay work.
@@ -931,7 +972,7 @@ public final class MetalFastCompositor: @unchecked Sendable {
             providerRelease?()
             overlayCompletion?()
             sem.signal()
-            return false
+            return .unavailable
         }
 
         let pb = encoded.pixelBuffer
@@ -945,7 +986,42 @@ public final class MetalFastCompositor: @unchecked Sendable {
             completion(pb)
         }
         encoded.commandBuffer.commit()
-        return true
+        return .submitted
+    }
+
+    @discardableResult
+    public func renderAsync(
+        layers: [FastLayerInput],
+        backgroundColor: RGBA,
+        overlayCGImage: CGImage?,
+        overlayPixelBuffer: CVPixelBuffer? = nil,
+        overlayPixelBufferProvider: (() -> (pixelBuffer: CVPixelBuffer, release: () -> Void)?)? = nil,
+        canvasSize: CGSize,
+        outputFormat: OutputPixelFormat = .bgra32,
+        isThumbnail: Bool = false,
+        overlayCompletion: (() -> Void)? = nil,
+        completion: @escaping (CVPixelBuffer) -> Void
+    ) -> Bool {
+        let result = renderAsyncDetailed(
+            layers: layers,
+            backgroundColor: backgroundColor,
+            overlayCGImage: overlayCGImage,
+            overlayPixelBuffer: overlayPixelBuffer,
+            overlayPixelBufferProvider: overlayPixelBufferProvider,
+            canvasSize: canvasSize,
+            outputFormat: outputFormat,
+            isThumbnail: isThumbnail,
+            overlayCompletion: overlayCompletion,
+            completion: completion
+        )
+        switch result {
+        case .submitted:
+            return true
+        case .skippedBusy:
+            return !isThumbnail
+        case .unavailable:
+            return false
+        }
     }
 
     /// Synchronous variant (for unit tests, snapshots, and benchmarks).
@@ -1333,7 +1409,8 @@ public final class MetalFastCompositor: @unchecked Sendable {
                 extra: SIMD4<Float>(1, 0, Float(overlayTex.width), Float(overlayTex.height)),
                 lutParams: SIMD4<Float>(0, 0, 0, 0),
                 vbgParams: SIMD4<Float>(0, 0, 0, 0),
-                vbgColor: SIMD4<Float>(0, 0, 0, 1)
+                vbgColor: SIMD4<Float>(0, 0, 0, 1),
+                shadowParams: SIMD4<Float>(0, 0, 0, 0)
             )
             encoder.setRenderPipelineState(pipe)
             encoder.setVertexBytes(&ovUniforms, length: MemoryLayout<LayerUniforms>.stride, index: 0)
@@ -1682,7 +1759,10 @@ public final class MetalFastCompositor: @unchecked Sendable {
             extra: SIMD4<Float>(hwExpMult, hwWarmth, Float(srcWidth), Float(srcHeight)),
             lutParams: lutParams,
             vbgParams: vbgParams,
-            vbgColor: vbgColor
+            vbgColor: vbgColor,
+            shadowParams: t.dropShadow
+                ? SIMD4<Float>(18.0 * resScale, 6.0 * resScale, 0.42, 1.0)
+                : SIMD4<Float>(0, 0, 0, 0)
         )
     }
 

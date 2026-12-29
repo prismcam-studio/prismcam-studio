@@ -193,6 +193,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
         let eqNode: AVAudioUnitEQ
         let delayNode: AVAudioUnitDelay
         let programGainMixer: AVAudioMixerNode
+        let virtualGainMixer: AVAudioMixerNode
         let monitorGainMixer: AVAudioMixerNode
 
         private struct DSPState {
@@ -212,6 +213,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
             self.eqNode = AudioMixerEngine.makeVoiceClarityEQ()
             self.delayNode = AVAudioUnitDelay()
             self.programGainMixer = AVAudioMixerNode()
+            self.virtualGainMixer = AVAudioMixerNode()
             self.monitorGainMixer = AVAudioMixerNode()
             self.dspState = OSAllocatedUnfairLock(initialState: DSPState(meter: AudioLevelMeter(channelID: config.id)))
 
@@ -369,12 +371,40 @@ public final class AudioMixerEngine: @unchecked Sendable {
         set { stateLock.withLock { _isVirtualAudioRoutingEnabled = newValue } }
     }
 
+    /// When enabled (default), system/desktop audio is excluded from the Virtual Audio output bus
+    /// (preventing call-participant echo in Zoom/Meet) while still remaining in local Recording and RTMP (`FIX-09`).
+    public var isVirtualAudioMixMinusEnabled: Bool {
+        stateLock.withLock { _virtualAudioMixMinusEnabled }
+    }
+
+    /// Explicit single active microphone device UID (`nil` = macOS system default microphone) (`FIX-09`).
+    public var selectedMicrophoneDeviceUniqueID: String? {
+        stateLock.withLock { _selectedMicDeviceUniqueID }
+    }
+
+    /// Pure Mix-Minus routing policy (`FIX-09`): determines whether `channel` feeds the virtual audio output bus.
+    public static func shouldRouteChannelToVirtualOutput(
+        _ channel: AudioChannelConfig,
+        mixMinusEnabled: Bool
+    ) -> Bool {
+        if channel.excludeFromVirtualOutput { return false }
+        if mixMinusEnabled && channel.kind == .systemAudio { return false }
+        return true
+    }
+
+    public var isSoundboardPlaying: Bool {
+        stateLock.withLock { CFAbsoluteTimeGetCurrent() < _soundboardActiveUntil }
+    }
+
     // MARK: - Private State
 
     private let engine = AVAudioEngine()
     private let programBusMixer = AVAudioMixerNode()
     private let programTapMixer = AVAudioMixerNode()
     private let silentProgramSink = AVAudioMixerNode()
+    private let virtualBusMixer = AVAudioMixerNode()
+    private let virtualTapMixer = AVAudioMixerNode()
+    private let silentVirtualSink = AVAudioMixerNode()
     private let monitorBusMixer = AVAudioMixerNode()
 
     // Soundboard polyphonic pool
@@ -384,6 +414,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
     private let soundboardEQ: AVAudioUnitEQ
     private let soundboardDelay = AVAudioUnitDelay()
     private let soundboardProgramMixer = AVAudioMixerNode()
+    private let soundboardVirtualMixer = AVAudioMixerNode()
     private let soundboardMonitorMixer = AVAudioMixerNode()
 
     private let stateLock = NSLock()
@@ -404,6 +435,9 @@ public final class AudioMixerEngine: @unchecked Sendable {
     // Virtual audio bus output routing state (secondary lightweight AVAudioEngine)
     private var _virtualOutputDeviceUID: String?
     private var _isVirtualAudioRoutingEnabled = false
+    private var _virtualAudioMixMinusEnabled = true
+    private var _selectedMicDeviceUniqueID: String?
+    private var _soundboardActiveUntil: CFAbsoluteTime = 0
     private var virtualOutputEngine: AVAudioEngine?
     private var virtualPlayerNode: AVAudioPlayerNode?
     private var virtualPendingBuffers: Int = 0
@@ -412,6 +446,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
     private var isGraphConfigured = false
     private var isMicTapInstalled = false
     private var isMasterTapInstalled = false
+    private var isVirtualTapInstalled = false
     private var micConverter: AVAudioConverter?
     private var activeMicDeviceUniqueID: String?
 
@@ -645,6 +680,39 @@ public final class AudioMixerEngine: @unchecked Sendable {
                 }
             }
         }
+        // Install or remove virtual-bus tap on graphQueue so Mix-Minus incurs zero CPU when disabled.
+        graphQueue.async { [weak self] in
+            guard let self, self.isGraphConfigured else { return }
+            if self.isVirtualAudioRoutingEnabled && self.engine.isRunning {
+                self.installVirtualTapIfNeeded()
+            } else {
+                self.removeVirtualTapIfNeeded()
+            }
+        }
+    }
+
+    /// Sets Mix-Minus on the Virtual Audio output bus (`FIX-09`).
+    public func setVirtualAudioMixMinus(_ enabled: Bool) {
+        stateLock.withLock {
+            _virtualAudioMixMinusEnabled = enabled
+        }
+        graphQueue.async { [weak self] in
+            guard let self, self.isGraphConfigured else { return }
+            self.reconcileStripsLocked()
+        }
+    }
+
+    /// Sets the single truthful active microphone device UID (`nil` = System Default) (`FIX-09`).
+    public func setActiveMicrophoneDevice(uniqueID: String?) {
+        let trimmed = uniqueID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        stateLock.withLock {
+            _selectedMicDeviceUniqueID = normalized
+        }
+        graphQueue.async { [weak self] in
+            guard let self, self.isGraphConfigured else { return }
+            self.refreshMicrophoneDeviceSelectionIfNeeded()
+        }
     }
 
     /// Explicitly requests macOS microphone permission from the user.
@@ -688,6 +756,9 @@ public final class AudioMixerEngine: @unchecked Sendable {
             self.reconcileStripsLocked()
             self.configureMicrophoneInputIfAvailable()
             self.installMasterTapIfNeeded()
+            if self.isVirtualAudioRoutingEnabled {
+                self.installVirtualTapIfNeeded()
+            }
 
             do {
                 self.engine.prepare()
@@ -699,6 +770,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
             } catch {
                 // Gracefully remain operational for pure DSP/metering even if no output device exists.
                 self.removeMasterTapIfNeeded()
+                self.removeVirtualTapIfNeeded()
                 self.removeMicrophoneTapIfNeeded()
                 self.stateLock.withLock {
                     self._isRunning = false
@@ -715,6 +787,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
                 player.stop()
             }
             self.removeMasterTapIfNeeded()
+            self.removeVirtualTapIfNeeded()
             self.removeMicrophoneTapIfNeeded()
             if self.engine.isRunning {
                 self.engine.stop()
@@ -879,7 +952,11 @@ public final class AudioMixerEngine: @unchecked Sendable {
             return _onMixedAudioBuffer
         }
 
-        feedVirtualAudioOutput(workingCopy)
+        let mixMinus = stateLock.withLock { _virtualAudioMixMinusEnabled }
+        let routeToVirtual = channelConfig.map { Self.shouldRouteChannelToVirtualOutput($0, mixMinusEnabled: mixMinus) } ?? true
+        if routeToVirtual {
+            feedVirtualAudioOutput(workingCopy)
+        }
 
         if let callback {
             let nowTime = AVAudioTime(hostTime: mach_absolute_time())
@@ -918,6 +995,11 @@ public final class AudioMixerEngine: @unchecked Sendable {
                     )
                     self.externalMeters[sbChannel.id] = Self.smoothMeter(previous: prev, incoming: mapped)
                 }
+            }
+
+            let durationSec = Double(buffer.frameLength) / max(8_000.0, buffer.format.sampleRate)
+            self.stateLock.withLock {
+                self._soundboardActiveUntil = max(self._soundboardActiveUntil, CFAbsoluteTimeGetCurrent() + durationSec + 0.6)
             }
 
             // Lazily ensure graph & engine are running if possible
@@ -1190,27 +1272,36 @@ public final class AudioMixerEngine: @unchecked Sendable {
         engine.attach(programBusMixer)
         engine.attach(programTapMixer)
         engine.attach(silentProgramSink)
+        engine.attach(virtualBusMixer)
+        engine.attach(virtualTapMixer)
+        engine.attach(silentVirtualSink)
         engine.attach(monitorBusMixer)
 
         engine.attach(soundboardEQ)
         engine.attach(soundboardDelay)
         engine.attach(soundboardProgramMixer)
+        engine.attach(soundboardVirtualMixer)
         engine.attach(soundboardMonitorMixer)
         for player in soundboardPlayers {
             engine.attach(player)
         }
 
         // Program bus -> programTapMixer -> silentProgramSink (vol=0) -> mainMixerNode
-        // (Pulls program mix through CoreAudio without feeding unmonitored mic audio to speakers)
         engine.connect(programBusMixer, to: programTapMixer, format: format)
         engine.connect(programTapMixer, to: silentProgramSink, format: format)
         silentProgramSink.outputVolume = 0.0
         engine.connect(silentProgramSink, to: engine.mainMixerNode, format: format)
 
+        // Mix-Minus Virtual bus -> virtualTapMixer -> silentVirtualSink (vol=0) -> mainMixerNode
+        engine.connect(virtualBusMixer, to: virtualTapMixer, format: format)
+        engine.connect(virtualTapMixer, to: silentVirtualSink, format: format)
+        silentVirtualSink.outputVolume = 0.0
+        engine.connect(silentVirtualSink, to: engine.mainMixerNode, format: format)
+
         // Monitor bus -> mainMixerNode -> outputNode (speakers / headphones)
         engine.connect(monitorBusMixer, to: engine.mainMixerNode, format: format)
 
-        // Soundboard chain -> split into both programBusMixer and monitorBusMixer
+        // Soundboard chain -> split into programBusMixer, virtualBusMixer, and monitorBusMixer
         for player in soundboardPlayers {
             engine.connect(player, to: soundboardEQ, format: format)
         }
@@ -1219,12 +1310,14 @@ public final class AudioMixerEngine: @unchecked Sendable {
             soundboardDelay,
             to: [
                 AVAudioConnectionPoint(node: soundboardProgramMixer, bus: 0),
+                AVAudioConnectionPoint(node: soundboardVirtualMixer, bus: 0),
                 AVAudioConnectionPoint(node: soundboardMonitorMixer, bus: 0)
             ],
             fromBus: 0,
             format: format
         )
         engine.connect(soundboardProgramMixer, to: programBusMixer, format: format)
+        engine.connect(soundboardVirtualMixer, to: virtualBusMixer, format: format)
         engine.connect(soundboardMonitorMixer, to: monitorBusMixer, format: format)
 
         isGraphConfigured = true
@@ -1244,15 +1337,19 @@ public final class AudioMixerEngine: @unchecked Sendable {
         }
 
         // Attach missing channel strips & update DSP on all strips
+        let mixMinusEnabled = stateLock.withLock { _virtualAudioMixMinusEnabled }
         for ch in currentChannels {
             let effGain = Self.effectiveGain(for: ch, in: currentChannels)
+            let routeToVirtual = Self.shouldRouteChannelToVirtualOutput(ch, mixMinusEnabled: mixMinusEnabled)
             if ch.kind == .soundboard {
                 applyChannelParams(
                     config: ch,
                     effectiveGain: effGain,
+                    routeToVirtualOutput: routeToVirtual,
                     eqNode: soundboardEQ,
                     delayNode: soundboardDelay,
                     programMixer: soundboardProgramMixer,
+                    virtualMixer: soundboardVirtualMixer,
                     monitorMixer: soundboardMonitorMixer,
                     alwaysMonitor: true
                 )
@@ -1273,9 +1370,11 @@ public final class AudioMixerEngine: @unchecked Sendable {
             applyChannelParams(
                 config: ch,
                 effectiveGain: effGain,
+                routeToVirtualOutput: routeToVirtual,
                 eqNode: strip.eqNode,
                 delayNode: strip.delayNode,
                 programMixer: strip.programGainMixer,
+                virtualMixer: strip.virtualGainMixer,
                 monitorMixer: strip.monitorGainMixer,
                 alwaysMonitor: false
             )
@@ -1285,6 +1384,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
         if !currentChannels.contains(where: { $0.kind == .soundboard }) {
             let anySolo = currentChannels.contains(where: { $0.isSolo })
             soundboardProgramMixer.outputVolume = anySolo ? 0.0 : 1.0
+            soundboardVirtualMixer.outputVolume = anySolo ? 0.0 : 1.0
             soundboardMonitorMixer.outputVolume = anySolo ? 0.0 : 1.0
         }
     }
@@ -1295,6 +1395,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
         engine.attach(strip.eqNode)
         engine.attach(strip.delayNode)
         engine.attach(strip.programGainMixer)
+        engine.attach(strip.virtualGainMixer)
         engine.attach(strip.monitorGainMixer)
 
         engine.connect(strip.sourceNode, to: strip.eqNode, format: format)
@@ -1303,12 +1404,14 @@ public final class AudioMixerEngine: @unchecked Sendable {
             strip.delayNode,
             to: [
                 AVAudioConnectionPoint(node: strip.programGainMixer, bus: 0),
+                AVAudioConnectionPoint(node: strip.virtualGainMixer, bus: 0),
                 AVAudioConnectionPoint(node: strip.monitorGainMixer, bus: 0)
             ],
             fromBus: 0,
             format: format
         )
         engine.connect(strip.programGainMixer, to: programBusMixer, format: format)
+        engine.connect(strip.virtualGainMixer, to: virtualBusMixer, format: format)
         engine.connect(strip.monitorGainMixer, to: monitorBusMixer, format: format)
     }
 
@@ -1317,21 +1420,25 @@ public final class AudioMixerEngine: @unchecked Sendable {
         engine.disconnectNodeOutput(strip.eqNode)
         engine.disconnectNodeOutput(strip.delayNode)
         engine.disconnectNodeOutput(strip.programGainMixer)
+        engine.disconnectNodeOutput(strip.virtualGainMixer)
         engine.disconnectNodeOutput(strip.monitorGainMixer)
 
         engine.detach(strip.sourceNode)
         engine.detach(strip.eqNode)
         engine.detach(strip.delayNode)
         engine.detach(strip.programGainMixer)
+        engine.detach(strip.virtualGainMixer)
         engine.detach(strip.monitorGainMixer)
     }
 
     private func applyChannelParams(
         config: AudioChannelConfig,
         effectiveGain: Float,
+        routeToVirtualOutput: Bool,
         eqNode: AVAudioUnitEQ,
         delayNode: AVAudioUnitDelay,
         programMixer: AVAudioMixerNode,
+        virtualMixer: AVAudioMixerNode,
         monitorMixer: AVAudioMixerNode,
         alwaysMonitor: Bool
     ) {
@@ -1353,7 +1460,11 @@ public final class AudioMixerEngine: @unchecked Sendable {
         // Stereo pan (-1.0 ... 1.0)
         let clampedPan = Float(max(-1.0, min(1.0, config.pan)))
         programMixer.pan = clampedPan
+        virtualMixer.pan = clampedPan
         monitorMixer.pan = clampedPan
+
+        // Mix-Minus Virtual Audio bus routing (FIX-09)
+        virtualMixer.outputVolume = routeToVirtualOutput ? programMixer.outputVolume : 0.0
 
         // Monitor routing (prevents microphone acoustic feedback unless explicitly enabled)
         let shouldMonitor = alwaysMonitor || config.monitorOutput
@@ -1384,9 +1495,10 @@ public final class AudioMixerEngine: @unchecked Sendable {
         guard !isMicTapInstalled else { return }
         guard Self.canAccessMicrophoneHardware() else { return }
 
-        // Apply selected microphone device UID if configured
+        // Single truthful microphone hardware device selection (FIX-09):
+        // Explicit project-level `selectedMicrophoneDeviceUniqueID` wins; fall back to legacy first mic strip UID.
         let preferredUID = stateLock.withLock {
-            channels.first(where: { $0.kind == .microphone })?.deviceUniqueID
+            _selectedMicDeviceUniqueID ?? channels.first(where: { $0.kind == .microphone })?.deviceUniqueID
         }
         if let uid = preferredUID, !uid.isEmpty {
             setInputHardwareDevice(uniqueID: uid)
@@ -1412,7 +1524,7 @@ public final class AudioMixerEngine: @unchecked Sendable {
     private func refreshMicrophoneDeviceSelectionIfNeeded() {
         guard isMicTapInstalled, engine.isRunning else { return }
         let desiredUID = stateLock.withLock {
-            channels.first(where: { $0.kind == .microphone })?.deviceUniqueID
+            _selectedMicDeviceUniqueID ?? channels.first(where: { $0.kind == .microphone })?.deviceUniqueID
         }
         guard desiredUID != activeMicDeviceUniqueID else { return }
 
@@ -1624,6 +1736,38 @@ public final class AudioMixerEngine: @unchecked Sendable {
         isMasterTapInstalled = false
     }
 
+    private func installVirtualTapIfNeeded() {
+        guard !isVirtualTapInstalled else { return }
+        virtualTapMixer.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: Self.processingFormat
+        ) { [weak self] buffer, _ in
+            guard let self, buffer.frameLength > 0 else { return }
+            self.processVirtualTapBuffer(buffer)
+        }
+        isVirtualTapInstalled = true
+    }
+
+    private func removeVirtualTapIfNeeded() {
+        guard isVirtualTapInstalled else { return }
+        virtualTapMixer.removeTap(onBus: 0)
+        isVirtualTapInstalled = false
+    }
+
+    private func processVirtualTapBuffer(_ buffer: AVAudioPCMBuffer) {
+        let (muted, vol, routingOn) = stateLock.withLock {
+            (_isMasterMuted, _masterVolume, _isVirtualAudioRoutingEnabled)
+        }
+        guard routingOn, let outputBuffer = Self.copyPCMBuffer(buffer) else { return }
+        let masterGain: Float = muted ? 0.0 : Float(max(0.0, min(2.0, vol)))
+        if masterGain != 1.0 {
+            Self.scalePCMBuffer(outputBuffer, gain: masterGain)
+        }
+        Self.applyPeakLimiter(outputBuffer, ceiling: 0.98)
+        feedVirtualAudioOutput(outputBuffer)
+    }
+
     private func processMasterTapBuffer(_ buffer: AVAudioPCMBuffer, time: AVAudioTime) {
         let (muted, vol, callback) = stateLock.withLock {
             (_isMasterMuted, _masterVolume, _onMixedAudioBuffer)
@@ -1645,7 +1789,6 @@ public final class AudioMixerEngine: @unchecked Sendable {
             _masterMeter = Self.smoothMeter(previous: _masterMeter, incoming: incoming)
         }
 
-        feedVirtualAudioOutput(outputBuffer)
         callback?(outputBuffer, time)
     }
 

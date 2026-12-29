@@ -8,11 +8,96 @@ public final class SourceManager {
     private var providers: [UUID: VideoFrameProvider] = [:]
     private var _onSystemAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
     private var _onMediaAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+    private var _onSystemAudioFromSource: ((UUID, CMSampleBuffer) -> Void)?
+    private var _onMediaAudioFromSource: ((UUID, CMSampleBuffer) -> Void)?
     private var _onFrameArrived: ((UUID) -> Void)?
+    private var _onTargetLost: ((SourceTargetLossInfo) -> Void)?
     private var preferredCaptureWidth: Int32 = 1920
     private var preferredCaptureHeight: Int32 = 1080
     private var preferredCaptureFPS: Double = 60.0
     public let uvcController = UVCController()
+
+    /// Invoked whenever a screen/window/webcam target disappears instead of substituting another source (FIX-01).
+    public var onTargetLost: ((SourceTargetLossInfo) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onTargetLost
+        }
+        set {
+            lock.lock()
+            _onTargetLost = newValue
+            let snapshot = Array(providers.values)
+            lock.unlock()
+            for provider in snapshot {
+                if let screen = provider as? ScreenCaptureSourceProvider {
+                    screen.onTargetLost = newValue
+                } else if let cam = provider as? WebcamSourceProvider {
+                    cam.onTargetLost = newValue
+                }
+            }
+        }
+    }
+
+    /// Per-source system audio callback carrying `sourceID` for OPT-01 demand-driven audio gating.
+    public var onSystemAudioFromSource: ((UUID, CMSampleBuffer) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onSystemAudioFromSource
+        }
+        set {
+            lock.lock()
+            _onSystemAudioFromSource = newValue
+            let legacy = _onSystemAudioSampleBuffer
+            let snapshot = Array(providers)
+            lock.unlock()
+            for (id, provider) in snapshot {
+                if let screen = provider as? ScreenCaptureSourceProvider {
+                    screen.onAudioSampleBuffer = Self.combineAudioCallbacks(sourceID: id, perSource: newValue, legacy: legacy)
+                }
+            }
+        }
+    }
+
+    /// Per-source media audio callback carrying `sourceID` for OPT-01 demand-driven audio gating.
+    public var onMediaAudioFromSource: ((UUID, CMSampleBuffer) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onMediaAudioFromSource
+        }
+        set {
+            lock.lock()
+            _onMediaAudioFromSource = newValue
+            let legacy = _onMediaAudioSampleBuffer
+            let snapshot = Array(providers)
+            lock.unlock()
+            for (id, provider) in snapshot {
+                if let media = provider as? MediaAndPlaylistProvider {
+                    media.onAudioSampleBuffer = Self.combineAudioCallbacks(sourceID: id, perSource: newValue, legacy: legacy)
+                }
+            }
+        }
+    }
+
+    private static func combineAudioCallbacks(
+        sourceID: UUID,
+        perSource: ((UUID, CMSampleBuffer) -> Void)?,
+        legacy: ((CMSampleBuffer) -> Void)?
+    ) -> ((CMSampleBuffer) -> Void)? {
+        if perSource == nil && legacy == nil { return nil }
+        return { sb in
+            perSource?(sourceID, sb)
+            legacy?(sb)
+        }
+    }
+
+    public var activeProviderIDs: Set<UUID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(providers.keys)
+    }
 
     /// Invoked directly on capture queues whenever a webcam or screen provider delivers a new frame.
     public var onFrameArrived: ((UUID) -> Void)? {
@@ -94,7 +179,10 @@ public final class SourceManager {
         lock.lock()
         let audioCallback = _onSystemAudioSampleBuffer
         let mediaAudioCallback = _onMediaAudioSampleBuffer
+        let perSourceSysAudio = _onSystemAudioFromSource
+        let perSourceMediaAudio = _onMediaAudioFromSource
         let frameCallback = _onFrameArrived
+        let targetLostCallback = _onTargetLost
         let capW = preferredCaptureWidth
         let capH = preferredCaptureHeight
         let capFPS = preferredCaptureFPS
@@ -109,17 +197,22 @@ public final class SourceManager {
 
         // 2. Create new or update existing sources
         for config in configs {
+            let sysCB = Self.combineAudioCallbacks(sourceID: config.id, perSource: perSourceSysAudio, legacy: audioCallback)
+            let medCB = Self.combineAudioCallbacks(sourceID: config.id, perSource: perSourceMediaAudio, legacy: mediaAudioCallback)
             if let existing = providers[config.id] {
                 if Self.provider(existing, matchesKind: config.kind) {
                     if let screenProvider = existing as? ScreenCaptureSourceProvider {
-                        screenProvider.onAudioSampleBuffer = audioCallback
+                        screenProvider.onAudioSampleBuffer = sysCB
                         screenProvider.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        screenProvider.onTargetLost = targetLostCallback
+                        screenProvider.setTargetCaptureFPS(Int(capFPS))
                     } else if let camProvider = existing as? WebcamSourceProvider {
                         camProvider.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        camProvider.onTargetLost = targetLostCallback
                     } else if let mobileProvider = existing as? MobileCompanionServer {
                         mobileProvider.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                     } else if let mediaProvider = existing as? MediaAndPlaylistProvider {
-                        mediaProvider.onAudioSampleBuffer = mediaAudioCallback
+                        mediaProvider.onAudioSampleBuffer = medCB
                         mediaProvider.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                     }
                     if existing.config != config {
@@ -127,12 +220,15 @@ public final class SourceManager {
                     }
                 } else {
                     toStop.append(existing)
-                    let replacement = Self.makeProvider(for: config, audioCallback: audioCallback, mediaAudioCallback: mediaAudioCallback)
+                    let replacement = Self.makeProvider(for: config, audioCallback: sysCB, mediaAudioCallback: medCB)
                     if let cam = replacement as? WebcamSourceProvider {
                         cam.setPreferredCapture(maxWidth: capW, maxHeight: capH, maxFPS: capFPS)
                         cam.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        cam.onTargetLost = targetLostCallback
                     } else if let screen = replacement as? ScreenCaptureSourceProvider {
+                        screen.setTargetCaptureFPS(Int(capFPS))
                         screen.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        screen.onTargetLost = targetLostCallback
                     } else if let mobile = replacement as? MobileCompanionServer {
                         mobile.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                     } else if let media = replacement as? MediaAndPlaylistProvider {
@@ -144,12 +240,15 @@ public final class SourceManager {
                     }
                 }
             } else {
-                let created = Self.makeProvider(for: config, audioCallback: audioCallback, mediaAudioCallback: mediaAudioCallback)
+                let created = Self.makeProvider(for: config, audioCallback: sysCB, mediaAudioCallback: medCB)
                 if let cam = created as? WebcamSourceProvider {
                     cam.setPreferredCapture(maxWidth: capW, maxHeight: capH, maxFPS: capFPS)
                     cam.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                    cam.onTargetLost = targetLostCallback
                 } else if let screen = created as? ScreenCaptureSourceProvider {
+                    screen.setTargetCaptureFPS(Int(capFPS))
                     screen.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                    screen.onTargetLost = targetLostCallback
                 } else if let mobile = created as? MobileCompanionServer {
                     mobile.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                 } else if let media = created as? MediaAndPlaylistProvider {
@@ -199,22 +298,49 @@ public final class SourceManager {
         }
     }
 
+    /// Updates only the capture FPS ceiling on active cameras & screen captures (`OPT-03`).
+    public func setTargetCaptureFPS(_ fps: Int) {
+        let clamped = Double(max(15, min(60, fps)))
+        lock.lock()
+        guard abs(preferredCaptureFPS - clamped) > 0.5 else {
+            lock.unlock()
+            return
+        }
+        preferredCaptureFPS = clamped
+        let capW = preferredCaptureWidth
+        let capH = preferredCaptureHeight
+        let webcams = providers.values.compactMap { $0 as? WebcamSourceProvider }
+        let screens = providers.values.compactMap { $0 as? ScreenCaptureSourceProvider }
+        lock.unlock()
+
+        for cam in webcams {
+            cam.setPreferredCapture(maxWidth: capW, maxHeight: capH, maxFPS: clamped)
+        }
+        for screen in screens {
+            screen.setTargetCaptureFPS(Int(clamped))
+        }
+    }
+
     /// Tunes webcam capture ceilings to match the active studio resolution & frame rate
     /// (1080p@60 for 720p/1080p canvases; full 4K@60 for 1440p/4K canvases).
     public func setPreferredCapture(resolution: OutputResolution, fps: Int) {
         let capW: Int32 = resolution.width > 1920 ? 3840 : 1920
         let capH: Int32 = resolution.height > 1080 ? 2160 : 1080
-        let capFPS: Double = Double(max(30, min(60, fps)))
+        let capFPS: Double = Double(max(15, min(60, fps)))
 
         lock.lock()
         preferredCaptureWidth = capW
         preferredCaptureHeight = capH
         preferredCaptureFPS = capFPS
         let webcams = providers.values.compactMap { $0 as? WebcamSourceProvider }
+        let screens = providers.values.compactMap { $0 as? ScreenCaptureSourceProvider }
         lock.unlock()
 
         for cam in webcams {
             cam.setPreferredCapture(maxWidth: capW, maxHeight: capH, maxFPS: capFPS)
+        }
+        for screen in screens {
+            screen.setTargetCaptureFPS(Int(capFPS))
         }
     }
 

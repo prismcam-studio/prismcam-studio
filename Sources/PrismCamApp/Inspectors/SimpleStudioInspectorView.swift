@@ -4,134 +4,359 @@ import UniformTypeIdentifiers
 import PrismCamCore
 import PrismCamRender
 
-/// Calm, Apple-native Simple Mode studio inspector putting the 4 everyday webcam &
-/// presentation controls upfront (AI Auto-Tune, Neural Engine Virtual BG, Color & .cube LUTs,
-/// Camera/Screen/1080p Auto-Size/Live Drawing) while Pro Mode remains 1 click away.
+/// Focused Simple Mode inspector organized strictly around everyday video calls and presentations:
+/// 1. Camera & Virtual Camera (device picker, honest status, Check Setup, Privacy Hold)
+/// 2. Present (single primary Share Window/Screen or Return to Camera CTA, layouts, 1080p auto-size, pen)
+/// 3. Look & Background (Virtual Background, Exposure/Warmth, inline Auto-Tune + Undo, .cube LUT)
 public struct SimpleStudioInspectorView: View {
     @ObservedObject private var engine: StudioEngine
-    @State private var showingAIDirectorSheet: Bool = false
     @State private var lutErrorMessage: String?
 
     public init(engine: StudioEngine) {
         self.engine = engine
     }
 
+    private var activeSceneScreenSourceIndex: Int? {
+        guard let preset = engine.editingPreset else { return nil }
+        let visibleIDs = Set(preset.layers.filter(\.isVisible).map(\.sourceID))
+        return engine.project.sources.firstIndex(where: { src in
+            visibleIDs.contains(src.id) &&
+            (src.kind == .screenDisplay || src.kind == .appWindow || src.kind == .screenRegion)
+        })
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                aiDirectorCard
-
-                if let camLayer = engine.primaryCameraLayerBinding {
-                    virtualBackgroundCard(camLayer)
-                    colorAndLUTCard(camLayer)
+                if !engine.lostSourceAlerts.isEmpty {
+                    lostSourceAlertsSection
                 }
 
-                cameraAndPresentationCard
-                proUpgradeFooterCard
+                cameraAndVirtualCamCard
+                presentationCard
+
+                if let camLayer = engine.primaryCameraLayerBinding {
+                    lookAndBackgroundCard(camLayer)
+                }
             }
             .padding(12)
         }
-        .sheet(isPresented: $showingAIDirectorSheet) {
-            AIStudioDirectorSheet(engine: engine)
+    }
+
+    // MARK: - Lost Source Privacy Recovery Banner (FIX-01)
+
+    private var lostSourceAlertsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(engine.lostSourceAlerts) { alert in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("\(alert.sourceName) unavailable")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Spacer()
+                        Button {
+                            engine.dismissLostSourceAlert(sourceID: alert.sourceID)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("\(alert.missingTargetLabel) closed or disconnected. Output paused to protect privacy.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !alert.candidates.isEmpty {
+                        ForEach(alert.candidates.prefix(3)) { candidate in
+                            Button {
+                                engine.confirmSourceReplacement(sourceID: alert.sourceID, candidate: candidate)
+                            } label: {
+                                HStack {
+                                    Text("Switch to \(candidate.label)")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+            }
         }
     }
 
-    // MARK: - 1. AI Picture & Studio Director
+    // MARK: - 1. Camera & Virtual Camera
 
-    private var aiDirectorCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles.tv")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text("AI Picture & Studio Director")
-                    .font(.system(size: 12.5, weight: .bold))
+    private var cameraAndVirtualCamCard: some View {
+        let webcamIndex = engine.project.sources.firstIndex(where: { $0.kind == .webcam })
+        let vcamStatus = engine.telemetry.virtualCameraViewerStatus
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Camera & Virtual Camera")
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if engine.isMCPServerRunning {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(engine.activeMCPClientName != nil ? Color.cyan : Color.green)
-                            .frame(width: 6, height: 6)
-                        Text(engine.activeMCPClientName != nil ? "AI ACTIVE" : "MCP LIVE")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundStyle(engine.activeMCPClientName != nil ? Color.cyan : Color.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((engine.activeMCPClientName != nil ? Color.cyan : Color.green).opacity(0.16), in: Capsule())
-                    .help(
-                        engine.activeMCPClientName.map { "\($0) is connected over the private local MCP socket" }
-                            ?? "Local MCP server listening on private local Unix socket"
-                    )
-                } else if engine.project.mcpServerEnabled {
-                    Text("MCP ERROR")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color.orange)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.16), in: Capsule())
-                        .help(engine.mcpServer.lastError ?? "Local MCP server failed to bind private local socket")
-                } else {
-                    Text("ON-DEVICE")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .help("1-Click Auto-Tune runs locally on Apple Silicon (no cloud required). Click AI Director… to enable MCP.")
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(vcamDotColor(vcamStatus))
+                        .frame(width: 7, height: 7)
+                    Text(engine.project.virtualCameraEnabled ? vcamStatus.shortLabel : "Camera Off")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
             }
 
-            Text("Instant Apple Vision Auto-Tune · Local MCP (Claude / Cursor / Antigravity) · Ollama")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let camIdx = webcamIndex, !engine.cameras.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Camera")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Camera", selection: Binding(
+                        get: { engine.project.sources[camIdx].deviceUniqueID ?? engine.cameras.first?.uniqueID ?? "" },
+                        set: { newID in
+                            engine.project.sources[camIdx].deviceUniqueID = newID
+                            engine.applySavedDeviceLookPresetIfAvailable(for: engine.project.sources[camIdx].id)
+                            engine.syncAllSources()
+                        }
+                    )) {
+                        ForEach(engine.cameras) { cam in
+                            Text(cam.name).tag(cam.uniqueID)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(maxWidth: 220)
+                }
+            }
 
             HStack(spacing: 8) {
                 Button {
-                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio)
+                    Task { await engine.runSetupCheck() }
                 } label: {
-                    Label("Auto-Tune", systemImage: "wand.and.stars")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-
-                Button("AI Director…") {
-                    showingAIDirectorSheet = true
+                    HStack(spacing: 5) {
+                        if engine.isRunningSetupCheck {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(engine.isRunningSetupCheck ? "Checking…" : "Check Setup")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .controlSize(.small)
+                .disabled(engine.isRunningSetupCheck)
 
-                if engine.canRevertAILook {
-                    Button {
-                        engine.revertAILookRecipe()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
+                Button {
+                    engine.togglePrivacyHold()
+                } label: {
+                    Label(
+                        engine.isPrivacyHoldActive ? "Resume Camera" : "Privacy Hold",
+                        systemImage: engine.isPrivacyHoldActive ? "play.fill" : "eye.slash"
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(engine.isPrivacyHoldActive ? .orange : nil)
+                .controlSize(.small)
+            }
+
+            if let check = engine.lastSetupCheckResult {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: check.passed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(check.passed ? .green : .orange)
+                        Text(check.summary)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(.bordered)
+                    ForEach(check.guidance, id: \.self) { tip in
+                        Text("• \(tip)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill((check.passed ? Color.green : Color.orange).opacity(0.10))
+                )
+            }
+        }
+        .padding(12)
+        .background(cardBackground)
+    }
+
+    // MARK: - 2. Present (Single Primary CTA Above the Fold)
+
+    private var presentationCard: some View {
+        let isPresenting = activeSceneScreenSourceIndex != nil
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Present")
+                .font(.system(size: 12, weight: .semibold))
+
+            if isPresenting {
+                HStack(spacing: 8) {
+                    Button {
+                        engine.returnToCameraScene()
+                    } label: {
+                        Label("Return to Camera", systemImage: "video.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
-                    .help("Revert last Auto-Tune / AI Director look")
+
+                    shareSourceMenu(isPrimary: false)
+                }
+            } else {
+                shareSourceMenu(isPrimary: true)
+            }
+
+            let layouts: [(title: String, icon: String, tpl: LayoutTemplate)] = [
+                ("Single", "rectangle", .singleFull),
+                ("PiP", "pip.fill", .pipBottomRight),
+                ("Split", "rectangle.split.2x1", .splitHorizontal),
+                ("Bubble", "person.crop.circle", .presenterBubble)
+            ]
+            HStack(spacing: 6) {
+                ForEach(layouts, id: \.tpl) { item in
+                    Button {
+                        engine.applyLayoutTemplate(item.tpl)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 10.5))
+                            Text(item.title)
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let scrIdx = activeSceneScreenSourceIndex,
+               engine.project.sources.indices.contains(scrIdx) {
+                Toggle("Auto-size presentation to 1080p", isOn: Binding(
+                    get: { engine.project.sources[scrIdx].autoFit1080p },
+                    set: { newVal in
+                        engine.project.sources[scrIdx].autoFit1080p = newVal
+                        engine.syncAllSources()
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+            }
+
+            HStack {
+                Toggle("Live Pen", isOn: Binding(
+                    get: { engine.isCanvasDrawModeActive },
+                    set: { enabled in
+                        engine.isCanvasDrawModeActive = enabled
+                        if enabled {
+                            engine.project.overlays.annotationEnabled = true
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+
+                Spacer()
+
+                if !engine.project.overlays.annotations.isEmpty {
+                    Button("Clear Drawing") {
+                        engine.project.overlays.annotations.removeAll()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
                 }
             }
         }
         .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.accentColor.opacity(0.07))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .stroke(Color.accentColor.opacity(0.28), lineWidth: 1)
-                )
-        )
+        .background(cardBackground)
     }
 
-    // MARK: - 2. Neural Engine Virtual Background
+    @ViewBuilder
+    private func shareSourceMenu(isPrimary: Bool) -> some View {
+        Menu {
+            if !engine.displays.isEmpty {
+                Section("Displays") {
+                    ForEach(engine.displays) { display in
+                        Button("\(display.name) (\(display.width)×\(display.height))") {
+                            engine.shareScreenWithPresenterBubble(displayID: display.displayID)
+                        }
+                    }
+                }
+            } else {
+                Button("Share Primary Display") {
+                    engine.shareScreenWithPresenterBubble()
+                }
+            }
 
-    private func virtualBackgroundCard(_ layer: Binding<SceneLayer>) -> some View {
+            if !engine.windows.isEmpty {
+                Section("Open Windows") {
+                    ForEach(engine.windows.prefix(12)) { win in
+                        let title = win.title.isEmpty ? win.appName : "\(win.appName) — \(win.title)"
+                        Button(title) {
+                            engine.shareScreenWithPresenterBubble(window: win)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Refresh Windows & Displays") {
+                Task { await engine.refreshDevicesAndScreens(allowScreenPermissionProbe: true) }
+            }
+        } label: {
+            Label(
+                isPrimary ? "Share Window or Screen" : "Switch…",
+                systemImage: "rectangle.inset.filled.and.person.filled"
+            )
+            .font(.system(size: 11.5, weight: .semibold))
+            .frame(maxWidth: isPrimary ? .infinity : nil)
+        }
+        .menuStyle(.borderedButton)
+        .tint(isPrimary ? .accentColor : nil)
+        .controlSize(.regular)
+    }
+
+    // MARK: - 3. Look & Background
+
+    private func lookAndBackgroundCard(_ layer: Binding<SceneLayer>) -> some View {
         let mode = layer.wrappedValue.virtualBackground.mode
-        let isActive = mode != .off
+        let color = layer.wrappedValue.color
+        let lutPath = color.customLUTPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasLUT = !lutPath.isEmpty
         let quickModes: [(label: String, mode: VirtualBackgroundMode)] = [
             ("Off", .off),
             ("Blur", .blur),
@@ -141,17 +366,21 @@ public struct SimpleStudioInspectorView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Neural Engine Virtual BG", systemImage: "person.and.background.dotted")
-                    .font(.system(size: 12.5, weight: .bold))
+                Text("Look & Background")
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                Text(isActive ? mode.rawValue.uppercased() : "OFF")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(isActive ? Color.green : .secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((isActive ? Color.green : Color.secondary).opacity(0.16), in: Capsule())
+                if !color.isIdentity {
+                    Button("Reset Look") {
+                        layer.color.wrappedValue = ColorAdjustment()
+                        lutErrorMessage = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                }
             }
 
+            // Virtual Background Mode Strip
             HStack(spacing: 6) {
                 ForEach(quickModes, id: \.mode) { item in
                     let selected = mode == item.mode
@@ -159,11 +388,11 @@ public struct SimpleStudioInspectorView: View {
                         layer.virtualBackground.mode.wrappedValue = item.mode
                     } label: {
                         Text(item.label)
-                            .font(.system(size: 11, weight: selected ? .bold : .medium))
+                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                            .frame(height: 28)
                             .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(selected ? Color.accentColor : Color.primary.opacity(0.06))
                             )
                             .foregroundStyle(selected ? .white : .primary)
@@ -182,7 +411,7 @@ public struct SimpleStudioInspectorView: View {
             } else if mode == .builtInStudio {
                 HStack(spacing: 8) {
                     Text("Backdrop")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Picker("Studio Backdrop", selection: layer.virtualBackground.builtInBackdrop) {
@@ -196,49 +425,51 @@ public struct SimpleStudioInspectorView: View {
                 }
             }
 
-            Button {
-                engine.openProTab(.background)
-            } label: {
-                HStack(spacing: 4) {
-                    Text("Custom Image, Video & Green Screen")
-                        .font(.system(size: 10.5, weight: .medium))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
+            Divider()
+
+            // Inline 1-Click On-Device Auto-Tune + Live Before/After + Undo (no modal, no JSON copy/paste!)
+            HStack(spacing: 6) {
+                Button {
+                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio)
+                } label: {
+                    Label("Auto-Tune", systemImage: "slider.horizontal.below.square.and.square.filled")
+                        .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(12)
-        .background(cardBackground)
-    }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
-    // MARK: - 3. Color Look & Custom .cube 3D LUT
+                if engine.canRevertAILook {
+                    Toggle("Before", isOn: Binding(
+                        get: { engine.isComparingOriginalLook },
+                        set: { engine.setCompareOriginalLook($0) }
+                    ))
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .font(.system(size: 10.5, weight: .medium))
 
-    private func colorAndLUTCard(_ layer: Binding<SceneLayer>) -> some View {
-        let color = layer.wrappedValue.color
-        let lutPath = color.customLUTPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasLUT = !lutPath.isEmpty
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Color & .cube 3D LUT", systemImage: "camera.filters")
-                    .font(.system(size: 12.5, weight: .bold))
-                Spacer()
-                if !color.isIdentity {
-                    Button("Reset") {
-                        layer.color.wrappedValue = ColorAdjustment()
-                        lutErrorMessage = nil
+                    Button {
+                        engine.revertAILookRecipe()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Undo Auto-Tune")
                 }
+
+                Spacer()
+
+                Button("Save for Camera") {
+                    engine.saveDeviceLookPresetForActiveCamera()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 8) {
-                Text("Studio Look")
-                    .font(.system(size: 11, weight: .medium))
+                Text("Preset")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("Studio Look", selection: layer.color.filterPreset) {
@@ -265,13 +496,11 @@ public struct SimpleStudioInspectorView: View {
                 formatted: String(format: "%+.2f", color.temperature)
             )
 
-            Divider()
-
             if hasLUT {
                 HStack(spacing: 6) {
                     Image(systemName: "cube.transparent")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(.secondary)
                     Text(URL(fileURLWithPath: lutPath).lastPathComponent)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .lineLimit(1)
@@ -298,15 +527,12 @@ public struct SimpleStudioInspectorView: View {
                 )
             } else {
                 HStack {
-                    Text("Custom 3D LUT")
-                        .font(.system(size: 11, weight: .medium))
+                    Text("3D LUT (.cube)")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button {
+                    Button("Import .cube…") {
                         pickCubeLUT(into: layer)
-                    } label: {
-                        Label("Import .cube…", systemImage: "square.and.arrow.down")
-                            .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -318,167 +544,46 @@ public struct SimpleStudioInspectorView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.red)
             }
+
+            Button {
+                engine.openProTab(.background)
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Custom Image, Video & Chroma Key")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
         }
         .padding(12)
-        .background(cardBackground)
-    }
-
-    // MARK: - 4. Camera, Screen Presentation & Whiteboard
-
-    private var cameraAndPresentationCard: some View {
-        let webcamIndex = engine.project.sources.firstIndex(where: { $0.kind == .webcam })
-        let screenIndex = engine.project.sources.firstIndex(where: {
-            $0.kind == .screenDisplay || $0.kind == .appWindow || $0.kind == .screenRegion
-        })
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Camera & Presentation", systemImage: "display")
-                    .font(.system(size: 12.5, weight: .bold))
-                Spacer()
-                Text("1080p Smart Fit")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let camIdx = webcamIndex, !engine.cameras.isEmpty {
-                HStack(spacing: 8) {
-                    Text("Camera")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Camera", selection: Binding(
-                        get: { engine.project.sources[camIdx].deviceUniqueID ?? engine.cameras.first?.uniqueID ?? "" },
-                        set: { newID in
-                            engine.project.sources[camIdx].deviceUniqueID = newID
-                            engine.syncAllSources()
-                        }
-                    )) {
-                        ForEach(engine.cameras) { cam in
-                            Text(cam.name).tag(cam.uniqueID)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                    .frame(maxWidth: 210)
-                }
-            }
-
-            // Compact 1-click Layout Templates
-            let layouts: [(title: String, icon: String, tpl: LayoutTemplate)] = [
-                ("Single", "rectangle", .singleFull),
-                ("PiP", "pip.fill", .pipBottomRight),
-                ("Split", "rectangle.split.2x1", .splitHorizontal),
-                ("Bubble", "person.crop.circle", .presenterBubble)
-            ]
-            HStack(spacing: 6) {
-                ForEach(layouts, id: \.tpl) { item in
-                    Button {
-                        engine.applyLayoutTemplate(item.tpl)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 10.5))
-                            Text(item.title)
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Divider()
-
-            if let scrIdx = screenIndex {
-                Toggle("Auto-size presentation to 1080p", isOn: Binding(
-                    get: { engine.project.sources[scrIdx].autoFit1080p },
-                    set: { newVal in
-                        engine.project.sources[scrIdx].autoFit1080p = newVal
-                        engine.syncAllSources()
-                    }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.system(size: 11.5, weight: .medium))
-            } else {
-                Button {
-                    engine.shareScreenWithPresenterBubble()
-                } label: {
-                    Label("Share Screen (Auto-Fit 1080p + PiP)", systemImage: "rectangle.inset.filled.and.person.filled")
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            HStack {
-                Toggle("Live Whiteboard Pen", isOn: Binding(
-                    get: { engine.isCanvasDrawModeActive },
-                    set: { enabled in
-                        engine.isCanvasDrawModeActive = enabled
-                        if enabled {
-                            engine.project.overlays.annotationEnabled = true
-                        }
-                    }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.system(size: 11.5, weight: .medium))
-
-                if !engine.project.overlays.annotations.isEmpty {
-                    Button("Clear") {
-                        engine.project.overlays.annotations.removeAll()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(12)
-        .background(cardBackground)
-    }
-
-    // MARK: - Pro Mode Discovery Footer
-
-    private var proUpgradeFooterCard: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Need full studio controls?")
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text("UVC hardware, Chroma Key, Audio Mixer, Multi-RTMP, Slides, NDI & Hotkeys.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-            Button("Open Pro") {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    engine.project.interfaceMode = .pro
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(11)
         .background(cardBackground)
     }
 
     // MARK: - Helpers
 
+    private func vcamDotColor(_ status: VirtualCameraViewerStatus) -> Color {
+        guard engine.project.virtualCameraEnabled else { return .secondary }
+        switch status {
+        case .inUse: return .green
+        case .ready, .viewerStatusUnknown: return .blue
+        case .stalled: return .orange
+        case .disconnected: return .red
+        case .off: return .secondary
+        }
+    }
+
     private func simpleSlider(title: String, value: Binding<Double>, range: ClosedRange<Double>, formatted: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(title)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(formatted)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
             }
             Slider(value: value, in: range)
@@ -509,11 +614,11 @@ public struct SimpleStudioInspectorView: View {
     }
 
     private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .fill(Color.primary.opacity(0.045))
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color.primary.opacity(0.04))
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(Color.primary.opacity(0.085), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
     }
 }

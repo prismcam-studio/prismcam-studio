@@ -24,11 +24,17 @@ Run this checklist on a real Apple Silicon Mac with the **exact CI-built, Apple-
   - Open **`PrismCam Studio Virtual Camera`** and confirm live changing video frames stream smoothly (not stuck on the static standby card).
 - [ ] **Zero-idle `'prsc'` active-client property (`4cc_prsc_glob_0000`)**:
   - Confirm CMIO property `'prsc'` reports `"0"` when idle, `"1"` while a video app is open, and `"0"` after closing.
-- [ ] **Extension sandbox log & mid-session kill-recovery**:
+- [ ] **Extension sandbox log & forced-kill (`SIGKILL`) honesty check**:
   - Stream live video from `PrismCam Studio Virtual Camera` while capturing `/usr/bin/log stream --level debug` for `dev.aimickyj.prismcam.cameraextension` and `dev.aimickyj.prismcam`.
-  - Force-kill the extension mid-stream (`sudo pkill -9 -f prismcam.cameraextension`) without restarting PrismCam Studio.
-  - Confirm `PrismCam Studio` automatically reconnects and live video resumes without app restart.
+  - Force-kill the extension mid-stream (`sudo pkill -9 -f prismcam.cameraextension`).
+  - Confirm `PrismCam Studio`'s toolbar status honestly switches to **`Disconnected`** with clear relaunch guidance (on macOS 27, already-running apps lose the respawned CoreMediaIO DAL device until relaunched, while newly launched apps see live video immediately; normal queue-stall reconnects without restart).
   - Note whether `_cmiodalassistants` logged `Verified CMIO sink client signature` or `CMIO sandbox restricted ...` so `CHANGELOG.md` and docs stay accurate.
+- [ ] **10-Second Check Setup, Privacy Hold & Menu Bar Quick Control**:
+  - Run **Check Setup** in Simple Mode and confirm it reports live non-frozen motion, first-frame latency, negotiated resolution, and active microphone.
+  - Toggle **Privacy Hold** (toolbar & Menu Bar Quick Control) and confirm the virtual camera switches to `"Back Shortly"` and pauses PrismCam audio, then restores cleanly on resume.
+- [ ] **Recording Pause/Resume & Safe Quit Finalization**:
+  - Record for 5 s, Pause for 3 s, Resume for 5 s, and either Stop or press `⌘Q` directly while recording.
+  - Open the resulting `.mp4` in QuickTime Player / `ffprobe` and verify smooth video + locked A/V sync across the pause and clean finalization with zero corruption.
 
 ## 3. Native Local MCP Bridge (`--mcp-bridge`) — Signed Binary & Pairing Flow
 - [ ] Confirm **zero TCP listeners** on port `8901` (`lsof -nP -iTCP:8901 -sTCP:LISTEN` returns nothing) and `~/Library/Caches/dev.aimickyj.prismcam/mcp-8901.sock` has permissions `0600` in a `0700` directory.
@@ -45,7 +51,8 @@ Run this checklist on a real Apple Silicon Mac with the **exact CI-built, Apple-
   - Pipe a `tools/call` into `"/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio" --mcp-bridge` from a plain shell script in `Terminal.app`.
   - Confirm the walk resolves `sh → zsh → login → Terminal` and shows a `.critical` warning headline naming **`A script running in com.apple.Terminal`**.
 
-## 4. Distribution Sync
-- [ ] Update GitHub Release notes with the verified results from sections 1–3.
+## 4. Distribution Sync (Only After Promoting Draft Release)
+- [ ] Promote the verified Draft GitHub Release to published (`gh release edit <tag> --draft=false`) with sections 1–3 recorded in the release notes.
+- [ ] Run `./Packaging/sync_release_metadata.sh <tag>` to derive exact version, size, and SHA-256 directly from the published release.
 - [ ] Update `prismcam-studio/homebrew-tap` cask (`version` + `sha256`).
 - [ ] Update `prismcam-studio/prismcam-studio.github.io` (`index.html`, `llms.txt`, `llms-full.txt`).
