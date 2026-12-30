@@ -155,7 +155,7 @@ public final class CMIOSinkClient {
     public init() {}
 
     deinit {
-        disconnect()
+        disconnect(notify: false)
     }
 
     /// Attempts to connect to the `PrismCam Studio Virtual Camera` CoreMediaIO sink stream.
@@ -230,17 +230,19 @@ public final class CMIOSinkClient {
     }
 
     /// Stops and releases the active CoreMediaIO sink stream connection.
-    public func disconnect() {
-        disconnectInternal(expectedDeviceID: nil)
+    /// Pass `notify: false` for intentional lifecycle teardowns (such as extension replacement
+    /// or deactivation) so mid-session disconnect alerts/reconnect timers aren't triggered.
+    public func disconnect(notify: Bool = true) {
+        disconnectInternal(expectedDeviceID: nil, notify: notify)
     }
 
     /// Atomically disconnects ONLY if the currently attached device still matches `expectedDeviceID`
     /// (preventing a delayed async device-list callback from tearing down a freshly reconnected stream).
     public func disconnect(ifDeviceIDMatches expectedDeviceID: CMIODeviceID) {
-        disconnectInternal(expectedDeviceID: expectedDeviceID)
+        disconnectInternal(expectedDeviceID: expectedDeviceID, notify: true)
     }
 
-    private func disconnectInternal(expectedDeviceID: CMIODeviceID?) {
+    private func disconnectInternal(expectedDeviceID: CMIODeviceID?, notify: Bool) {
         lock.lock()
         if let expected = expectedDeviceID, deviceID != expected {
             lock.unlock()
@@ -256,6 +258,7 @@ public final class CMIOSinkClient {
         sourceStreamID = Self.unknownID
         bufferQueue = nil
         isStreamStarted = false
+        lastConnectAttemptNanos = 0
         queueFullSince = nil
         _supportsNV12Sink = false
         cachedConsumerDims = nil
@@ -278,7 +281,7 @@ public final class CMIOSinkClient {
         if wasStarted && dev != Self.unknownID && sink != Self.unknownID {
             _ = CMIODeviceStopStream(dev, sink)
         }
-        if wasStarted {
+        if wasStarted && notify {
             onDisconnected?()
         }
     }

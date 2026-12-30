@@ -3,6 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 import PrismCamCore
 import PrismCamRender
+import PrismCamVirtualCam
 
 /// Focused Simple Mode inspector organized strictly around everyday video calls and presentations:
 /// 1. Camera & Virtual Camera (device picker, honest status, Check Setup, Privacy Hold)
@@ -179,6 +180,32 @@ public struct SimpleStudioInspectorView: View {
                 .controlSize(.small)
             }
 
+            if engine.telemetry.virtualCameraState == .needsApproval {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(engine.virtualCamStatusMessage.isEmpty
+                         ? "Toggle PrismCam Studio Virtual Camera OFF then ON in System Settings → Camera Extensions."
+                         : engine.virtualCamStatusMessage)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        VirtualCameraController.openCameraExtensionsSettings()
+                    } label: {
+                        Label("Open Camera Extensions Settings", systemImage: "gearshape")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+            }
+
             if let check = engine.lastSetupCheckResult {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -194,6 +221,18 @@ public struct SimpleStudioInspectorView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !check.passed && check.virtualCameraStatus == .disconnected && engine.telemetry.virtualCameraState != .needsApproval {
+                        Button {
+                            VirtualCameraController.openCameraExtensionsSettings()
+                        } label: {
+                            Label("Open Camera Extensions Settings", systemImage: "gearshape")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(.top, 2)
                     }
                 }
                 .padding(8)

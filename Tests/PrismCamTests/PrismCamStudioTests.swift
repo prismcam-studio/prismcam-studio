@@ -4967,4 +4967,43 @@ struct PrismCamStudioTests {
         #expect(rotated != initialToken)
         #expect(mcp.accessToken == rotated)
     }
+
+    // MARK: - 62. Virtual Camera Extension Post-Upgrade Recovery & Silent Pre-Upgrade Sink Disconnect
+
+    @Test func testVirtualCameraPostActivationRecoveryAndSilentDisconnect() throws {
+        // 1. Immediate sink connection -> active ready state, no recovery prompt
+        let ready = VirtualCameraController.resolvePostActivationOutcome(
+            sinkConnected: true,
+            systemRegistered: true
+        )
+        #expect(ready.state == .active)
+        #expect(ready.needsToggleRecovery == false)
+
+        // 2. Registered in macOS but sink still attaching -> stays activating, no premature toggle prompt
+        let attaching = VirtualCameraController.resolvePostActivationOutcome(
+            sinkConnected: false,
+            systemRegistered: true
+        )
+        #expect(attaching.state == .activating)
+        #expect(attaching.needsToggleRecovery == false)
+
+        // 3. macOS marked replacement .completed yet device stayed unregistered after grace window ->
+        // honest needsApproval state with exact Camera Extensions OFF -> ON toggle guidance
+        let stalled = VirtualCameraController.resolvePostActivationOutcome(
+            sinkConnected: false,
+            systemRegistered: false
+        )
+        #expect(stalled.state == .needsApproval)
+        #expect(stalled.needsToggleRecovery == true)
+        #expect(stalled.message.contains("Camera Extensions"))
+        #expect(stalled.message.contains("OFF then back ON"))
+
+        // 4. Silent pre-upgrade disconnect does not trigger mid-session onDisconnected callback
+        let sink = CMIOSinkClient()
+        var disconnectCallbackFired = false
+        sink.onDisconnected = { disconnectCallbackFired = true }
+        sink.disconnect(notify: false)
+        #expect(disconnectCallbackFired == false)
+        #expect(sink.isConnected == false)
+    }
 }

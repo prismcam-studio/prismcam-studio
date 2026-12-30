@@ -2353,10 +2353,13 @@ public final class StudioEngine: ObservableObject {
 
         guard let vcamDevice else {
             var tips: [String] = []
-            if virtualCamera.state != .active {
-                tips.append("Click Install Virtual Camera in the Virtual Camera menu and approve it in System Settings → Login Items & Extensions.")
+            let wasPreviouslyActivated = UserDefaults.standard.string(forKey: VirtualCameraController.activatedExtensionVersionDefaultsKey) != nil
+            if virtualCamera.state == .needsApproval || (virtualCamera.isExtensionBundled && wasPreviouslyActivated) {
+                tips.append("Open System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ) and toggle PrismCam Studio Virtual Camera OFF then back ON.")
+            } else if virtualCamera.state != .active {
+                tips.append("Click Install / Update Virtual Camera in the Virtual Camera menu and approve it in System Settings → Login Items & Extensions.")
             } else {
-                tips.append("macOS has not exposed PrismCam Studio Camera to this process yet — quit and reopen PrismCam Studio if the camera extension was just installed or restarted.")
+                tips.append("macOS has not exposed PrismCam Studio Virtual Camera yet — toggle it OFF then ON in System Settings → Camera Extensions, or relaunch PrismCam Studio.")
             }
             if !micGranted { tips.append("Grant Microphone access in System Settings → Privacy & Security.") }
             lastSetupCheckResult = SetupCheckResult(

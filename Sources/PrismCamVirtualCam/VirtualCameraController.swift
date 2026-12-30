@@ -148,7 +148,9 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     private var _wasDisconnectedMidSession: Bool = false
     private var _internalTestViewerCount: Int = 0
     private var pendingAction: PendingExtensionAction?
+    private var _activationGeneration: UInt64 = 0
     private var sinkReconnectTimer: DispatchSourceTimer?
+    private var postActivationCheckWorkItem: DispatchWorkItem?
 
     /// Invoked whenever `state` or `statusMessage` changes.
     public var onStateChanged: ((VirtualCameraState, String) -> Void)?
@@ -197,6 +199,8 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         }
         sinkClient.onDisconnected = { [weak self] in
             guard let self else { return }
+            let hasPendingLifecycleAction = self.stateLock.withLock { self.pendingAction != nil }
+            guard !hasPendingLifecycleAction else { return }
             self.stateLock.withLock {
                 self._wasDisconnectedMidSession = true
             }
@@ -215,7 +219,8 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
 
     deinit {
         stopSinkReconnectTimer()
-        sinkClient.disconnect()
+        cancelPostActivationCheck()
+        sinkClient.disconnect(notify: false)
         bridge.close()
     }
 
@@ -241,6 +246,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
                 }
                 if self.sinkClient.isConnected || self.sinkClient.connectIfNeeded() {
                     self.stopSinkReconnectTimerOnQueue()
+                    self.cancelPostActivationCheckOnQueue()
                     self.stateLock.withLock {
                         self._wasDisconnectedMidSession = false
                     }
@@ -261,6 +267,45 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     private func stopSinkReconnectTimerOnQueue() {
         sinkReconnectTimer?.cancel()
         sinkReconnectTimer = nil
+    }
+
+    private func cancelPostActivationCheck() {
+        requestQueue.async { [weak self] in
+            self?.cancelPostActivationCheckOnQueue()
+        }
+    }
+
+    private func cancelPostActivationCheckOnQueue() {
+        postActivationCheckWorkItem?.cancel()
+        postActivationCheckWorkItem = nil
+    }
+
+    /// Pure post-activation outcome helper: distinguishes immediate sink readiness,
+    /// system-registered startup in progress, and macOS leaving an in-place extension
+    /// replacement unregistered until Camera Extensions is toggled Off → On.
+    public static func resolvePostActivationOutcome(
+        sinkConnected: Bool,
+        systemRegistered: Bool
+    ) -> (state: VirtualCameraState, message: String, needsToggleRecovery: Bool) {
+        if sinkConnected {
+            return (
+                .active,
+                "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).",
+                false
+            )
+        }
+        if systemRegistered {
+            return (
+                .activating,
+                "Camera extension activated — connecting virtual camera sink...",
+                false
+            )
+        }
+        return (
+            .needsApproval,
+            "Camera extension updated, but macOS hasn't started it yet. In System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ), toggle PrismCam Studio Virtual Camera OFF then back ON.",
+            true
+        )
     }
 
     // MARK: - Public State Properties
@@ -449,9 +494,9 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
 
     // MARK: - System Extension Lifecycle
 
-    /// Submits an `OSSystemExtensionRequest.activationRequest` for `com.prismcam.studio.cameraextension`.
-    /// When running as an unsigned SwiftPM binary without an embedded `.systemextension`, updates
-    /// state to `.bridgeReady` with clear Xcode / Team-ID signing instructions.
+    /// Submits an `OSSystemExtensionRequest.activationRequest` for `dev.aimickyj.prismcam.cameraextension`.
+    /// Cleanly disconnects any active CMIO sink stream *before* requesting macOS to replace the
+    /// running system extension, avoiding stale stream handles during in-place upgrades.
     public func installExtension() {
         if !bridge.isOpen {
             _ = bridge.openForWriting()
@@ -465,19 +510,29 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
 
         stateLock.lock()
         pendingAction = .activate
+        _activationGeneration &+= 1
+        _wasDisconnectedMidSession = false
         stateLock.unlock()
 
-        updateState(.activating, message: "Requesting macOS to activate PrismCam Studio Virtual Camera extension...")
+        updateState(.activating, message: "Disconnecting active stream and activating PrismCam Studio Virtual Camera extension...")
 
-        let request = OSSystemExtensionRequest.activationRequest(
-            forExtensionWithIdentifier: extensionIdentifier,
-            queue: requestQueue
-        )
-        request.delegate = self
-        OSSystemExtensionManager.shared.submitRequest(request)
+        requestQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopSinkReconnectTimerOnQueue()
+            self.cancelPostActivationCheckOnQueue()
+            // Release any open CoreMediaIO sink stream before sysextd swaps the extension process.
+            self.sinkClient.disconnect(notify: false)
+
+            let request = OSSystemExtensionRequest.activationRequest(
+                forExtensionWithIdentifier: self.extensionIdentifier,
+                queue: self.requestQueue
+            )
+            request.delegate = self
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
     }
 
-    /// Submits an `OSSystemExtensionRequest.deactivationRequest` for `com.prismcam.studio.cameraextension`.
+    /// Submits an `OSSystemExtensionRequest.deactivationRequest` for `dev.aimickyj.prismcam.cameraextension`.
     public func uninstallExtension() {
         guard isExtensionBundled else {
             Self.logger.info("Skipping OSSystemExtension deactivation: no embedded .systemextension at \(self.embeddedExtensionURL.path)")
@@ -487,16 +542,24 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
 
         stateLock.lock()
         pendingAction = .deactivate
+        _activationGeneration &+= 1
         stateLock.unlock()
 
         updateState(.activating, message: "Requesting macOS to uninstall PrismCam Studio Virtual Camera extension...")
 
-        let request = OSSystemExtensionRequest.deactivationRequest(
-            forExtensionWithIdentifier: extensionIdentifier,
-            queue: requestQueue
-        )
-        request.delegate = self
-        OSSystemExtensionManager.shared.submitRequest(request)
+        requestQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopSinkReconnectTimerOnQueue()
+            self.cancelPostActivationCheckOnQueue()
+            self.sinkClient.disconnect(notify: false)
+
+            let request = OSSystemExtensionRequest.deactivationRequest(
+                forExtensionWithIdentifier: self.extensionIdentifier,
+                queue: self.requestQueue
+            )
+            request.delegate = self
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
     }
 
     // MARK: - System Camera Discovery
@@ -544,6 +607,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     public func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         stateLock.lock()
         let action = pendingAction ?? .activate
+        let generation = _activationGeneration
         pendingAction = nil
         stateLock.unlock()
 
@@ -551,13 +615,42 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         case (.activate, .completed):
             Self.logger.info("Virtual camera extension activated")
             if let ver = embeddedExtensionBundleVersion {
-                UserDefaults.standard.set(ver, forKey: "PrismCamActivatedExtensionVersion")
+                UserDefaults.standard.set(ver, forKey: Self.activatedExtensionVersionDefaultsKey)
             }
-            sinkClient.disconnect()
-            if !sinkClient.connectIfNeeded() {
+            sinkClient.disconnect(notify: false)
+            if sinkClient.connectIfNeeded() {
+                stopSinkReconnectTimerOnQueue()
+                cancelPostActivationCheckOnQueue()
+                updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
+            } else {
+                // Stay honest while macOS spins up the replacement CMIOExtension host process.
+                updateState(.activating, message: "Camera extension updated — waiting for macOS to start the virtual camera...")
                 scheduleSinkReconnectTimerIfNeeded()
+
+                cancelPostActivationCheckOnQueue()
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let stillCurrent = self.stateLock.withLock {
+                        self._activationGeneration == generation && self.pendingAction == nil && self._isEnabled
+                    }
+                    guard stillCurrent else { return }
+                    if self.sinkClient.isConnected || self.sinkClient.connectIfNeeded() {
+                        self.stopSinkReconnectTimerOnQueue()
+                        self.updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
+                        return
+                    }
+                    let outcome = Self.resolvePostActivationOutcome(
+                        sinkConnected: false,
+                        systemRegistered: Self.isVirtualCameraRegisteredInSystem()
+                    )
+                    if outcome.needsToggleRecovery {
+                        Self.logger.warning("Extension activated cleanly but macOS has not registered the virtual camera device after 4s; prompting Camera Extensions toggle recovery")
+                        self.updateState(outcome.state, message: outcome.message)
+                    }
+                }
+                postActivationCheckWorkItem = workItem
+                requestQueue.asyncAfter(deadline: .now() + .seconds(4), execute: workItem)
             }
-            updateState(.active, message: "PrismCam Studio Virtual Camera is live. Select it in Zoom, Meet, OBS, or FaceTime.")
         case (.activate, .willCompleteAfterReboot):
             Self.logger.info("Virtual camera extension activation pending reboot")
             updateState(.needsApproval, message: "Virtual Camera extension installed. Restart macOS to finish activation.")

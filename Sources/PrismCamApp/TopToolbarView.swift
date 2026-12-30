@@ -796,6 +796,11 @@ private struct ToolbarVirtualCamMenu: View {
 
     private var dotColor: Color {
         if !engine.project.virtualCameraEnabled { return .secondary }
+        switch store.telemetry.virtualCameraState {
+        case .activating, .needsApproval: return .orange
+        case .error: return .red
+        default: break
+        }
         switch status {
         case .inUse: return .green
         case .ready, .viewerStatusUnknown: return .blue
