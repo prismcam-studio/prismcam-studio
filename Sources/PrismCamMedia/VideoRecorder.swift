@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 import CoreGraphics
 import CoreMedia
@@ -637,6 +638,9 @@ public final class VideoRecorder: @unchecked Sendable {
                         let finalStatus = writer.status
                         let writerError = writer.error
                         let resultURL: URL? = (finalStatus == .completed) ? outputURL : nil
+                        if let finalURL = resultURL {
+                            Self.markCleanlyFinalized(url: finalURL)
+                        }
                         guard let self else {
                             completeAll(resultURL)
                             return
@@ -721,8 +725,46 @@ public final class VideoRecorder: @unchecked Sendable {
         }
     }
 
-    /// Scans `directory` for recent fragmented PrismCam recordings and reports any unreadable or
-    /// recently interrupted takes for startup recovery review (NEW-04).
+    private static let finalizedXattrName = "dev.aimickyj.prismcam.finalized"
+
+    /// Marks a cleanly finalized recording via a lightweight filesystem extended attribute (`NEW-04`),
+    /// avoiding extra sidecar files while letting `scanRecentRecordings` distinguish clean takes from
+    /// interrupted/crashed fragmented candidates.
+    public static func markCleanlyFinalized(url: URL) {
+        let marker: UInt8 = 1
+        _ = withUnsafePointer(to: marker) { ptr in
+            setxattr(url.path, finalizedXattrName, ptr, 1, 0, 0)
+        }
+    }
+
+    /// Returns `true` when `url` carries the clean-finalization marker written upon normal `finishWriting()`.
+    public static func isMarkedCleanlyFinalized(url: URL) -> Bool {
+        var value: UInt8 = 0
+        let readBytes = getxattr(url.path, finalizedXattrName, &value, 1, 0, 0)
+        return readBytes == 1 && value == 1
+    }
+
+    /// Saves a cleanly remuxed copy of a playable interrupted/fragmented take via `AVAssetExportSession`
+    /// passthrough while leaving the original file untouched (`NEW-04`).
+    public static func exportVerifiedCopy(from sourceURL: URL, to destinationURL: URL) async -> Bool {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            return false
+        }
+        try? FileManager.default.removeItem(at: destinationURL)
+        session.outputURL = destinationURL
+        let ext = destinationURL.pathExtension.lowercased()
+        session.outputFileType = (ext == "mov") ? .mov : .mp4
+        await session.export()
+        if session.status == .completed {
+            markCleanlyFinalized(url: destinationURL)
+            return true
+        }
+        return false
+    }
+
+    /// Scans `directory` for recent fragmented PrismCam recordings and accurately distinguishes cleanly
+    /// finalized takes (`isRecoveredCandidate = false`) from interrupted recovery candidates (`NEW-04`).
     public static func scanRecentRecordings(in directoryPath: String, maxCount: Int = 5) async -> [RecordedTakeSummary] {
         let expanded = (directoryPath as NSString).expandingTildeInPath
         let dirURL = URL(fileURLWithPath: expanded, isDirectory: true)
@@ -743,7 +785,8 @@ public final class VideoRecorder: @unchecked Sendable {
 
         var results: [RecordedTakeSummary] = []
         for url in media.prefix(maxCount) {
-            let summary = await validateRecordedFile(at: url, isRecoveredCandidate: true)
+            let clean = isMarkedCleanlyFinalized(url: url)
+            let summary = await validateRecordedFile(at: url, isRecoveredCandidate: !clean)
             results.append(summary)
         }
         return results

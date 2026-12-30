@@ -540,9 +540,10 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
     }
 
     /// Pure, unit-testable window resolver:
-    /// - Requires an explicit target (`windowID != nil`) and matches ONLY that exact `windowID`.
-    /// - If `ownerBundleID` was saved, verifies the window's owning bundle ID still matches so macOS
-    ///   reusing a closed `CGWindowID` for a different app can never put the wrong app on air.
+    /// - Requires an explicit target (`windowID != nil`) AND a verified owning app bundle ID (`ownerBundleID`)
+    ///   so macOS reusing a closed `CGWindowID` for another app — or a legacy project lacking a saved owner —
+    ///   fails closed and asks for user confirmation instead of putting an unverified window on air (`FIX-01`).
+    /// - Preserves legitimate live title changes when both `windowID` and `ownerBundleID` match.
     /// - NEVER falls back to substring title matches across apps or to arbitrary desktop windows.
     public static func selectWindow(
         from windows: [DiscoveredWindow],
@@ -550,18 +551,19 @@ public final class ScreenCaptureSourceProvider: NSObject, VideoFrameProvider, SC
         ownerBundleID: String?
     ) -> DiscoveredWindow? {
         guard let windowID else { return nil }
+        guard let expectedBundle = ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !expectedBundle.isEmpty else {
+            // Fail closed (FIX-01): legacy or imported window selections lacking a saved owning app bundle ID
+            // require explicit user confirmation rather than risking a reused CGWindowID exposing another app.
+            return nil
+        }
         guard let match = windows.first(where: { $0.windowID == windowID }) else {
             return nil
         }
-        if let expectedBundle = ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !expectedBundle.isEmpty {
-            // Fail closed (FIX-01): if expected bundle ID was saved, reject windows with missing/mismatched bundle ID
-            // so macOS reusing a closed CGWindowID for an unbundled/different app can never leak onto air.
-            guard let actualBundle = match.ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !actualBundle.isEmpty,
-                  actualBundle == expectedBundle else {
-                return nil
-            }
+        guard let actualBundle = match.ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !actualBundle.isEmpty,
+              actualBundle == expectedBundle else {
+            return nil
         }
         return match
     }

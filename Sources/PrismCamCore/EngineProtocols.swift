@@ -22,6 +22,7 @@ public struct StreamDestinationStatus: Equatable, Sendable {
     public var lastError: String?
     public var reconnectAttempt: Int
     public var maxReconnectAttempts: Int
+    public var nextRetrySeconds: Int?
     public var droppedAudioFrames: Int64
     public var bytesSent: Int64
 
@@ -34,6 +35,7 @@ public struct StreamDestinationStatus: Equatable, Sendable {
         lastError: String? = nil,
         reconnectAttempt: Int = 0,
         maxReconnectAttempts: Int = 5,
+        nextRetrySeconds: Int? = nil,
         droppedAudioFrames: Int64 = 0,
         bytesSent: Int64 = 0
     ) {
@@ -45,6 +47,7 @@ public struct StreamDestinationStatus: Equatable, Sendable {
         self.lastError = lastError
         self.reconnectAttempt = reconnectAttempt
         self.maxReconnectAttempts = maxReconnectAttempts
+        self.nextRetrySeconds = nextRetrySeconds
         self.droppedAudioFrames = droppedAudioFrames
         self.bytesSent = bytesSent
     }

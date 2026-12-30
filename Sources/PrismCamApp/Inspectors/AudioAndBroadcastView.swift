@@ -782,23 +782,57 @@ public struct AudioAndBroadcastView: View {
                             .foregroundStyle(.secondary)
                         ForEach(engine.recentRecordings.prefix(3)) { take in
                             HStack(spacing: 6) {
-                                Image(systemName: take.isPlayable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                Image(systemName: take.isPlayable ? (take.isRecoveredCandidate ? "clock.arrow.circlepath" : "checkmark.circle.fill") : "exclamationmark.triangle.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(take.isPlayable ? .green : .orange)
+                                    .foregroundStyle(take.isPlayable ? (take.isRecoveredCandidate ? .orange : .green) : .red)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(take.url.lastPathComponent)
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    HStack(spacing: 4) {
+                                        Text(take.url.lastPathComponent)
+                                            .font(.caption2.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if take.isRecoveredCandidate && take.isPlayable {
+                                            Text("Interrupted")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(.orange)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                        }
+                                    }
                                     Text(
                                         take.isPlayable
-                                            ? "\(formatDuration(take.durationSeconds)) · \(take.hasAudio ? "A+V" : "Video only") · \(formatByteSize(take.fileSizeBytes))"
+                                            ? "\(take.isRecoveredCandidate ? "Playable up to " : "")\(formatDuration(take.durationSeconds)) · \(take.hasAudio ? "A+V" : "Video only") · \(formatByteSize(take.fileSizeBytes))"
                                             : (take.errorMessage ?? "Unverified file")
                                     )
                                     .font(.system(size: 9.5))
                                     .foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 4)
+                                if take.isRecoveredCandidate && take.isPlayable {
+                                    Button {
+                                        let base = take.url.deletingPathExtension().lastPathComponent
+                                        let ext = take.url.pathExtension
+                                        let copyURL = take.url.deletingLastPathComponent().appendingPathComponent("\(base)_verified.\(ext)")
+                                        Task {
+                                            let ok = await VideoRecorder.exportVerifiedCopy(from: take.url, to: copyURL)
+                                            await MainActor.run {
+                                                if ok {
+                                                    engine.notify("Saved verified copy: \(copyURL.lastPathComponent)")
+                                                    NSWorkspace.shared.activateFileViewerSelecting([copyURL])
+                                                    Task { await engine.refreshRecentRecordings() }
+                                                } else {
+                                                    engine.notify("Could not save verified copy of \(take.url.lastPathComponent).")
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Save a cleanly remuxed copy (keeps original untouched)")
+                                }
                                 Button {
                                     NSWorkspace.shared.activateFileViewerSelecting([take.url])
                                 } label: {
@@ -1718,7 +1752,11 @@ private struct RTMPDestinationLiveStatusView: View {
         switch status.phase {
         case .sending: return "SENDING"
         case .connecting: return "CONNECTING"
-        case .retrying: return "RETRYING \(status.reconnectAttempt)/\(status.maxReconnectAttempts)"
+        case .retrying:
+            if let wait = status.nextRetrySeconds, wait > 0 {
+                return "RETRYING \(status.reconnectAttempt)/\(status.maxReconnectAttempts) · \(wait)s"
+            }
+            return "RETRYING \(status.reconnectAttempt)/\(status.maxReconnectAttempts)"
         case .failed: return "FAILED"
         case .idle: return "IDLE"
         }

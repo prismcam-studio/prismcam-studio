@@ -640,13 +640,18 @@ public struct TopToolbarView: View {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 24))
-                    .foregroundStyle(Color.green)
+                    .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("PrismCam Studio \(release.tagName) Available")
                         .font(.headline)
-                    Text("Installed: v\(AppUpdateChecker.currentAppVersion())")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("Installed: v\(AppUpdateChecker.currentAppVersion())")
+                        if let bytes = release.dmgByteSize, bytes > 0 {
+                            Text("· \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
@@ -667,47 +672,127 @@ public struct TopToolbarView: View {
                 )
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(AppUpdateChecker.homebrewUpgradeCommand, forType: .string)
-                    copiedBrewUpgrade = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                        copiedBrewUpgrade = false
+            // Live native download / SHA-256 & signature verification / ready-to-relaunch status
+            switch engine.updateInstallState {
+            case .idle:
+                EmptyView()
+            case .downloading(let progress, let written, let total):
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: total > 0 ? progress : nil)
+                        .progressViewStyle(.linear)
+                    HStack {
+                        Text("Downloading notarized installer…")
+                        Spacer()
+                        if total > 0 {
+                            Text("\(ByteCountFormatter.string(fromByteCount: written, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                                .monospacedDigit()
+                        }
                     }
-                } label: {
-                    Label(
-                        copiedBrewUpgrade ? "Copied brew command" : "Copy Homebrew Upgrade",
-                        systemImage: copiedBrewUpgrade ? "checkmark" : "terminal"
-                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            case .verifying(let stage):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(stage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .readyToRelaunch(_, _, _, let ver):
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                    Text("PrismCam Studio v\(ver) verified (SHA-256, Apple Developer ID & Notarization). Ready to restart and update.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            case .installing:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Finishing active tasks and restarting PrismCam Studio…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .failed(let message):
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
 
-                Button("Release Notes") {
-                    NSWorkspace.shared.open(release.releasePageURL)
+            if engine.isRecording || engine.isStreaming {
+                Text("Tip: Stop your active recording or live stream before restarting to install.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                Menu("More") {
+                    Button("Download DMG in Browser") {
+                        NSWorkspace.shared.open(release.preferredDownloadURL)
+                    }
+                    Button("View Release Notes on GitHub") {
+                        NSWorkspace.shared.open(release.releasePageURL)
+                    }
+                    Divider()
+                    Button(copiedBrewUpgrade ? "Copied brew command" : "Copy Homebrew Upgrade Command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(AppUpdateChecker.homebrewUpgradeCommand, forType: .string)
+                        copiedBrewUpgrade = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            copiedBrewUpgrade = false
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
                 .controlSize(.small)
 
                 Spacer()
 
                 Button("Later") {
                     engine.dismissedUpdateTag = release.tagName
+                    engine.discardStagedUpdateIfNeeded()
                     engine.showingUpdateSheet = false
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(engine.updateInstallState.isBusy)
 
-                Button("Download DMG") {
-                    NSWorkspace.shared.open(release.preferredDownloadURL)
-                    engine.showingUpdateSheet = false
+                switch engine.updateInstallState {
+                case .readyToRelaunch:
+                    Button("Restart & Install") {
+                        Task { await engine.installStagedUpdateAndRelaunch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                case .downloading, .verifying, .installing:
+                    Button("Installing…") {}
+                        .buttonStyle(.borderedProminent)
+                        .disabled(true)
+                default:
+                    Button("Install Update") {
+                        Task { await engine.startInAppUpdateDownload() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 500)
     }
 
     // MARK: - Helpers & Styling

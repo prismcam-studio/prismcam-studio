@@ -506,11 +506,10 @@ public struct AutomationAndSettingsView: View {
                         Button {
                             engine.showingUpdateSheet = true
                         } label: {
-                            Label("View & Download \(update.tagName)", systemImage: "arrow.down.circle.fill")
+                            Label("Install Update \(update.tagName)…", systemImage: "arrow.down.circle.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.green)
                         .controlSize(.small)
                     }
                 }

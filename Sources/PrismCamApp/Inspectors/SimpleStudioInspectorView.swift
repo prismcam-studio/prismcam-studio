@@ -147,6 +147,9 @@ public struct SimpleStudioInspectorView: View {
                 }
             }
 
+            // Active Microphone & Virtual Audio Routing summary with missing-device warning (FIX-09)
+            activeAudioCallSummaryRow
+
             HStack(spacing: 8) {
                 Button {
                     Task { await engine.runSetupCheck() }
@@ -169,7 +172,7 @@ public struct SimpleStudioInspectorView: View {
                     engine.togglePrivacyHold()
                 } label: {
                     Label(
-                        engine.isPrivacyHoldActive ? "Resume Camera" : "Privacy Hold",
+                        engine.isPrivacyHoldActive ? "Resume \(engine.currentHoldResumeDestinationLabel)" : "Privacy Hold",
                         systemImage: engine.isPrivacyHoldActive ? "play.fill" : "eye.slash"
                     )
                     .font(.system(size: 11, weight: .medium))
@@ -245,6 +248,51 @@ public struct SimpleStudioInspectorView: View {
         }
         .padding(12)
         .background(cardBackground)
+    }
+
+    /// Compact active microphone & virtual audio destination summary with missing-device warning (`FIX-09`).
+    private var activeAudioCallSummaryRow: some View {
+        let selectedMicUID = engine.project.activeMicrophoneDeviceUniqueID
+        let matchedMic = selectedMicUID.flatMap { uid in engine.microphones.first(where: { $0.uniqueID == uid }) }
+        let micMissing = (selectedMicUID != nil && !selectedMicUID!.isEmpty && matchedMic == nil && !engine.microphones.isEmpty)
+        let micDisplayName = matchedMic?.name ?? (micMissing ? "Selected mic unavailable" : (engine.microphones.first?.name ?? "System Default"))
+
+        let routingOn = engine.project.virtualAudioRoutingEnabled
+        let selectedOutUID = engine.project.virtualAudioOutputUID
+        let matchedOut = selectedOutUID.flatMap { uid in engine.audioOutputDevices.first(where: { $0.uid == uid }) }
+        let outMissing = routingOn && (selectedOutUID != nil && !selectedOutUID!.isEmpty && matchedOut == nil && !engine.audioOutputDevices.isEmpty)
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: micMissing ? "exclamationmark.triangle.fill" : "mic.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(micMissing ? .orange : .secondary)
+                Text("Mic: \(micDisplayName)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(micMissing ? .orange : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+                if routingOn, let outName = matchedOut?.name {
+                    Text("→ \(outName)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            if outMissing {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                    Text("Virtual audio destination disconnected — pick a device in Pro → Audio.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 
     // MARK: - 2. Present (Single Primary CTA Above the Fold)
@@ -467,9 +515,10 @@ public struct SimpleStudioInspectorView: View {
             Divider()
 
             // Inline 1-Click On-Device Auto-Tune + Live Before/After + Undo (no modal, no JSON copy/paste!)
+            let boundLayerID = layer.wrappedValue.id
             HStack(spacing: 6) {
                 Button {
-                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio)
+                    _ = engine.runOnDeviceFaceAwareAutoTune(goal: .naturalStudio, targetLayerID: boundLayerID)
                 } label: {
                     Label("Auto-Tune", systemImage: "slider.horizontal.below.square.and.square.filled")
                         .font(.system(size: 11, weight: .medium))
@@ -480,14 +529,14 @@ public struct SimpleStudioInspectorView: View {
                 if engine.canRevertAILook {
                     Toggle("Before", isOn: Binding(
                         get: { engine.isComparingOriginalLook },
-                        set: { engine.setCompareOriginalLook($0) }
+                        set: { engine.setCompareOriginalLook($0, targetLayerID: boundLayerID) }
                     ))
                     .toggleStyle(.button)
                     .controlSize(.small)
                     .font(.system(size: 10.5, weight: .medium))
 
                     Button {
-                        engine.revertAILookRecipe()
+                        engine.revertAILookRecipe(targetLayerID: boundLayerID)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
                     }
@@ -499,7 +548,7 @@ public struct SimpleStudioInspectorView: View {
                 Spacer()
 
                 Button("Save for Camera") {
-                    engine.saveDeviceLookPresetForActiveCamera()
+                    engine.saveDeviceLookPresetForActiveCamera(targetLayerID: boundLayerID)
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10.5, weight: .medium))

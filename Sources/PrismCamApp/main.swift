@@ -861,7 +861,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentItem.target = self
         menu.addItem(presentItem)
 
-        let holdTitle = engine.isPrivacyHoldActive ? "Resume Camera (End Hold)" : "Privacy Hold (Back Shortly)"
+        let holdTitle = engine.isPrivacyHoldActive
+            ? "Resume \(engine.currentHoldResumeDestinationLabel) (End Hold)"
+            : "Privacy Hold (Back Shortly)"
         let holdItem = NSMenuItem(title: holdTitle, action: #selector(togglePrivacyHoldAction), keyEquivalent: "")
         holdItem.target = self
         menu.addItem(holdItem)

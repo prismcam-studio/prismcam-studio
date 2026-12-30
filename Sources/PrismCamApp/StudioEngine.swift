@@ -209,6 +209,8 @@ public final class StudioEngine: ObservableObject {
     @Published public var virtualCamStatusMessage: String = ""
     @Published public var hasCameraExtensionUpdateAvailable: Bool = false
     private var preHoldMasterMuted: Bool = false
+    private var prePresentationCameraPresetID: UUID?
+    private var reusablePresentationPresetID: UUID?
     private var setupCheckOverlayFrameCounter: Int = 0
     private var hoveredPresetID: UUID? {
         didSet {
@@ -223,12 +225,13 @@ public final class StudioEngine: ObservableObject {
     @Published public var activeMCPClientName: String? = nil
     @Published public var mcpSnapshotPulseActive: Bool = false
 
-    // Lightweight GitHub Releases update checker state
+    // Lightweight GitHub Releases update checker & native 1-click installer state
     @Published public var availableUpdate: AppReleaseInfo?
     @Published public var isCheckingForUpdates: Bool = false
     @Published public var updateStatusText: String = "v\(AppUpdateChecker.currentAppVersion())"
     @Published public var showingUpdateSheet: Bool = false
     @Published public var dismissedUpdateTag: String?
+    @Published public var updateInstallState: AppUpdateInstallState = .idle
 
     // Active drawing/whiteboard tool state
     @Published public var isCanvasDrawModeActive: Bool = false
@@ -561,9 +564,11 @@ public final class StudioEngine: ObservableObject {
         )
         sourceManager.setTargetCaptureFPS(plan.effectiveFPS)
 
-        // Lazy AudioMixerEngine lifecycle (OPT-01): 0 audio wakeups when idle/video-only
+        // Lazy AudioMixerEngine lifecycle (OPT-01): 0 audio wakeups when idle/video-only.
+        // Only request macOS Microphone permission when an unmuted microphone channel actually requires it.
         if plan.needsAudioEngine {
-            if !didRequestLazyMicPermission && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            let needsMicrophoneChannel = project.audioChannels.contains { $0.kind == .microphone && !$0.isMuted }
+            if needsMicrophoneChannel && !didRequestLazyMicPermission && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 didRequestLazyMicPermission = true
                 Task { [weak self] in
                     let granted = await AudioMixerEngine.requestMicrophonePermission()
@@ -660,7 +665,10 @@ public final class StudioEngine: ObservableObject {
                 self.recorder.appendAudioBuffer(pcmBuffer, at: sampleTime)
             }
             if self.rtmpStreamer.isStreaming {
-                self.rtmpStreamer.pushAudioBuffer(pcmBuffer)
+                let captureHostSec: Double? = audioTime.isHostTimeValid
+                    ? AVAudioTime.seconds(forHostTime: audioTime.hostTime)
+                    : nil
+                self.rtmpStreamer.pushAudioBuffer(pcmBuffer, captureHostTime: captureHostSec)
             }
         }
 
@@ -795,6 +803,9 @@ public final class StudioEngine: ObservableObject {
         case .success(let release):
             if let release {
                 availableUpdate = release
+                if case .failed = updateInstallState {
+                    updateInstallState = .idle
+                }
                 updateStatusText = "Update available: \(release.tagName)"
                 if userInitiated {
                     dismissedUpdateTag = nil
@@ -802,16 +813,75 @@ public final class StudioEngine: ObservableObject {
                 }
             } else {
                 availableUpdate = nil
+                updateInstallState = .idle
                 updateStatusText = "Up to date (v\(current))"
                 if userInitiated {
-                    notify("PrismCam Studio v\(current) is up to date.")
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "You’re up to date!"
+                    alert.informativeText = "PrismCam Studio v\(current) is the latest version available."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
                 }
             }
-        case .failure:
+        case .failure(let error):
             updateStatusText = "v\(current) (could not reach GitHub)"
             if userInitiated {
-                notify("Could not check for updates — verify your internet connection.")
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Could Not Check for Updates"
+                alert.informativeText = "PrismCam Studio couldn’t reach GitHub Releases (\(error.localizedDescription)). Check your internet connection and try again."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
             }
+        }
+    }
+
+    /// Downloads, checksum-verifies, signature-verifies, and stages the available update in-app.
+    public func startInAppUpdateDownload() async {
+        guard let release = availableUpdate else { return }
+        guard !updateInstallState.isBusy else { return }
+
+        updateInstallState = .downloading(progress: 0, downloadedBytes: 0, totalBytes: release.dmgByteSize ?? 0)
+        let finalState = await AppUpdateChecker.downloadAndVerifyUpdate(
+            release: release,
+            currentBundleURL: Bundle.main.bundleURL
+        ) { [weak self] newState in
+            Task { @MainActor [weak self] in
+                self?.updateInstallState = newState
+            }
+        }
+        updateInstallState = finalState
+        if case .readyToRelaunch(_, _, _, let ver) = finalState {
+            notify("PrismCam Studio v\(ver) verified and ready to install.")
+        }
+    }
+
+    /// Cleanly finalizes any active recording/session, launches the atomic swap-and-relaunch helper,
+    /// and terminates this process so the updated app opens automatically.
+    public func installStagedUpdateAndRelaunch() async {
+        guard case .readyToRelaunch(let stagedAppURL, let targetAppURL, let stagingDir, _) = updateInstallState else {
+            return
+        }
+        updateInstallState = .installing
+        await shutdownAsync()
+        do {
+            try AppUpdateChecker.launchAtomicReplaceAndRelaunchHelper(
+                stagedAppURL: stagedAppURL,
+                targetAppURL: targetAppURL,
+                stagingDir: stagingDir
+            )
+            NSApp.terminate(nil)
+        } catch {
+            updateInstallState = .failed(message: error.localizedDescription)
+        }
+    }
+
+    /// Cancels/cleans up any staged update directory when the user dismisses the update sheet.
+    public func discardStagedUpdateIfNeeded() {
+        if case .readyToRelaunch(_, _, let stagingDir, _) = updateInstallState {
+            try? FileManager.default.removeItem(at: stagingDir)
+            updateInstallState = .idle
         }
     }
 
@@ -1191,6 +1261,9 @@ public final class StudioEngine: ObservableObject {
 
     public func switchProgram(to presetID: UUID, kind: TransitionKind) {
         guard let currentID = project.activePresetID, currentID != presetID else {
+            if kind == .cut {
+                transitionState = TransitionState(isActive: false)
+            }
             project.activePresetID = presetID
             return
         }
@@ -1487,56 +1560,126 @@ public final class StudioEngine: ObservableObject {
         }
     }
 
-    /// Adds a 1080p-auto-fitted presentation screen as the background layer (index 0)
-    /// and places your webcam cleanly in the Presenter Bubble overlay (index 1).
-    public func shareScreenWithPresenterBubble(displayID: UInt32? = nil, window: DiscoveredWindow? = nil) {
-        guard let pIdx = editingPresetIndex else { return }
-        // Remove any prior screen/window layer in this scene so re-sharing cleanly replaces it
-        let priorScreenIDs = Set(project.sources.filter {
-            $0.kind == .screenDisplay || $0.kind == .appWindow || $0.kind == .screenRegion
-        }.map(\.id))
-        project.presets[pIdx].layers.removeAll { priorScreenIDs.contains($0.sourceID) }
-
-        let screenSrc: VideoSourceConfig
-        if let window {
-            var cfg = addSource(kind: .appWindow, name: window.title.isEmpty ? window.appName : window.title, addLayerToCurrentPreset: false)
-            cfg.windowID = window.windowID
-            cfg.windowTitle = window.title
-            cfg.windowOwnerBundleID = window.ownerBundleID
-            cfg.windowOwnerAppName = window.appName
-            updateSource(cfg)
-            screenSrc = cfg
-        } else {
-            var cfg = addSource(kind: .screenDisplay, name: "Presentation Display", addLayerToCurrentPreset: false)
-            if let displayID {
-                cfg.displayID = displayID
-                updateSource(cfg)
-            }
-            screenSrc = cfg
-        }
-
-        let screenLayer = SceneLayer(name: screenSrc.name, sourceID: screenSrc.id, isVisible: true)
-        project.presets[pIdx].layers.insert(screenLayer, at: 0)
-        applyLayoutTemplate(.presenterBubble)
-        syncAllSources()
-        notify("Sharing \(screenSrc.name) with Presenter Bubble.")
+    /// Returns `true` when any visible global layer draws a screen, window, or region capture (`NEW-02` / `NEW-03`).
+    public func hasVisibleGlobalCaptureLayer() -> Bool {
+        StudioPresentationSafety.hasVisibleGlobalCaptureLayer(in: project)
     }
 
-    /// Returns to the primary full-screen camera scene in 1 click (NEW-02 / FIX-10).
-    public func returnToCameraScene() {
-        if isPrivacyHoldActive {
-            togglePrivacyHold()
+    /// Returns `true` when `preset` contains at least one visible camera layer and zero visible screen/window/region layers.
+    public func isCleanCameraOnlyPreset(_ preset: ScenePreset) -> Bool {
+        StudioPresentationSafety.isCleanCameraOnlyPreset(preset, in: project)
+    }
+
+    /// Returns `true` only when cutting Program to `preset` guarantees a clean camera-only picture with zero global capture layers.
+    public func isSafeReturnCameraDestination(_ preset: ScenePreset) -> Bool {
+        StudioPresentationSafety.isSafeReturnCameraDestination(preset, in: project)
+    }
+
+    /// Honest destination label for ordinary Privacy Hold resume controls (`NEW-03`).
+    public var currentHoldResumeDestinationLabel: String {
+        StudioPresentationSafety.holdResumeDestinationLabel(for: project)
+    }
+
+    /// Shares a 1080p-auto-fitted presentation screen/window in a reusable presentation scene with Presenter Bubble,
+    /// preserving the user's original camera-only scene intact and pruning unreferenced presentation sources (`NEW-02`).
+    public func shareScreenWithPresenterBubble(displayID: UInt32? = nil, window: DiscoveredWindow? = nil) {
+        let result = StudioPresentationSafety.applyShareWithPresenterBubble(
+            to: &project,
+            prePresentationCameraPresetID: &prePresentationCameraPresetID,
+            reusablePresentationPresetID: &reusablePresentationPresetID,
+            displayID: displayID,
+            window: window
+        )
+        for oldID in result.removedSourceIDs {
+            deferredNetworkSourceIDs.remove(oldID)
+            lostSourceAlerts.removeAll { $0.sourceID == oldID }
         }
-        if let camOnlyPreset = project.presets.first(where: { preset in
-            let visible = preset.layers.filter(\.isVisible)
-            return visible.count == 1 && project.sources.first(where: { $0.id == visible[0].sourceID })?.kind == .webcam
-        }) {
-            selectPreset(camOnlyPreset.id, instantCut: true)
+        switchProgram(to: result.presentationPresetID, kind: .cut)
+        syncAllSources()
+        syncRenderSnapshot()
+        notify("Sharing \(result.createdSourceName) with Presenter Bubble.")
+    }
+
+    /// Returns Program to a verified camera-only scene in 1 click (`NEW-02` / `NEW-03`).
+    /// Cuts while Privacy Hold remains active, verifies zero global or preset screen/window capture layers,
+    /// and keeps Privacy Hold active (failing closed) if no verified camera-only destination exists.
+    @discardableResult
+    public func returnToCameraScene() -> Bool {
+        let outcome = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: prePresentationCameraPresetID,
+            isPrivacyHoldActive: isPrivacyHoldActive,
+            currentMasterMuted: isMasterMuted,
+            preHoldMasterMuted: preHoldMasterMuted
+        )
+
+        guard outcome.succeeded, let targetID = outcome.targetPresetID else {
+            if !isPrivacyHoldActive {
+                activatePrivacyHold(message: outcome.reason)
+            } else {
+                notify(outcome.reason)
+            }
+            return false
+        }
+
+        // Cut Program directly to the verified camera-only scene WHILE Hold remains active (cancelling transitions).
+        switchProgram(to: targetID, kind: .cut)
+        syncAllSources()
+        syncRenderSnapshot()
+
+        // Verify Program is genuinely on the clean camera-only destination before lifting Hold.
+        guard let verified = activePreset,
+              verified.id == targetID,
+              isSafeReturnCameraDestination(verified) else {
+            if !isPrivacyHoldActive {
+                activatePrivacyHold(message: "Could not verify camera-only scene — Privacy Hold enabled.")
+            }
+            return false
+        }
+
+        if outcome.shouldLiftHold {
+            deactivatePrivacyHold(message: outcome.reason)
+        }
+        return true
+    }
+
+    private func activatePrivacyHold(message: String) {
+        guard !isPrivacyHoldActive else {
+            notify(message)
             return
         }
-        if let firstPreset = project.presets.first {
-            selectPreset(firstPreset.id, instantCut: true)
+        preHoldMasterMuted = isMasterMuted
+        isPrivacyHoldActive = true
+        isMasterMuted = true
+        audioMixer.setMasterMuted(true)
+        let holdSize = project.resolution.size
+        let fps = max(15, project.frameRate.rawValue)
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            let hostPTS = CMClockGetTime(CMClockGetHostTimeClock())
+            if let holdPB = self.makePrivacyHoldPixelBufferOnRenderQueue(size: holdSize) {
+                self.snapshotLock.lock()
+                self.lastProgramPixelBuffer = holdPB
+                self.snapshotLock.unlock()
+                self.videoSurfaceBus.enqueue(pixelBuffer: holdPB, channel: .program, presentationTime: hostPTS)
+                if self.virtualCamera.shouldPublishFrames {
+                    self.virtualCamera.publishFrame(holdPB, fps: fps)
+                }
+            } else {
+                self.snapshotLock.lock()
+                self.lastProgramPixelBuffer = nil
+                self.snapshotLock.unlock()
+            }
         }
+        notify(message)
+    }
+
+    private func deactivatePrivacyHold(message: String) {
+        guard isPrivacyHoldActive else { return }
+        isPrivacyHoldActive = false
+        isMasterMuted = preHoldMasterMuted
+        audioMixer.setMasterMuted(preHoldMasterMuted)
+        notify(message)
     }
 
     /// Instant Privacy Hold (`NEW-03`): switches all outputs to a clean `"Back Shortly"` card,
@@ -1544,41 +1687,16 @@ public final class StudioEngine: ObservableObject {
     /// Immediately overwrites cached program buffers so MCP/user snapshots can never leak a pre-hold frame.
     public func togglePrivacyHold() {
         if !isPrivacyHoldActive {
-            preHoldMasterMuted = isMasterMuted
-            isPrivacyHoldActive = true
-            isMasterMuted = true
-            audioMixer.setMasterMuted(true)
-            let holdSize = project.resolution.size
-            let fps = max(15, project.frameRate.rawValue)
-            renderQueue.async { [weak self] in
-                guard let self else { return }
-                let hostPTS = CMClockGetTime(CMClockGetHostTimeClock())
-                if let holdPB = self.makePrivacyHoldPixelBufferOnRenderQueue(size: holdSize) {
-                    self.snapshotLock.lock()
-                    self.lastProgramPixelBuffer = holdPB
-                    self.snapshotLock.unlock()
-                    self.videoSurfaceBus.enqueue(pixelBuffer: holdPB, channel: .program, presentationTime: hostPTS)
-                    if self.virtualCamera.shouldPublishFrames {
-                        self.virtualCamera.publishFrame(holdPB, fps: fps)
-                    }
-                } else {
-                    self.snapshotLock.lock()
-                    self.lastProgramPixelBuffer = nil
-                    self.snapshotLock.unlock()
-                }
-            }
-            notify("Privacy Hold active — camera & PrismCam audio paused.")
+            activatePrivacyHold(message: "Privacy Hold active — camera & PrismCam audio paused.")
         } else {
-            isPrivacyHoldActive = false
-            isMasterMuted = preHoldMasterMuted
-            audioMixer.setMasterMuted(preHoldMasterMuted)
-            notify("Returned from Privacy Hold.")
+            let dest = currentHoldResumeDestinationLabel
+            deactivatePrivacyHold(message: "Resumed \(dest) from Privacy Hold.")
         }
     }
 
     /// Saves the active camera layer's current look as the remembered default for this physical camera (`NEW-04`).
-    public func saveDeviceLookPresetForActiveCamera() {
-        guard let target = resolveAITargetLayerLocation(),
+    public func saveDeviceLookPresetForActiveCamera(targetLayerID: UUID? = nil) {
+        guard let target = resolveAITargetLayerLocation(preferredLayerID: targetLayerID),
               let src = project.sources.first(where: { $0.id == target.layer.sourceID }),
               let uid = src.deviceUniqueID, !uid.isEmpty else {
             notify("Select a physical webcam first.")
@@ -1989,10 +2107,13 @@ public final class StudioEngine: ObservableObject {
         deferredNetworkSourceIDs = deferredNetIDs
 
         project = sanitized
+        prePresentationCameraPresetID = nil
+        reusablePresentationPresetID = nil
         applyResolution(project.resolution)
         applyFrameRate(project.frameRate)
         virtualCamera.isEnabled = project.virtualCameraEnabled
-        sourceManager.syncSources(project.sources, deferredStartIDs: deferredNetIDs)
+        // Honor demand-driven source filtering right on import (preserving deferred network pause) (`OPT-01`).
+        syncAllSources()
         syncAudioChannels()
         updateVirtualAudioRouting()
         hotkeyManager.updateBindings(project.hotkeys)
@@ -2067,26 +2188,17 @@ public final class StudioEngine: ObservableObject {
         return "\(target.layer.name) · \(presetName) (\(scope))"
     }
 
-    /// Resolves the primary camera/editable layer targeted by Auto-Tune & MCP tools, using stable IDs (`FIX-08`).
-    private func resolveAITargetLayerLocation() -> (presetID: UUID, presetIndex: Int, layerIndex: Int, layer: SceneLayer)? {
-        guard let pIdx = editingPresetIndex ?? activePresetIndex,
-              project.presets.indices.contains(pIdx) else {
-            return nil
-        }
-        let presetID = project.presets[pIdx].id
-        let layers = project.presets[pIdx].layers
-        if let selID = selectedLayerID,
-           let lIdx = layers.firstIndex(where: { $0.id == selID }) {
-            return (presetID, pIdx, lIdx, layers[lIdx])
-        }
-        if let camIdx = layers.firstIndex(where: { layer in
-            let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind
-            return kind == .webcam || kind == .mobileCompanion
-        }) {
-            return (presetID, pIdx, camIdx, layers[camIdx])
-        }
-        guard !layers.isEmpty else { return nil }
-        return (presetID, pIdx, 0, layers[0])
+    private func resolveAITargetLayerLocation(
+        preferredLayerID: UUID? = nil,
+        preferredPresetID: UUID? = nil
+    ) -> (presetID: UUID, presetIndex: Int, layerIndex: Int, layer: SceneLayer)? {
+        StudioPresentationSafety.resolveAITargetLayer(
+            in: project,
+            editingPresetID: editingPreset?.id ?? activePreset?.id,
+            selectedLayerID: selectedLayerID,
+            preferredLayerID: preferredLayerID,
+            preferredPresetID: preferredPresetID
+        )
     }
 
     public func currentAITargetColorAndHardware() -> (ColorAdjustment, CameraHardwareSettings?) {
@@ -2116,8 +2228,12 @@ public final class StudioEngine: ObservableObject {
     /// Runs instant, 100% offline Face-Aware Apple Silicon Auto-Tune on the **target layer's actual source frame**
     /// (so Studio Mode Preview tunes the preview feed, never the on-air program feed) (`FIX-08`).
     @discardableResult
-    public func runOnDeviceFaceAwareAutoTune(goal: AIStudioGoal) -> AIStudioLookRecipe? {
-        guard let target = resolveAITargetLayerLocation() else {
+    public func runOnDeviceFaceAwareAutoTune(
+        goal: AIStudioGoal,
+        targetLayerID: UUID? = nil,
+        targetPresetID: UUID? = nil
+    ) -> AIStudioLookRecipe? {
+        guard let target = resolveAITargetLayerLocation(preferredLayerID: targetLayerID, preferredPresetID: targetPresetID) else {
             notify("No camera layer available to auto-tune.")
             return nil
         }
@@ -2134,14 +2250,24 @@ public final class StudioEngine: ObservableObject {
             currentColor: target.layer.color,
             goal: goal
         )
-        applyAILookRecipe(recipe, sourceLabel: "Auto-Tune")
+        applyAILookRecipe(
+            recipe,
+            sourceLabel: "Auto-Tune",
+            targetLayerID: target.layer.id,
+            targetPresetID: target.presetID
+        )
         return recipe
     }
 
     /// Safely applies a clamped `AIStudioLookRecipe` keyed by stable `(presetID, layerID, sourceID)`
     /// with an independent per-layer Undo stack (`FIX-08`).
-    public func applyAILookRecipe(_ recipe: AIStudioLookRecipe, sourceLabel: String = "Auto-Tune") {
-        guard let target = resolveAITargetLayerLocation() else { return }
+    public func applyAILookRecipe(
+        _ recipe: AIStudioLookRecipe,
+        sourceLabel: String = "Auto-Tune",
+        targetLayerID: UUID? = nil,
+        targetPresetID: UUID? = nil
+    ) {
+        guard let target = resolveAITargetLayerLocation(preferredLayerID: targetLayerID, preferredPresetID: targetPresetID) else { return }
         let safe = recipe.clamped()
 
         let srcHW = project.sources.first(where: { $0.id == target.layer.sourceID })?.cameraHardware
@@ -2207,8 +2333,8 @@ public final class StudioEngine: ObservableObject {
         notify("\(sourceLabel): \(safe.summary)")
     }
 
-    private func activeUndoSnapshotForCompareOrRevert() -> AILookUndoSnapshot? {
-        if let target = resolveAITargetLayerLocation(),
+    private func activeUndoSnapshotForCompareOrRevert(preferredLayerID: UUID? = nil) -> AILookUndoSnapshot? {
+        if let target = resolveAITargetLayerLocation(preferredLayerID: preferredLayerID),
            let latest = aiUndoStacksByLayer[target.layer.id]?.last {
             return latest
         }
@@ -2220,8 +2346,8 @@ public final class StudioEngine: ObservableObject {
     }
 
     /// Toggles live Before / After comparison on the real video feed without losing the tuned look (`FIX-08`).
-    public func setCompareOriginalLook(_ showOriginal: Bool) {
-        guard let snap = activeUndoSnapshotForCompareOrRevert(),
+    public func setCompareOriginalLook(_ showOriginal: Bool, targetLayerID: UUID? = nil) {
+        guard let snap = activeUndoSnapshotForCompareOrRevert(preferredLayerID: targetLayerID),
               let pIdx = project.presets.firstIndex(where: { $0.id == snap.presetID }),
               let lIdx = project.presets[pIdx].layers.firstIndex(where: { $0.id == snap.layerID }) else {
             return
@@ -2244,8 +2370,8 @@ public final class StudioEngine: ObservableObject {
     }
 
     /// Restores the exact pre-Auto-Tune settings for the targeted layer by stable UUID (`FIX-08`).
-    public func revertAILookRecipe() {
-        guard let snap = activeUndoSnapshotForCompareOrRevert() else { return }
+    public func revertAILookRecipe(targetLayerID: UUID? = nil) {
+        guard let snap = activeUndoSnapshotForCompareOrRevert(preferredLayerID: targetLayerID) else { return }
         if let pIdx = project.presets.firstIndex(where: { $0.id == snap.presetID }),
            let lIdx = project.presets[pIdx].layers.firstIndex(where: { $0.id == snap.layerID }) {
             project.presets[pIdx].layers[lIdx].color = snap.color
@@ -2277,6 +2403,28 @@ public final class StudioEngine: ObservableObject {
 
     /// Verifies PrismCam's virtual camera end-to-end by opening an independent local `AVCaptureSession`
     /// reading `"PrismCam Studio Camera"` while rendering moving numbered frames, plus checking mic & permissions.
+    public nonisolated static func hasActiveLiveOutputsBlockingSetupCheck(
+        isRecording: Bool,
+        isStreaming: Bool,
+        externalVirtualCamViewers: Int,
+        ndiEnabled: Bool,
+        ndiSending: Bool,
+        lanEnabled: Bool,
+        lanActive: Bool,
+        cleanFeedOpen: Bool
+    ) -> Bool {
+        StudioPresentationSafety.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: isRecording,
+            isStreaming: isStreaming,
+            externalVirtualCamViewers: externalVirtualCamViewers,
+            ndiEnabled: ndiEnabled,
+            ndiSending: ndiSending,
+            lanEnabled: lanEnabled,
+            lanActive: lanActive,
+            cleanFeedOpen: cleanFeedOpen
+        )
+    }
+
     public func runSetupCheck() async {
         guard !isRunningSetupCheck else { return }
 
@@ -2303,15 +2451,26 @@ public final class StudioEngine: ObservableObject {
             )
             return
         }
-        if isRecording || isStreaming || virtualCamera.externalViewerStatus.count > 0 {
+        // Pure helper check covering EVERY live output path before running Check Setup (`NEW-01`).
+        let hasLiveExternalOutputs = Self.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: isRecording,
+            isStreaming: isStreaming,
+            externalVirtualCamViewers: virtualCamera.externalViewerStatus.count,
+            ndiEnabled: project.ndiOutputEnabled,
+            ndiSending: ndiBroadcaster.isSending,
+            lanEnabled: project.lanBroadcastEnabled,
+            lanActive: lanBroadcaster.wantsFrameNow || lanBroadcaster.connectedClientCount > 0,
+            cleanFeedOpen: isCleanFeedWindowOpen
+        )
+        if hasLiveExternalOutputs {
             lastSetupCheckResult = SetupCheckResult(
                 passed: false,
                 microphoneName: activeMicName,
                 microphonePermissionGranted: micGranted,
                 screenPermissionGranted: screenGranted,
                 virtualCameraStatus: virtualCamera.currentViewerStatus,
-                summary: "Finish your active call, recording, or stream before running Check Setup.",
-                guidance: ["Check Setup temporarily sends numbered test frames to verify live virtual camera motion."]
+                summary: "Finish your active call, broadcast, recording, or clean feed before running Check Setup.",
+                guidance: ["Check Setup temporarily sends numbered test frames to verify live virtual camera motion and never interrupts live outputs."]
             )
             return
         }
@@ -3129,8 +3288,31 @@ public final class StudioEngine: ObservableObject {
             return
         }
         if snap.isRunningSetupCheck {
-            if let testPB = makeSetupCheckPixelBufferOnRenderQueue(size: canvasSize, frameNumber: snap.setupCheckFrameIndex) {
-                publishBuffer(testPB)
+            // Double-guard live outputs mid-check (`NEW-01`): if any external viewer or live broadcast/clean-feed
+            // appeared mid-check, never send numbered test frames out; and route test frames ONLY to the virtual camera
+            // self-test sink (never to recorder, RTMP, NDI, LAN, or Clean Feed!).
+            let liveBlocked = Self.hasActiveLiveOutputsBlockingSetupCheck(
+                isRecording: recorder.isRecording,
+                isStreaming: rtmpStreamer.isStreaming,
+                externalVirtualCamViewers: virtualCamera.externalViewerStatus.count,
+                ndiEnabled: project.ndiOutputEnabled,
+                ndiSending: ndiBroadcaster.isSending,
+                lanEnabled: project.lanBroadcastEnabled,
+                lanActive: lanBroadcaster.wantsFrameNow || lanBroadcaster.connectedClientCount > 0,
+                cleanFeedOpen: snap.isCleanFeedWindowOpen
+            )
+            if !liveBlocked,
+               let testPB = makeSetupCheckPixelBufferOnRenderQueue(size: canvasSize, frameNumber: snap.setupCheckFrameIndex) {
+                if wantsVirtualCam {
+                    self.virtualCamera.publishFrame(testPB, fps: fps)
+                }
+                if snap.isMainWindowVisible && !snap.isCleanFeedWindowOpen {
+                    self.videoSurfaceBus.enqueue(
+                        pixelBuffer: testPB,
+                        channel: .program,
+                        presentationTime: CMClockGetTime(CMClockGetHostTimeClock())
+                    )
+                }
                 frameCounter &+= 1
             }
             let renderMs = (CACurrentMediaTime() - tickStart) * 1000.0

@@ -220,9 +220,10 @@ public final class StudioDemandController: @unchecked Sendable {
         lock.unlock()
 
         // Only run AudioMixerEngine when an output, live monitor, or Audio meter view actually consumes PrismCam audio
+        // (OPT-01: video-only recordings with `includeAudio == false` never wake the audio engine or mic!)
         let hasMonitoredChannel = project.audioChannels.contains { $0.monitorOutput && !$0.isMuted }
         let needsAudioEngine =
-            input.isRecording ||
+            (input.isRecording && project.recording.includeAudio) ||
             input.isStreaming ||
             (project.virtualAudioRoutingEnabled && project.virtualAudioOutputUID != nil) ||
             (input.isMainWindowVisible && (hasMonitoredChannel || input.isAudioTabVisible))

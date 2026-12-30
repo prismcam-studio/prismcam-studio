@@ -5006,4 +5006,391 @@ struct PrismCamStudioTests {
         #expect(disconnectCallbackFired == false)
         #expect(sink.isConnected == false)
     }
+
+    // MARK: - 63. NEW-02 & NEW-03: Bulletproof Return to Camera, Privacy Hold & Repeated Share Cleanup
+
+    @Test func testNEW02NEW03ReturnToCameraHoldSafetyAndRepeatedShares() throws {
+        var project = StudioProject.makeStarterProject()
+        let mainCamPresetID = project.presets[0].id
+        let originalMainLayers = project.presets[0].layers
+        let initialSourceCount = project.sources.count
+        var savedCamID: UUID? = nil
+        var reusePresID: UUID? = nil
+
+        let win = DiscoveredWindow(windowID: 42, title: "Deck", appName: "Keynote", ownerBundleID: "com.apple.iWork.Keynote", width: 1280, height: 720)
+
+        // 1. Sharing a window keeps Main Camera intact and moves Program to a reusable presentation scene
+        let winShare = StudioPresentationSafety.applyShareWithPresenterBubble(
+            to: &project,
+            prePresentationCameraPresetID: &savedCamID,
+            reusablePresentationPresetID: &reusePresID,
+            window: win
+        )
+        project.activePresetID = winShare.presentationPresetID
+        #expect(winShare.presentationPresetID != mainCamPresetID)
+        #expect(project.presets[0].layers == originalMainLayers)
+        #expect(StudioPresentationSafety.holdResumeDestinationLabel(for: project) == "Presentation")
+
+        // 2. Return to Camera selects the untouched Main Camera scene
+        let ret1 = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: savedCamID,
+            isPrivacyHoldActive: false,
+            currentMasterMuted: false,
+            preHoldMasterMuted: false
+        )
+        #expect(ret1.succeeded == true)
+        #expect(ret1.targetPresetID == mainCamPresetID)
+        #expect(ret1.shouldKeepOrEnableHold == false)
+
+        // 3. Return from Hold (initially unmuted) cuts safely and lifts Hold unmuted
+        let retFromHoldUnmuted = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: savedCamID,
+            isPrivacyHoldActive: true,
+            currentMasterMuted: true,
+            preHoldMasterMuted: false
+        )
+        #expect(retFromHoldUnmuted.succeeded == true)
+        #expect(retFromHoldUnmuted.targetPresetID == mainCamPresetID)
+        #expect(retFromHoldUnmuted.shouldLiftHold == true)
+        #expect(retFromHoldUnmuted.resultingMasterMuted == false)
+
+        // 4. Return from Hold when previously muted preserves prior mute state
+        let retFromHoldPriorMuted = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: savedCamID,
+            isPrivacyHoldActive: true,
+            currentMasterMuted: true,
+            preHoldMasterMuted: true
+        )
+        #expect(retFromHoldPriorMuted.succeeded == true)
+        #expect(retFromHoldPriorMuted.shouldLiftHold == true)
+        #expect(retFromHoldPriorMuted.resultingMasterMuted == true)
+
+        // 5. Twenty repeated alternating window/display shares keep Main Camera & source count bounded
+        let distinctPreviewID = project.presets[2].id
+        project.studioModeEnabled = true
+        project.previewPresetID = distinctPreviewID
+        for i in 0..<20 {
+            if i % 2 == 0 {
+                let w = DiscoveredWindow(windowID: UInt32(100 + i), title: "Slide \(i)", appName: "Keynote", ownerBundleID: "com.apple.iWork.Keynote", width: 1280, height: 720)
+                let res = StudioPresentationSafety.applyShareWithPresenterBubble(
+                    to: &project,
+                    prePresentationCameraPresetID: &savedCamID,
+                    reusablePresentationPresetID: &reusePresID,
+                    window: w
+                )
+                project.activePresetID = res.presentationPresetID
+            } else {
+                let res = StudioPresentationSafety.applyShareWithPresenterBubble(
+                    to: &project,
+                    prePresentationCameraPresetID: &savedCamID,
+                    reusablePresentationPresetID: &reusePresID,
+                    displayID: UInt32(90 + (i % 2))
+                )
+                project.activePresetID = res.presentationPresetID
+            }
+        }
+        #expect(project.presets[0].layers == originalMainLayers)
+        #expect(project.sources.count == initialSourceCount)
+        #expect(project.previewPresetID == distinctPreviewID)
+
+        // 6. Global capture layer forces fail-closed Privacy Hold on Return to Camera
+        let dispSrc = VideoSourceConfig(name: "Global Share", kind: .screenDisplay, displayID: 91)
+        project.sources.append(dispSrc)
+        project.globalLayers = [SceneLayer(name: "Global Share", sourceID: dispSrc.id, isVisible: true)]
+        let retGlobal = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: savedCamID,
+            isPrivacyHoldActive: false,
+            currentMasterMuted: false,
+            preHoldMasterMuted: false
+        )
+        #expect(retGlobal.succeeded == false)
+        #expect(retGlobal.shouldKeepOrEnableHold == true)
+        #expect(retGlobal.resultingMasterMuted == true)
+
+        // 7. Removing only Main Camera leaves Whiteboard+PiP & Screen+PiP — NEITHER is camera-only,
+        // so Return to Camera must fail closed and keep Privacy Hold active!
+        project.globalLayers.removeAll()
+        project.presets.removeFirst()
+        #expect(project.presets.contains(where: { StudioPresentationSafety.isCleanCameraOnlyPreset($0, in: project) }) == false)
+        let retNoClean = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: savedCamID,
+            isPrivacyHoldActive: true,
+            currentMasterMuted: true,
+            preHoldMasterMuted: false
+        )
+        #expect(retNoClean.succeeded == false)
+        #expect(retNoClean.shouldKeepOrEnableHold == true)
+        #expect(retNoClean.shouldLiftHold == false)
+        #expect(retNoClean.resultingMasterMuted == true)
+    }
+
+    // MARK: - 64. FIX-04: RTMP Audio Ring Silence-Debt Trim, No-Replay Preservation & Startup Retain
+
+    @Test func testFIX04RTMPAudioRingSilenceDebtTrimNoReplayPreservationAndStartupRetain() throws {
+        // 1. Startup trimToRetainRecent preserves initial t=0 audio instead of clearing it
+        let startupRing = InterleavedStereoPCMRingBuffer(capacityFrames: 96_000)
+        let block1600 = [Float](repeating: 0.25, count: 1600 * 2)
+        block1600.withUnsafeBufferPointer { ptr in
+            startupRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1600, nowSec: 0.000)
+            startupRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1600, nowSec: 0.033)
+        }
+        startupRing.trimToRetainRecent(frames: 4800, anchorHostSec: 0.0)
+        #expect(startupRing.availableFrameCount == 3200)
+
+        // Reconnect trimToRetainRecent drops stale pre-keyframe audio while keeping keyframe overlap
+        let reconnectRing = InterleavedStereoPCMRingBuffer(capacityFrames: 96_000)
+        let block1024 = [Float](repeating: 0.5, count: 1024 * 2)
+        block1024.withUnsafeBufferPointer { ptr in
+            for i in 0..<40 {
+                reconnectRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1024, nowSec: Double(i) * 0.0213)
+            }
+        }
+        reconnectRing.trimToRetainRecent(frames: 1200, anchorHostSec: 10.0)
+        #expect(reconnectRing.availableFrameCount == 1200)
+
+        // 2. Stall with silence padding + catch-up burst trims exact padded silence debt
+        let stallRing = InterleavedStereoPCMRingBuffer(capacityFrames: 96_000)
+        var drainBuf = [Float](repeating: 0, count: 960 * 2)
+        block1024.withUnsafeBufferPointer { ptr in
+            stallRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1024, nowSec: 1.0)
+        }
+        // Drain initial 1024 + pad 38 * 960 = 36,480 silence frames during stall
+        drainBuf.withUnsafeMutableBufferPointer { dst in
+            _ = stallRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: true)
+            _ = stallRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: true) // 64 real + 896 silence
+            for _ in 0..<37 {
+                _ = stallRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: true)
+            }
+        }
+        let expectedDebt = stallRing.pendingSilenceDebtFrames
+        #expect(expectedDebt == 896 + 37 * 960)
+        // Burst-replay 55 delayed 1024-sample blocks in <5ms
+        block1024.withUnsafeBufferPointer { ptr in
+            for i in 0..<55 {
+                stallRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1024, nowSec: 2.2 + Double(i) * 0.0001)
+            }
+        }
+        #expect(stallRing.pendingSilenceDebtFrames == 0)
+        #expect(stallRing.trimmedLateFrameCount == Int64(expectedDebt))
+        #expect(stallRing.availableFrameCount == 55 * 1024 - expectedDebt)
+
+        // 3. True no-replay dropout (steady 1x live resumption) drops ZERO valid samples
+        let dropoutRing = InterleavedStereoPCMRingBuffer(capacityFrames: 96_000)
+        block1024.withUnsafeBufferPointer { ptr in
+            dropoutRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1024, nowSec: 1.0)
+        }
+        drainBuf.withUnsafeMutableBufferPointer { dst in
+            _ = dropoutRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: true)
+            for _ in 0..<20 {
+                _ = dropoutRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: true)
+            }
+        }
+        #expect(dropoutRing.pendingSilenceDebtFrames > 15_000)
+        block1024.withUnsafeBufferPointer { ptr in
+            for i in 0..<10 {
+                dropoutRing.writeInterleaved(samples: ptr.baseAddress!, frameCount: 1024, nowSec: 2.0 + Double(i) * 0.02133)
+                drainBuf.withUnsafeMutableBufferPointer { dst in
+                    _ = dropoutRing.readInterleaved(into: dst.baseAddress!, frameCount: 960, padSilenceIfShort: false)
+                }
+            }
+        }
+        #expect(dropoutRing.trimmedLateFrameCount == 0)
+        #expect(dropoutRing.pendingSilenceDebtFrames == 0)
+    }
+
+    // MARK: - 65. OPT-03: Unified Single-Owner CMIOFramePacer Under Alternating Jitter
+
+    @Test func testOPT03UnifiedCMIOFramePacerJitterStability() throws {
+        func simulate(inputFPS: Int, requestedFPS: Int, oddJitterMs: Double, phaseShift: Int = 0) -> (immediate: Int, timer: Int) {
+            var pacer = CMIOFramePacer()
+            let durationSec = 4.0
+            let totalInputs = Int(durationSec * Double(inputFPS))
+            let reqPeriodNs = UInt64(round(1_000_000_000.0 / Double(requestedFPS)))
+
+            // Build sorted merged timeline of arrivals + timer ticks
+            var events: [(t: UInt64, isArrival: Bool)] = []
+            for i in 0..<totalInputs {
+                let jitterSec = ((i + phaseShift) % 2 == 1) ? (oddJitterMs / 1000.0) : 0.0
+                let tNs = UInt64(round((Double(i) / Double(inputFPS) + jitterSec) * 1_000_000_000.0)) + 1_000_000_000
+                events.append((tNs, true))
+            }
+            var tTick: UInt64 = 1_000_000_000
+            let endTick: UInt64 = 1_000_000_000 + UInt64(durationSec * 1_000_000_000.0)
+            while tTick < endTick {
+                events.append((tTick, false))
+                tTick += reqPeriodNs
+            }
+            events.sort { $0.t < $1.t }
+
+            var immediateCount = 0
+            var timerCount = 0
+            var lastArrival: UInt64 = 0
+            for ev in events {
+                if ev.isArrival {
+                    lastArrival = ev.t
+                    if pacer.shouldSendOnArrival(nowNanos: ev.t, requestedFPS: requestedFPS) {
+                        immediateCount += 1
+                    }
+                } else {
+                    let fresh = lastArrival > 0 && ev.t >= lastArrival && (ev.t - lastArrival) < 250_000_000
+                    if fresh && pacer.shouldSendOnTimer(nowNanos: ev.t, requestedFPS: requestedFPS, sinkIsFresh: true) {
+                        timerCount += 1
+                    }
+                }
+            }
+            return (immediateCount, timerCount)
+        }
+
+        // 60->30 with 4.5 ms alternating jitter (both start phases): ~120 sends, NEVER doubled to 235!
+        let r60to30Even = simulate(inputFPS: 60, requestedFPS: 30, oddJitterMs: 4.5, phaseShift: 0)
+        #expect((118...122).contains(r60to30Even.immediate + r60to30Even.timer))
+        #expect(r60to30Even.timer == 0)
+
+        let r60to30Odd = simulate(inputFPS: 60, requestedFPS: 30, oddJitterMs: 4.5, phaseShift: 1)
+        #expect((118...122).contains(r60to30Odd.immediate + r60to30Odd.timer))
+        #expect(r60to30Odd.timer == 0)
+
+        // 60->60 with 4.5 ms alternating jitter: ~240 sends, NEVER halved to 123!
+        let r60to60 = simulate(inputFPS: 60, requestedFPS: 60, oddJitterMs: 4.5, phaseShift: 0)
+        #expect((238...240).contains(r60to60.immediate + r60to60.timer))
+        #expect(r60to60.timer == 0)
+
+        // 60->50 with 4.5 ms jitter: switches cleanly to clocked mode, ~200 sends total
+        let r60to50 = simulate(inputFPS: 60, requestedFPS: 50, oddJitterMs: 4.5, phaseShift: 0)
+        #expect((194...204).contains(r60to50.immediate + r60to50.timer))
+        #expect(r60to50.timer >= 180)
+    }
+
+    // MARK: - 66. FIX-01, NEW-01, OPT-01 & FIX-08 Hardening
+
+    @Test func testFIX01NEW01OPT01FIX08WindowOwnerGuardSetupIsolationVideoOnlyAudioAndSimpleAutoTune() throws {
+        // FIX-01: Legacy/imported window lacking saved ownerBundleID MUST fail closed
+        let inbox = DiscoveredWindow(windowID: 42, title: "Inbox", appName: "Mail", ownerBundleID: "com.apple.mail", width: 1000, height: 700)
+        #expect(ScreenCaptureSourceProvider.selectWindow(from: [inbox], windowID: 42, ownerBundleID: nil) == nil)
+        #expect(ScreenCaptureSourceProvider.selectWindow(from: [inbox], windowID: 42, ownerBundleID: "   ") == nil)
+        #expect(ScreenCaptureSourceProvider.selectWindow(from: [inbox], windowID: 42, ownerBundleID: "com.apple.mail")?.windowID == 42)
+
+        // NEW-01: Setup check guard blocks ALL live output paths (including NDI, LAN, Clean Feed)
+        #expect(StudioPresentationSafety.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: false, isStreaming: false, externalVirtualCamViewers: 0,
+            ndiEnabled: false, ndiSending: false, lanEnabled: false, lanActive: false, cleanFeedOpen: false
+        ) == false)
+        #expect(StudioPresentationSafety.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: false, isStreaming: false, externalVirtualCamViewers: 0,
+            ndiEnabled: true, ndiSending: true, lanEnabled: false, lanActive: false, cleanFeedOpen: false
+        ) == true)
+        #expect(StudioPresentationSafety.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: false, isStreaming: false, externalVirtualCamViewers: 0,
+            ndiEnabled: false, ndiSending: false, lanEnabled: true, lanActive: true, cleanFeedOpen: false
+        ) == true)
+        #expect(StudioPresentationSafety.hasActiveLiveOutputsBlockingSetupCheck(
+            isRecording: false, isStreaming: false, externalVirtualCamViewers: 0,
+            ndiEnabled: false, ndiSending: false, lanEnabled: false, lanActive: false, cleanFeedOpen: true
+        ) == true)
+
+        // OPT-01: Video-only recording (includeAudio == false) does not demand AudioMixerEngine
+        var videoOnlyProject = StudioProject.makeStarterProject()
+        videoOnlyProject.audioChannels = []
+        videoOnlyProject.virtualAudioRoutingEnabled = false
+        videoOnlyProject.recording.includeAudio = false
+        let controller = StudioDemandController(gracePeriodSeconds: 0)
+        let videoOnlyPlan = controller.evaluate(
+            input: StudioDemandInput(project: videoOnlyProject, isMainWindowVisible: true, isRecording: true),
+            now: 1.0
+        )
+        #expect(videoOnlyPlan.needsAudioEngine == false)
+
+        videoOnlyProject.recording.includeAudio = true
+        let withAudioPlan = controller.evaluate(
+            input: StudioDemandInput(project: videoOnlyProject, isMainWindowVisible: true, isRecording: true),
+            now: 2.0
+        )
+        #expect(withAudioPlan.needsAudioEngine == true)
+
+        // FIX-08: Simple Mode Auto-Tune targets visible camera layer (Presenter PiP), NEVER Desktop Share
+        var project = StudioProject.makeStarterProject()
+        project.interfaceMode = .simple
+        let pipPreset = project.presets[1]
+        project.activePresetID = pipPreset.id
+        let desktopLayerID = pipPreset.layers[0].id
+        let cameraLayerID = pipPreset.layers[1].id
+        let simpleTarget = try #require(StudioPresentationSafety.resolveAITargetLayer(
+            in: project,
+            editingPresetID: pipPreset.id,
+            selectedLayerID: desktopLayerID
+        ))
+        #expect(simpleTarget.layer.id == cameraLayerID)
+
+        // Pro Mode keeps explicit selectedLayerID selection
+        project.interfaceMode = .pro
+        let proTarget = try #require(StudioPresentationSafety.resolveAITargetLayer(
+            in: project,
+            editingPresetID: pipPreset.id,
+            selectedLayerID: desktopLayerID
+        ))
+        #expect(proTarget.layer.id == desktopLayerID)
+    }
+
+    // MARK: - 67. NEW-04 Clean Finalization Marker & Native In-App Updater Security
+
+    @Test func testNEW04CleanFinalizationMarkerAndInAppUpdaterSecurity() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pc_t67_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Clean finalization xattr distinguishes finalized vs interrupted files
+        let cleanFile = tmpDir.appendingPathComponent("PrismCam_clean.mp4")
+        let interruptedFile = tmpDir.appendingPathComponent("PrismCam_interrupted.mp4")
+        try Data("stub".utf8).write(to: cleanFile)
+        try Data("stub".utf8).write(to: interruptedFile)
+        VideoRecorder.markCleanlyFinalized(url: cleanFile)
+        #expect(VideoRecorder.isMarkedCleanlyFinalized(url: cleanFile) == true)
+        #expect(VideoRecorder.isMarkedCleanlyFinalized(url: interruptedFile) == false)
+
+        // 2. AppUpdateChecker host allowlist, SHA256SUMS parsing & streaming SHA-256 verification
+        #expect(AppUpdateChecker.isAllowedDownloadURL(URL(string: "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/PrismCamStudio-1.7.1-arm64.dmg")!) == true)
+        #expect(AppUpdateChecker.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/foo.dmg")!) == true)
+        #expect(AppUpdateChecker.isAllowedDownloadURL(URL(string: "http://github.com/foo.dmg")!) == false)
+        #expect(AppUpdateChecker.isAllowedDownloadURL(URL(string: "https://evil.example.com/PrismCamStudio-1.7.1-arm64.dmg")!) == false)
+
+        let payloadData = Data("prismcam-verified-dmg-fixture".utf8)
+        let dmgFile = tmpDir.appendingPathComponent("PrismCamStudio-1.7.1-arm64.dmg")
+        try payloadData.write(to: dmgFile)
+        let digest = try AppUpdateChecker.sha256Hex(of: dmgFile)
+        #expect(digest.count == 64)
+        let sumsText = "\(digest)  PrismCamStudio-1.7.1-arm64.dmg\n"
+        #expect(AppUpdateChecker.parseExpectedSHA256(from: Data(sumsText.utf8), fileName: "PrismCamStudio-1.7.1-arm64.dmg") == digest)
+        #expect(AppUpdateChecker.parseExpectedSHA256(from: Data(sumsText.utf8), fileName: "other.dmg") == nil)
+
+        let releaseJSON = """
+        {
+          "tag_name": "v1.7.1",
+          "html_url": "https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.7.1",
+          "body": "Bug fixes",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "PrismCamStudio-1.7.1-arm64.dmg",
+              "browser_download_url": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/PrismCamStudio-1.7.1-arm64.dmg",
+              "size": 4752676
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/SHA256SUMS.txt",
+              "size": 98
+            }
+          ]
+        }
+        """
+        let parsed = try #require(AppUpdateChecker.parseLatestRelease(from: Data(releaseJSON.utf8), currentVersion: "1.7.0"))
+        #expect(parsed.dmgFileName == "PrismCamStudio-1.7.1-arm64.dmg")
+        #expect(parsed.dmgByteSize == 4_752_676)
+        #expect(parsed.checksumsDownloadURL?.lastPathComponent == "SHA256SUMS.txt")
+    }
 }

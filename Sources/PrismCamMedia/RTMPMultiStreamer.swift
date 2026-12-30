@@ -36,14 +36,26 @@ public enum RTMPStreamerError: LocalizedError {
 // MARK: - Thread-Safe Interleaved Stereo PCM Ring Buffer
 
 /// Bounded, real-time-safe stereo 48 kHz Float32 interleaved PCM ring buffer with explicit
-/// overflow accounting (`overwrittenFrameCount`) so lost audio samples are never silent (FIX-04).
+/// overflow accounting (`overwrittenFrameCount`), silence-padding debt tracking (`silencePaddedFrameCount`),
+/// and catch-up / late-sample trimming so brief producer stalls never leave stream audio permanently late (FIX-04).
 public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
+    private static let sampleRate: Double = 48_000.0
+    private static let maxSilenceDebtFrames: Int = 48_000 * 10
+
     private struct Storage {
         var samples: [Float] // interleaved [L0, R0, L1, R1, ...]
         var readFrame: Int = 0
         var writeFrame: Int = 0
         var availableFrames: Int = 0
         var overwrittenFrames: Int64 = 0
+        var hasObservedAudio: Bool = false
+        var silenceDebtFrames: Int = 0
+        var silencePaddedFrames: Int64 = 0
+        var trimmedLateFrames: Int64 = 0
+        var lastWriteTimeSec: Double = 0
+        var steadyRealTimeWrites: Int = 0
+        var timelineAnchorHostSec: Double = 0
+        var timelineEmittedFrames: Int64 = 0
     }
 
     public let capacityFrames: Int
@@ -63,18 +75,111 @@ public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
         state.withLock { $0.overwrittenFrames }
     }
 
+    public var silencePaddedFrameCount: Int64 {
+        state.withLock { $0.silencePaddedFrames }
+    }
+
+    public var trimmedLateFrameCount: Int64 {
+        state.withLock { $0.trimmedLateFrames }
+    }
+
+    public var pendingSilenceDebtFrames: Int {
+        state.withLock { $0.silenceDebtFrames }
+    }
+
     public func clear(resetCounters: Bool = false) {
         state.withLock { s in
             s.readFrame = 0
             s.writeFrame = 0
             s.availableFrames = 0
+            s.silenceDebtFrames = 0
+            s.steadyRealTimeWrites = 0
+            s.lastWriteTimeSec = 0
+            s.timelineAnchorHostSec = 0
+            s.timelineEmittedFrames = 0
             if resetCounters {
                 s.overwrittenFrames = 0
+                s.silencePaddedFrames = 0
+                s.trimmedLateFrames = 0
+                s.hasObservedAudio = false
             }
         }
     }
 
-    public func writePlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
+    /// Trims the oldest queued frames so at most `keepFrames` newest frames remain, and anchors the
+    /// emitted audio timeline to `anchorHostSec` (the exact capture host time of the worker's first keyframe).
+    /// Preserves startup audio overlapping the first video frame while dropping stale pre-keyframe audio on reconnects (FIX-04).
+    public func trimToRetainRecent(frames keepFrames: Int, anchorHostSec: Double = 0) {
+        let cap = capacityFrames
+        state.withLock { s in
+            let retain = max(0, min(s.availableFrames, keepFrames))
+            let drop = s.availableFrames - retain
+            if drop > 0 {
+                s.readFrame = (s.readFrame + drop) % cap
+                s.availableFrames = retain
+            }
+            s.silenceDebtFrames = 0
+            s.steadyRealTimeWrites = 0
+            s.timelineAnchorHostSec = anchorHostSec
+            s.timelineEmittedFrames = 0
+        }
+    }
+
+    private func reconcileSilenceDebtLocked(
+        _ s: inout Storage,
+        incomingFrames: Int,
+        nowSec: Double,
+        captureHostTime: Double?
+    ) {
+        s.hasObservedAudio = true
+        defer { s.lastWriteTimeSec = nowSec }
+        guard s.silenceDebtFrames > 0 else { return }
+
+        let cap = capacityFrames
+        let blockDurSec = Double(incomingFrames) / Self.sampleRate
+        let dt = (s.lastWriteTimeSec > 0) ? max(0, nowSec - s.lastWriteTimeSec) : blockDurSec
+        let isBurstArrival = (s.lastWriteTimeSec > 0) && (dt < blockDurSec * 0.65)
+        let watermark = max(incomingFrames + 960, 2400)
+
+        var timestampLateFrames = 0
+        if let captureHostTime, s.timelineAnchorHostSec > 0 {
+            let emittedEndSec = s.timelineAnchorHostSec + (Double(s.timelineEmittedFrames) / Self.sampleRate)
+            let lagSec = emittedEndSec - captureHostTime
+            if lagSec > 0.025 {
+                timestampLateFrames = Int(round(lagSec * Self.sampleRate))
+            }
+        }
+
+        if timestampLateFrames > 0 || isBurstArrival || s.availableFrames > watermark {
+            s.steadyRealTimeWrites = 0
+            let targetFloor = isBurstArrival ? 960 : max(960, incomingFrames)
+            let excessByDepth = max(0, s.availableFrames - targetFloor)
+            let desiredTrim = max(excessByDepth, min(timestampLateFrames, s.availableFrames))
+            let trim = min(desiredTrim, s.silenceDebtFrames)
+            if trim > 0 {
+                s.readFrame = (s.readFrame + trim) % cap
+                s.availableFrames -= trim
+                s.silenceDebtFrames -= trim
+                s.trimmedLateFrames += Int64(trim)
+            }
+        } else {
+            // Steady 1x live audio after a true dropout (no backlog replay): never trim valid live audio;
+            // expire the old silence debt once real-time pacing is confirmed.
+            s.steadyRealTimeWrites += 1
+            if s.steadyRealTimeWrites >= 8 {
+                s.silenceDebtFrames = 0
+                s.steadyRealTimeWrites = 0
+            }
+        }
+    }
+
+    public func writePlanar(
+        left: UnsafePointer<Float>,
+        right: UnsafePointer<Float>,
+        frameCount: Int,
+        captureHostTime: Double? = nil,
+        nowSec: Double = CACurrentMediaTime()
+    ) {
         guard frameCount > 0 else { return }
         let cap = capacityFrames
         state.withLockUnchecked { s in
@@ -109,10 +214,16 @@ public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
 
             s.writeFrame = (s.writeFrame + framesToWrite) % cap
             s.availableFrames += framesToWrite
+            reconcileSilenceDebtLocked(&s, incomingFrames: framesToWrite, nowSec: nowSec, captureHostTime: captureHostTime)
         }
     }
 
-    public func writeInterleaved(samples: UnsafePointer<Float>, frameCount: Int) {
+    public func writeInterleaved(
+        samples: UnsafePointer<Float>,
+        frameCount: Int,
+        captureHostTime: Double? = nil,
+        nowSec: Double = CACurrentMediaTime()
+    ) {
         guard frameCount > 0 else { return }
         let cap = capacityFrames
         state.withLockUnchecked { s in
@@ -147,11 +258,13 @@ public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
 
             s.writeFrame = (s.writeFrame + framesToWrite) % cap
             s.availableFrames += framesToWrite
+            reconcileSilenceDebtLocked(&s, incomingFrames: framesToWrite, nowSec: nowSec, captureHostTime: captureHostTime)
         }
     }
 
     /// Reads up to `frameCount` stereo frames into `destination`.
-    /// When `padSilenceIfShort` is true, pads any shortfall with silence so real-time FFmpeg never starves.
+    /// When `padSilenceIfShort` is true, pads any shortfall with silence so real-time FFmpeg never starves,
+    /// and records the exact padded silence frames so delayed backlog audio can be trimmed back in sync (FIX-04).
     @discardableResult
     public func readInterleaved(
         into destination: UnsafeMutablePointer<Float>,
@@ -179,6 +292,17 @@ public final class InterleavedStereoPCMRingBuffer: @unchecked Sendable {
 
                 s.readFrame = (s.readFrame + count) % cap
                 s.availableFrames -= count
+            }
+
+            if padSilenceIfShort {
+                let missed = frameCount - count
+                if missed > 0 && s.hasObservedAudio {
+                    s.silenceDebtFrames = min(s.silenceDebtFrames + missed, Self.maxSilenceDebtFrames)
+                    s.silencePaddedFrames += Int64(missed)
+                }
+                s.timelineEmittedFrames += Int64(frameCount)
+            } else {
+                s.timelineEmittedFrames += Int64(count)
             }
             return count
         }
@@ -386,8 +510,29 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
             guard let base = rawBuf.baseAddress else { return true }
             return writeRawChunk(base: base, byteCount: Self.chunkByteCount)
         }
-        if !writeOK {
+        if !writeOK || !pendingBytes.isEmpty {
             return
+        }
+
+        // Catch-up drain (FIX-04): if the FIFO took ~0.3-0.5s to open at stream start (or briefly hit EAGAIN),
+        // drain excess real queued PCM down toward ~40ms using non-blocking writes (never padding silence!)
+        // so the audio ring never carries a permanent ~430ms queue lag into future dropouts or stalls.
+        var extraChunks = 0
+        while extraChunks < 8 && ringBuffer.availableFrameCount >= Self.chunkStereoFrames * 3 {
+            let readFrames = chunkFloats.withUnsafeMutableBufferPointer { buf -> Int in
+                guard let base = buf.baseAddress else { return 0 }
+                return ringBuffer.readInterleaved(into: base, frameCount: Self.chunkStereoFrames, padSilenceIfShort: false)
+            }
+            guard readFrames > 0 else { break }
+            let byteCount = readFrames * 2 * MemoryLayout<Float>.size
+            let ok = chunkFloats.withUnsafeBytes { rawBuf -> Bool in
+                guard let base = rawBuf.baseAddress else { return true }
+                return writeRawChunk(base: base, byteCount: byteCount)
+            }
+            if !ok || !pendingBytes.isEmpty {
+                break
+            }
+            extraChunks += 1
         }
     }
 
@@ -465,6 +610,7 @@ private final class RTMPAudioFIFOSession: @unchecked Sendable {
 
 private struct EncodedFLVVideoPacket: Sendable {
     let timestampMs: UInt32
+    let captureHostTimeSec: Double
     let isKeyframe: Bool
     let avcBody: Data // 5-byte AVC header + AVCC NALU payload (re-timestamped per worker!)
     let sequenceHeaderTag: Data?
@@ -514,6 +660,7 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
     private var reconnectWorkItem: DispatchWorkItem?
     private var healthResetWorkItem: DispatchWorkItem?
     private var connectedAtDate: Date?
+    private var nextRetryDate: Date?
 
     init(
         destination: RTMPDestination,
@@ -557,6 +704,11 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
             snap.droppedAudioFrames = audioRingBuffer.overwrittenFrameCount
             if snap.phase == .sending, let start = connectedAtDate {
                 snap.uptimeSeconds = max(snap.uptimeSeconds, max(0, Date().timeIntervalSince(start)))
+                snap.nextRetrySeconds = nil
+            } else if snap.phase == .retrying, let retryAt = nextRetryDate {
+                snap.nextRetrySeconds = max(0, Int(ceil(retryAt.timeIntervalSinceNow)))
+            } else {
+                snap.nextRetrySeconds = nil
             }
             return snap
         }
@@ -670,8 +822,13 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
                     self.hasSentHeader = true
                     self.baseTimestampMs = packet.timestampMs
                     self.lastSentTimestampMs = 0
-                    // Re-align audio buffer to this exact keyframe start so video & audio share t=0
-                    self.audioRingBuffer.clear(resetCounters: false)
+                    // Retain audio overlapping this keyframe (preserving t=0 startup PCM instead of clearing it,
+                    // while discarding stale pre-keyframe audio on late/reconnecting destinations) (FIX-04).
+                    let encodeAgeSec = max(0.0, min(0.25, CACurrentMediaTime() - packet.captureHostTimeSec))
+                    let keepFrames: Int = packet.timestampMs == 0
+                        ? max(Int(round((encodeAgeSec + 0.08) * 48_000.0)), 4800)
+                        : Int(round(encodeAgeSec * 48_000.0))
+                    self.audioRingBuffer.trimToRetainRecent(frames: keepFrames, anchorHostSec: packet.captureHostTimeSec)
                     return (handle, true, packet.timestampMs)
                 }
                 return (handle, false, self.baseTimestampMs)
@@ -906,6 +1063,8 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
                 status.phase = .retrying
                 status.bitrateKbps = 0
                 status.lastError = "Disconnected (exit \(exitCode)) — retrying (\(attempt)/\(RTMPMultiStreamer.maxReconnectAttempts)) in \(Int(delay))s"
+                nextRetryDate = Date().addingTimeInterval(delay)
+                status.nextRetrySeconds = Int(ceil(delay))
                 reconnectWorkItem?.cancel()
                 let item = DispatchWorkItem { [weak self] in
                     self?.attemptReconnect()
@@ -916,6 +1075,8 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
                 status.isLive = false
                 status.phase = .failed
                 status.bitrateKbps = 0
+                nextRetryDate = nil
+                status.nextRetrySeconds = nil
                 status.lastError = "Failed after \(RTMPMultiStreamer.maxReconnectAttempts) reconnect attempts (exit \(exitCode))."
             }
             return fifo
@@ -968,6 +1129,8 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
                     let delay = RTMPMultiStreamer.reconnectBackoffSeconds(attempt: attempt)
                     status.phase = .retrying
                     status.isLive = false
+                    nextRetryDate = Date().addingTimeInterval(delay)
+                    status.nextRetrySeconds = Int(ceil(delay))
                     status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
                     let item = DispatchWorkItem { [weak self] in self?.attemptReconnect() }
                     reconnectWorkItem = item
@@ -975,6 +1138,8 @@ private final class RTMPDestinationWorker: @unchecked Sendable {
                 } else {
                     status.phase = .failed
                     status.isLive = false
+                    nextRetryDate = nil
+                    status.nextRetrySeconds = nil
                     status.lastError = StudioProject.redactCredentialsInLogLine(error.localizedDescription)
                 }
             }
@@ -1584,13 +1749,14 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
     }
 
     /// Pushes mixed stereo PCM audio into every active destination worker's independent ring buffer.
-    public func pushAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+    public func pushAudioBuffer(_ buffer: AVAudioPCMBuffer, captureHostTime: Double? = nil) {
         let workerList: [RTMPDestinationWorker] = stateLock.withLock {
             guard _isStreaming && !_isStopping else { return [] }
             return Array(workers.values)
         }
         guard !workerList.isEmpty, buffer.frameLength > 0 else { return }
 
+        let nowSec = CACurrentMediaTime()
         let format = buffer.format
         let frameCount = Int(buffer.frameLength)
 
@@ -1598,12 +1764,24 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
            let channelData = buffer.floatChannelData {
             if format.channelCount >= 2 {
                 for w in workerList {
-                    w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[1], frameCount: frameCount)
+                    w.audioRingBuffer.writePlanar(
+                        left: channelData[0],
+                        right: channelData[1],
+                        frameCount: frameCount,
+                        captureHostTime: captureHostTime,
+                        nowSec: nowSec
+                    )
                 }
                 return
             } else if format.channelCount == 1 {
                 for w in workerList {
-                    w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[0], frameCount: frameCount)
+                    w.audioRingBuffer.writePlanar(
+                        left: channelData[0],
+                        right: channelData[0],
+                        frameCount: frameCount,
+                        captureHostTime: captureHostTime,
+                        nowSec: nowSec
+                    )
                 }
                 return
             }
@@ -1615,7 +1793,12 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
             if let first = abl.first,
                let rawPtr = first.mData?.assumingMemoryBound(to: Float.self) {
                 for w in workerList {
-                    w.audioRingBuffer.writeInterleaved(samples: rawPtr, frameCount: frameCount)
+                    w.audioRingBuffer.writeInterleaved(
+                        samples: rawPtr,
+                        frameCount: frameCount,
+                        captureHostTime: captureHostTime,
+                        nowSec: nowSec
+                    )
                 }
                 return
             }
@@ -1626,7 +1809,13 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
            converted.frameLength > 0 {
             let count = Int(converted.frameLength)
             for w in workerList {
-                w.audioRingBuffer.writePlanar(left: channelData[0], right: channelData[1], frameCount: count)
+                w.audioRingBuffer.writePlanar(
+                    left: channelData[0],
+                    right: channelData[1],
+                    frameCount: count,
+                    captureHostTime: captureHostTime,
+                    nowSec: nowSec
+                )
             }
         }
     }
@@ -1686,6 +1875,7 @@ public final class RTMPMultiStreamer: @unchecked Sendable {
                 }
                 let packet = EncodedFLVVideoPacket(
                     timestampMs: tsMs,
+                    captureHostTimeSec: nowHost,
                     isKeyframe: isKeyframe,
                     avcBody: avcBody,
                     sequenceHeaderTag: seqHeader

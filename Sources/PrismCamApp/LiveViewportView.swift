@@ -189,7 +189,9 @@ private struct StudioMonitorPane: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .tracking(0.8)
                         .foregroundStyle(tallyColor)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
@@ -205,6 +207,8 @@ private struct StudioMonitorPane: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
 
                 Spacer(minLength: 6)
 
@@ -214,7 +218,9 @@ private struct StudioMonitorPane: View {
                         Text("ON AIR")
                             .font(.system(size: 9.5, weight: .heavy, design: .rounded))
                             .tracking(0.7)
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -227,7 +233,9 @@ private struct StudioMonitorPane: View {
                         Text(engine.isRecordingPaused ? "PAUSED" : "REC")
                             .font(.system(size: 9.5, weight: .heavy, design: .rounded))
                             .tracking(0.7)
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.red)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -240,7 +248,9 @@ private struct StudioMonitorPane: View {
                         Text("HOLD")
                             .font(.system(size: 9.5, weight: .bold, design: .rounded))
                             .tracking(0.6)
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
