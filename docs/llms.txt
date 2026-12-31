@@ -1,6 +1,6 @@
 # PrismCam Studio
 
-> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5). Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Demand-driven architecture engineered to stay cool and quiet with a 4.5 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
+> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5). Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Demand-driven architecture engineered to stay cool and quiet with a 4.6 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
 
 ## Quick Facts
 - **Category**: Virtual Webcam, Live Video Switcher, Screen Recorder, Multistreaming Studio (macOS)
@@ -8,8 +8,8 @@
 - **License**: GNU General Public License v3.0 (GPLv3) — legally guaranteed free and open source forever
 - **Price**: $0 forever (no pro tiers, no watermarks, no accounts)
 - **Platform**: macOS 14.0 (Sonoma) or later on Apple Silicon (`arm64`: M1, M2, M3, M4, M5+)
-- **Latest Version**: v1.7.0
-- **Direct Notarized DMG**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.0/PrismCamStudio-1.7.0-arm64.dmg
+- **Latest Version**: v1.7.1
+- **Direct Notarized DMG**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/PrismCamStudio-1.7.1-arm64.dmg
 - **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
 - **Simple & Pro Modes + Reliability & Demand-Driven Architecture**: Focused **Simple Mode** for calls & presentations (Camera, Check Setup, Privacy Hold, Share Window/Screen, Look & Background) with 1-click toggle to **Pro Mode**; Menu Bar Quick Control; unified Demand-Driven Engine (active-scene-only sources & audio, 10 s warm grace, lazy audio/LAN, Metal SDF drop shadows, consumer-matched FPS & resolution, direct BGRA camera output); privacy-safe lost-source handling (zero silent fallback); inline 1-click offline Face-Aware Auto-Tune (Before/After + per-layer Undo); opt-in private `0600` Unix-socket Local MCP Bridge (`--mcp-bridge`, zero open TCP ports, Apple `SecRequirement` peer verification, Developer ID / Mac App Store OID checks, two-phase 4-digit pairing-code approval); Mix-Minus virtual audio bus; isolated per-destination multi-RTMP streaming; and 1 s initial / 5 s fragmented MP4/MOV recording with safe quit finalization.
 - **Security & Privacy**: Zero telemetry, zero third-party dependencies, off-by-default token-authenticated local/LAN, MCP & mobile feeds, macOS Keychain secret storage with redacted project exports & persistent untrusted-import pause, Hardened Runtime with full library validation, GitHub Actions CI-signed, Apple notarized, and SLSA Build Provenance attested with SHA-256 checksums.

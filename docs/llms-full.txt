@@ -7,8 +7,8 @@ It provides the full feature set of paid webcam studios like **ManyCam Studio** 
 
 - **Website**: https://prismcam-studio.github.io/
 - **Source Code**: https://github.com/prismcam-studio/prismcam-studio
-- **Latest Release (v1.7.0)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.7.0
-- **Direct Notarized DMG (4.5 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.0/PrismCamStudio-1.7.0-arm64.dmg
+- **Latest Release (v1.7.1)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.7.1
+- **Direct Notarized DMG (4.6 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/PrismCamStudio-1.7.1-arm64.dmg
 - **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
 - **License**: GNU General Public License v3.0 (GPLv3) — 100% free and open source forever
 - **Creator**: AI-MickyJ & PrismCam Studio Contributors
@@ -24,7 +24,7 @@ It provides the full feature set of paid webcam studios like **ManyCam Studio** 
 
 ## Apple Silicon Optimization & Efficiency
 PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (`arm64`) Macs so it stays noticeably cooler, quieter, and less resource-intensive than cross-platform and paid webcam controllers like ManyCam Studio:
-- **Zero Cross-Platform Bloat**: 100% native Swift, SwiftUI, and Metal packaged in a **4.5 MB** Apple-notarized `.dmg` (no Electron, no Qt, no Rosetta).
+- **Zero Cross-Platform Bloat**: 100% native Swift, SwiftUI, and Metal packaged in a **4.6 MB** Apple-notarized `.dmg` (no Electron, no Qt, no Rosetta).
 - **Low CPU & Memory Footprint**: Hardware-accelerated capture, compositing, AI segmentation, and encoding keep CPU usage low and fans silent during long calls and livestreams.
 - **Idle-Aware Virtual Camera Overhead**: The macOS CoreMediaIO Camera System Extension stops publishing frames automatically when no meeting app is watching.
 
@@ -53,7 +53,7 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 | :--- | :--- | :--- | :--- | :--- |
 | Price | $0 Forever (GPLv3) | Paid subscription | Paid subscription | Free (GPLv2) |
 | Watermarks on Free Version | Never | Yes | Yes (free tier limits) | Never |
-| 100% Native Apple Silicon Swift/Metal | Yes (4.5 MB DMG) | No (cross-platform) | Partial | No (Qt cross-platform) |
+| 100% Native Apple Silicon Swift/Metal | Yes (4.6 MB DMG) | No (cross-platform) | Partial | No (Qt cross-platform) |
 | macOS CoreMediaIO Virtual Camera | Built-in | Built-in | Built-in | Built-in |
 | Built-in Neural Engine AI Background | Yes (zero plugins) | Paid tier | Paid tier | Needs 3rd-party plugin |
 | Built-in USB UVC Hardware Controls | Yes | Paid tier | Paid tier | Needs 3rd-party plugin |
@@ -66,7 +66,7 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 
 ## Installation & macOS Camera Permissions
 1. **Install**:
-   - Download `PrismCamStudio-1.7.0-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
+   - Download `PrismCamStudio-1.7.1-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
    - Or install via Homebrew: `brew install --cask prismcam-studio/tap/prismcam-studio`
 2. **Approve the Virtual Camera System Extension (one-time)**:
    - Open PrismCam Studio -> **Output** tab -> click **Install Virtual Camera**.
