@@ -1,6 +1,6 @@
 # FocalBay
 
-> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5), formerly known as PrismCam Studio. Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Demand-driven architecture engineered to stay cool and quiet with a ~4.6 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
+> Free, open-source forever (GNU GPLv3), Apple Silicon–native virtual webcam controller and live video production studio for macOS 14+ (M1–M5), formerly known as PrismCam Studio. Built clean-room in Swift, SwiftUI, Metal, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO. Demand-driven architecture engineered to stay cool and quiet with a 4.5 MB Apple-notarized DMG—zero subscriptions, zero watermarks, zero telemetry.
 
 ## Quick Facts
 - **Category**: Virtual Webcam, Live Video Switcher, Screen Recorder, Multistreaming Studio (macOS)
