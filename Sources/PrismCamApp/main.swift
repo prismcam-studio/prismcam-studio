@@ -499,6 +499,43 @@ private func runBenchmarkSuite() -> Never {
                 outputFormat: .nv12VideoRange
             ) != nil
         })
+
+        // 4c-2. tier1_metal_autotune_vbg_1080p (Auto-Tune sharpness + Studio Skin Smooth + Virtual BG blur — zero CoreImage!)
+        var autoTuneLayer = SceneLayer(name: "Auto-Tune + VBG Blur 1080p", sourceID: UUID())
+        autoTuneLayer.color.sharpness = 0.28
+        autoTuneLayer.color.vignette = 0.2
+        autoTuneLayer.faceTracking.faceEffect = .studioBeauty
+        autoTuneLayer.faceTracking.beautyStrength = 0.18
+        let benchFace = FaceTrackingProcessor.FastBeautyFace(
+            centerX: 960,
+            centerY: 500,
+            halfWidth: 210,
+            halfHeight: 260,
+            angleRadians: 0,
+            leftEyeX: 880,
+            leftEyeY: 440,
+            rightEyeX: 1040,
+            rightEyeY: 440,
+            eyeHalfWidth: 42,
+            eyeHalfHeight: 24
+        )
+        let inputAutoTuneVBG = [
+            MetalFastCompositor.FastLayerInput(
+                layer: autoTuneLayer,
+                pixelBuffer: pb1080,
+                virtualBGMatte: vbgMatte,
+                faceBeauty: FaceTrackingProcessor.FastBeautyInput(strength: 0.18, faces: [benchFace])
+            )
+        ]
+        results.append(measureTier(name: "tier1_metal_autotune_vbg_1080p", budgetP95Ms: 10.0) { _ in
+            compositor.fastMetal.renderSync(
+                layers: inputAutoTuneVBG,
+                backgroundColor: bgColor,
+                overlayCGImage: nil,
+                canvasSize: size1080,
+                outputFormat: .nv12VideoRange
+            ) != nil
+        })
     }
 
     // 4d. tier1_metal_pip_shadow_1080p (OPT-02: Screen + PiP Bubble with analytical SDF drop shadow — zero CoreImage!)

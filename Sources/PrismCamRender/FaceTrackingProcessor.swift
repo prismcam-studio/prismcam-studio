@@ -1,6 +1,7 @@
 import Foundation
 import CoreImage
 import CoreGraphics
+import CoreVideo
 import ImageIO
 import Vision
 import PrismCamCore
@@ -9,6 +10,59 @@ import PrismCamCore
 /// and landmark-anchored AR face effects.
 public final class FaceTrackingProcessor {
     public static let defaultLayerID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+
+    /// Analytical face & eye ellipse geometry (top-left source pixel coordinates)
+    /// handed directly to Tier 1 `MetalFastCompositor` so `Studio Skin Smooth` runs
+    /// in a single FP16 Metal pass with zero CoreImage or per-frame CPU mask allocations.
+    public struct FastBeautyFace: Sendable, Equatable {
+        public let centerX: Float
+        public let centerY: Float
+        public let halfWidth: Float
+        public let halfHeight: Float
+        public let angleRadians: Float
+        public let leftEyeX: Float
+        public let leftEyeY: Float
+        public let rightEyeX: Float
+        public let rightEyeY: Float
+        public let eyeHalfWidth: Float
+        public let eyeHalfHeight: Float
+
+        public init(
+            centerX: Float,
+            centerY: Float,
+            halfWidth: Float,
+            halfHeight: Float,
+            angleRadians: Float = 0,
+            leftEyeX: Float,
+            leftEyeY: Float,
+            rightEyeX: Float,
+            rightEyeY: Float,
+            eyeHalfWidth: Float,
+            eyeHalfHeight: Float
+        ) {
+            self.centerX = centerX
+            self.centerY = centerY
+            self.halfWidth = halfWidth
+            self.halfHeight = halfHeight
+            self.angleRadians = angleRadians
+            self.leftEyeX = leftEyeX
+            self.leftEyeY = leftEyeY
+            self.rightEyeX = rightEyeX
+            self.rightEyeY = rightEyeY
+            self.eyeHalfWidth = eyeHalfWidth
+            self.eyeHalfHeight = eyeHalfHeight
+        }
+    }
+
+    public struct FastBeautyInput: Sendable, Equatable {
+        public let strength: Float
+        public let faces: [FastBeautyFace]
+
+        public init(strength: Float, faces: [FastBeautyFace] = []) {
+            self.strength = strength
+            self.faces = faces
+        }
+    }
 
     private struct TrackedFace {
         var boundingBox: CGRect // normalized 0...1, bottom-left origin (Vision/CI coords)
@@ -22,6 +76,11 @@ public final class FaceTrackingProcessor {
         var lastFaceSeenTime: CFAbsoluteTime = 0
         var isDetecting: Bool = false
         var trackedFaces: [TrackedFace] = []
+        var faceGeneration: UInt64 = 0
+        var cachedBeautyMask: CIImage?
+        var cachedBeautyMaskWidth: Int = 0
+        var cachedBeautyMaskHeight: Int = 0
+        var cachedBeautyMaskGeneration: UInt64 = 0
         var smoothedCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
         var smoothedZoom: CGFloat = 1.0
     }
@@ -50,11 +109,141 @@ public final class FaceTrackingProcessor {
         }
     }
 
+    /// Prepares zero-CoreImage face geometry uniforms for Tier 1 `MetalFastCompositor` Studio Skin Smooth.
+    /// Runs Vision face landmark detection asynchronously at 15 Hz directly on the raw `CVPixelBuffer`
+    /// without ever initializing `CIContext`.
+    public func prepareFastBeautyInput(
+        for sourcePixelBuffer: CVPixelBuffer,
+        config: FaceTrackingConfig,
+        layerID: UUID = FaceTrackingProcessor.defaultLayerID
+    ) -> FastBeautyInput? {
+        guard config.faceEffect == .studioBeauty else { return nil }
+        let strength = min(max(config.beautyStrength, 0.0), 1.0)
+        guard strength > 0.005 else { return nil }
+
+        let srcW = CGFloat(CVPixelBufferGetWidth(sourcePixelBuffer))
+        let srcH = CGFloat(CVPixelBufferGetHeight(sourcePixelBuffer))
+        guard srcW >= 16, srcH >= 16 else { return nil }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldDispatchAsync: Bool
+        lock.lock()
+        let state = states[layerID] ?? {
+            let s = LayerFaceState()
+            states[layerID] = s
+            return s
+        }()
+        let due = (state.lastDetectionTime == 0) || ((now - state.lastDetectionTime) >= detectionInterval)
+        if due && !state.isDetecting {
+            state.lastDetectionTime = now
+            state.isDetecting = true
+            shouldDispatchAsync = true
+        } else {
+            shouldDispatchAsync = false
+        }
+        let activeFaces = state.trackedFaces
+        lock.unlock()
+
+        if shouldDispatchAsync {
+            visionQueue.async { [weak self] in
+                guard let self else { return }
+                let detected = self.detectFaces(inPixelBuffer: sourcePixelBuffer)
+                self.recordDetectionResult(detected, for: layerID)
+            }
+        }
+
+        let fastFaces = buildFastBeautyFaces(from: activeFaces, srcW: srcW, srcH: srcH)
+        return FastBeautyInput(strength: Float(strength), faces: fastFaces)
+    }
+
+    private func buildFastBeautyFaces(from faces: [TrackedFace], srcW: CGFloat, srcH: CGFloat) -> [FastBeautyFace] {
+        guard !faces.isEmpty else { return [] }
+        let topFaces = faces
+            .sorted { ($0.boundingBox.width * $0.boundingBox.height) > ($1.boundingBox.width * $1.boundingBox.height) }
+            .prefix(2)
+        return topFaces.map { face in
+            let fx = face.boundingBox.origin.x * srcW
+            let fyVision = face.boundingBox.origin.y * srcH
+            let fw = face.boundingBox.width * srcW
+            let fh = face.boundingBox.height * srcH
+
+            // Convert Vision bottom-left origin to Metal top-left pixel coordinates
+            let centerX = fx + fw * 0.5
+            let centerY = srcH - (fyVision + fh * 0.47)
+            let halfW = max(4.0, fw * 0.96 * 0.5)
+            let halfH = max(4.0, fh * 1.04 * 0.5)
+
+            let leftEye: CGPoint
+            let rightEye: CGPoint
+            let angle: CGFloat
+            let eyeDist: CGFloat
+
+            if let le = face.leftEyeCenter, let re = face.rightEyeCenter {
+                let p1 = CGPoint(x: le.x * srcW, y: (1.0 - le.y) * srcH)
+                let p2 = CGPoint(x: re.x * srcW, y: (1.0 - re.y) * srcH)
+                if p1.x <= p2.x {
+                    leftEye = p1
+                    rightEye = p2
+                } else {
+                    leftEye = p2
+                    rightEye = p1
+                }
+                angle = atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x)
+                eyeDist = max(hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y), fw * 0.28)
+            } else {
+                leftEye = CGPoint(x: fx + fw * 0.32, y: srcH - (fyVision + fh * 0.62))
+                rightEye = CGPoint(x: fx + fw * 0.68, y: srcH - (fyVision + fh * 0.62))
+                angle = -face.rollAngle
+                eyeDist = fw * 0.36
+            }
+
+            let eyeHalfW = max(2.0, eyeDist * 0.42 * 0.5)
+            let eyeHalfH = max(2.0, eyeDist * 0.24 * 0.5)
+
+            return FastBeautyFace(
+                centerX: Float(centerX),
+                centerY: Float(centerY),
+                halfWidth: Float(halfW),
+                halfHeight: Float(halfH),
+                angleRadians: Float(angle),
+                leftEyeX: Float(leftEye.x),
+                leftEyeY: Float(leftEye.y),
+                rightEyeX: Float(rightEye.x),
+                rightEyeY: Float(rightEye.y),
+                eyeHalfWidth: Float(eyeHalfW),
+                eyeHalfHeight: Float(eyeHalfH)
+            )
+        }
+    }
+
+    private func recordDetectionResult(_ detected: [TrackedFace], for layerID: UUID) {
+        let finishedAt = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if let currentState = states[layerID] {
+            if !detected.isEmpty {
+                currentState.trackedFaces = detected
+                currentState.lastFaceSeenTime = finishedAt
+                currentState.faceGeneration &+= 1
+            } else if (finishedAt - currentState.lastFaceSeenTime) > effectHoldDuration {
+                if !currentState.trackedFaces.isEmpty {
+                    currentState.trackedFaces = []
+                    currentState.faceGeneration &+= 1
+                }
+            }
+            currentState.isDetecting = false
+        }
+        lock.unlock()
+    }
+
     /// Applies landmark-anchored AR face effects and/or smooth Center Stage auto-framing.
+    /// Pass `detectionSource` / `detectionPixelBuffer` (the raw un-blurred source frame) so Vision
+    /// never triggers `CIContext.render` over upstream Virtual Background blur graphs.
     public func apply(
         to image: CIImage,
         config: FaceTrackingConfig,
-        layerID: UUID = FaceTrackingProcessor.defaultLayerID
+        layerID: UUID = FaceTrackingProcessor.defaultLayerID,
+        detectionSource: CIImage? = nil,
+        detectionPixelBuffer: CVPixelBuffer? = nil
     ) -> CIImage {
         guard config.autoFraming || config.faceEffect != .none else { return image }
 
@@ -88,29 +277,32 @@ public final class FaceTrackingProcessor {
         // Run Vision landmark detection asynchronously off the render thread (single-flight per layer)
         // so Face Tracking / Studio Beauty / AR Effects never stall the 30/60fps studio render loop.
         if shouldDispatchAsync {
-            let normalized = extent.origin == .zero
-                ? image
-                : image.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-            visionQueue.async { [weak self] in
-                guard let self else { return }
-                let detected = self.detectFaces(in: normalized)
-                let finishedAt = CFAbsoluteTimeGetCurrent()
-                self.lock.lock()
-                if let currentState = self.states[layerID] {
-                    if !detected.isEmpty {
-                        currentState.trackedFaces = detected
-                        currentState.lastFaceSeenTime = finishedAt
-                    } else if (finishedAt - currentState.lastFaceSeenTime) > self.effectHoldDuration {
-                        currentState.trackedFaces = []
-                    }
-                    currentState.isDetecting = false
+            let rawPB: CVPixelBuffer? = detectionPixelBuffer
+                ?? ((detectionSource?.extent.origin == .zero) ? detectionSource?.pixelBuffer : nil)
+                ?? ((extent.origin == .zero) ? image.pixelBuffer : nil)
+            if let rawPB {
+                visionQueue.async { [weak self] in
+                    guard let self else { return }
+                    let detected = self.detectFaces(inPixelBuffer: rawPB)
+                    self.recordDetectionResult(detected, for: layerID)
                 }
-                self.lock.unlock()
+            } else {
+                let visionSource = detectionSource ?? image
+                let visionExtent = visionSource.extent
+                let normalized = visionExtent.origin == .zero
+                    ? visionSource
+                    : visionSource.transformed(by: CGAffineTransform(translationX: -visionExtent.origin.x, y: -visionExtent.origin.y))
+                visionQueue.async { [weak self] in
+                    guard let self else { return }
+                    let detected = self.detectFaces(in: normalized)
+                    self.recordDetectionResult(detected, for: layerID)
+                }
             }
         }
 
         lock.lock()
         let activeFaces = state.trackedFaces
+        let faceGeneration = state.faceGeneration
         let timeSinceFace = now - state.lastFaceSeenTime
         lock.unlock()
 
@@ -118,7 +310,14 @@ public final class FaceTrackingProcessor {
 
         // 1. Apply AR Face Effects in native frame coordinates before auto-framing zoom
         if config.faceEffect != .none && (!activeFaces.isEmpty || config.faceEffect == .studioBeauty) {
-            output = applyFaceEffect(config, to: output, faces: activeFaces, extent: extent)
+            output = applyFaceEffect(
+                config,
+                to: output,
+                faces: activeFaces,
+                faceGeneration: faceGeneration,
+                state: state,
+                extent: extent
+            )
         }
 
         // 2. Apply Center Stage smooth auto-framing crop & zoom
@@ -138,9 +337,18 @@ public final class FaceTrackingProcessor {
 
     // MARK: - Vision Landmark Detection
 
+    private func detectFaces(inPixelBuffer pixelBuffer: CVPixelBuffer) -> [TrackedFace] {
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+        return performFaceLandmarksDetection(with: handler)
+    }
+
     private func detectFaces(in normalizedImage: CIImage) -> [TrackedFace] {
-        let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(ciImage: normalizedImage, options: [:])
+        return performFaceLandmarksDetection(with: handler)
+    }
+
+    private func performFaceLandmarksDetection(with handler: VNImageRequestHandler) -> [TrackedFace] {
+        let request = VNDetectFaceLandmarksRequest()
         do {
             try handler.perform([request])
             guard let observations = request.results, !observations.isEmpty else {
@@ -257,6 +465,8 @@ public final class FaceTrackingProcessor {
         _ config: FaceTrackingConfig,
         to image: CIImage,
         faces: [TrackedFace],
+        faceGeneration: UInt64,
+        state: LayerFaceState,
         extent: CGRect
     ) -> CIImage {
         switch config.faceEffect {
@@ -273,6 +483,8 @@ public final class FaceTrackingProcessor {
             return applyStudioBeauty(
                 to: image,
                 faces: faces,
+                faceGeneration: faceGeneration,
+                state: state,
                 beautyStrength: config.beautyStrength,
                 extent: extent
             )
@@ -308,6 +520,8 @@ public final class FaceTrackingProcessor {
     private func applyStudioBeauty(
         to image: CIImage,
         faces: [TrackedFace],
+        faceGeneration: UInt64,
+        state: LayerFaceState,
         beautyStrength: Double,
         extent: CGRect
     ) -> CIImage {
@@ -390,85 +604,113 @@ public final class FaceTrackingProcessor {
             return image
         }
 
-        // 5. Soft elliptical feather mask covering each face while keeping hair, eyes, and background sharp
-        let w = max(16, Int(extent.width.rounded()))
-        let h = max(16, Int(extent.height.rounded()))
-        guard let maskCtx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            if let dissolve = CIFilter(name: "CIDissolveTransition") {
-                dissolve.setValue(image, forKey: kCIInputImageKey)
-                dissolve.setValue(beautyImage, forKey: kCIInputTargetImageKey)
-                dissolve.setValue(Float(0.45), forKey: kCIInputTimeKey)
-                return dissolve.outputImage?.cropped(to: extent) ?? image
-            }
-            return image
-        }
+        // 5. Soft elliptical feather mask covering each face while keeping hair, eyes, and background sharp.
+        // Rasterized at 1/4 resolution and cached across frames between 15 Hz Vision updates so CoreImage
+        // never allocates/uploads/AGX-compresses a 2 MB full-resolution CGImage every frame.
+        let w = max(32, Int((extent.width * 0.25).rounded()))
+        let h = max(32, Int((extent.height * 0.25).rounded()))
+        let maskRect = CGRect(x: 0, y: 0, width: w, height: h)
 
-        let maskW = CGFloat(w)
-        let maskH = CGFloat(h)
-        maskCtx.setFillColor(gray: 0, alpha: 1)
-        maskCtx.fill(CGRect(x: 0, y: 0, width: maskW, height: maskH))
+        lock.lock()
+        let cachedQuarterMask: CIImage? = (
+            state.cachedBeautyMaskWidth == w &&
+            state.cachedBeautyMaskHeight == h &&
+            state.cachedBeautyMaskGeneration == faceGeneration
+        ) ? state.cachedBeautyMask : nil
+        lock.unlock()
 
-        for face in faces {
-            let fx = face.boundingBox.origin.x * maskW
-            let fy = face.boundingBox.origin.y * maskH
-            let fw = face.boundingBox.width * maskW
-            let fh = face.boundingBox.height * maskH
-
-            let angle = pixelEyeAxisAngle(for: face, size: CGSize(width: maskW, height: maskH))
-            let faceCenter = CGPoint(x: fx + fw * 0.5, y: fy + fh * 0.47)
-
-            // Skin ellipse covers cheeks, forehead, nose, and chin while leaving hairline & outer hair crisp
-            maskCtx.saveGState()
-            maskCtx.translateBy(x: faceCenter.x, y: faceCenter.y)
-            maskCtx.rotate(by: angle)
-            maskCtx.setFillColor(gray: 1.0, alpha: 1.0)
-            let ellipseW = fw * 0.96
-            let ellipseH = fh * 1.04
-            maskCtx.fillEllipse(in: CGRect(x: -ellipseW * 0.5, y: -ellipseH * 0.5, width: ellipseW, height: ellipseH))
-            maskCtx.restoreGState()
-
-            // Softly exclude eye regions so eyes, lashes, and irises remain razor-sharp
-            let eyeCenters: [CGPoint]
-            let eyeDist: CGFloat
-            if let le = face.leftEyeCenter, let re = face.rightEyeCenter {
-                let p1 = CGPoint(x: le.x * maskW, y: le.y * maskH)
-                let p2 = CGPoint(x: re.x * maskW, y: re.y * maskH)
-                eyeCenters = [p1, p2]
-                eyeDist = max(hypot(p2.x - p1.x, p2.y - p1.y), fw * 0.28)
-            } else {
-                eyeCenters = [
-                    CGPoint(x: fx + fw * 0.32, y: fy + fh * 0.62),
-                    CGPoint(x: fx + fw * 0.68, y: fy + fh * 0.62)
-                ]
-                eyeDist = fw * 0.36
+        let quarterSoftMask: CIImage
+        if let cachedQuarterMask {
+            quarterSoftMask = cachedQuarterMask
+        } else {
+            guard let maskCtx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else {
+                if let dissolve = CIFilter(name: "CIDissolveTransition") {
+                    dissolve.setValue(image, forKey: kCIInputImageKey)
+                    dissolve.setValue(beautyImage, forKey: kCIInputTargetImageKey)
+                    dissolve.setValue(Float(0.45), forKey: kCIInputTimeKey)
+                    return dissolve.outputImage?.cropped(to: extent) ?? image
+                }
+                return image
             }
 
-            let eyeCutW = eyeDist * 0.42
-            let eyeCutH = eyeDist * 0.24
-            maskCtx.setFillColor(gray: 0.0, alpha: 1.0)
-            for eyeCenter in eyeCenters {
+            let maskW = CGFloat(w)
+            let maskH = CGFloat(h)
+            maskCtx.setFillColor(gray: 0, alpha: 1)
+            maskCtx.fill(maskRect)
+
+            for face in faces {
+                let fx = face.boundingBox.origin.x * maskW
+                let fy = face.boundingBox.origin.y * maskH
+                let fw = face.boundingBox.width * maskW
+                let fh = face.boundingBox.height * maskH
+
+                let angle = pixelEyeAxisAngle(for: face, size: CGSize(width: maskW, height: maskH))
+                let faceCenter = CGPoint(x: fx + fw * 0.5, y: fy + fh * 0.47)
+
+                // Skin ellipse covers cheeks, forehead, nose, and chin while leaving hairline & outer hair crisp
                 maskCtx.saveGState()
-                maskCtx.translateBy(x: eyeCenter.x, y: eyeCenter.y)
+                maskCtx.translateBy(x: faceCenter.x, y: faceCenter.y)
                 maskCtx.rotate(by: angle)
-                maskCtx.fillEllipse(in: CGRect(x: -eyeCutW * 0.5, y: -eyeCutH * 0.5, width: eyeCutW, height: eyeCutH))
+                maskCtx.setFillColor(gray: 1.0, alpha: 1.0)
+                let ellipseW = fw * 0.96
+                let ellipseH = fh * 1.04
+                maskCtx.fillEllipse(in: CGRect(x: -ellipseW * 0.5, y: -ellipseH * 0.5, width: ellipseW, height: ellipseH))
                 maskCtx.restoreGState()
+
+                // Softly exclude eye regions so eyes, lashes, and irises remain razor-sharp
+                let eyeCenters: [CGPoint]
+                let eyeDist: CGFloat
+                if let le = face.leftEyeCenter, let re = face.rightEyeCenter {
+                    let p1 = CGPoint(x: le.x * maskW, y: le.y * maskH)
+                    let p2 = CGPoint(x: re.x * maskW, y: re.y * maskH)
+                    eyeCenters = [p1, p2]
+                    eyeDist = max(hypot(p2.x - p1.x, p2.y - p1.y), fw * 0.28)
+                } else {
+                    eyeCenters = [
+                        CGPoint(x: fx + fw * 0.32, y: fy + fh * 0.62),
+                        CGPoint(x: fx + fw * 0.68, y: fy + fh * 0.62)
+                    ]
+                    eyeDist = fw * 0.36
+                }
+
+                let eyeCutW = eyeDist * 0.42
+                let eyeCutH = eyeDist * 0.24
+                maskCtx.setFillColor(gray: 0.0, alpha: 1.0)
+                for eyeCenter in eyeCenters {
+                    maskCtx.saveGState()
+                    maskCtx.translateBy(x: eyeCenter.x, y: eyeCenter.y)
+                    maskCtx.rotate(by: angle)
+                    maskCtx.fillEllipse(in: CGRect(x: -eyeCutW * 0.5, y: -eyeCutH * 0.5, width: eyeCutW, height: eyeCutH))
+                    maskCtx.restoreGState()
+                }
             }
+
+            guard let maskCG = maskCtx.makeImage() else { return image }
+            let maskFeather = max(1.5, Double(maxFaceWidth) * 0.055 * 0.25)
+            quarterSoftMask = CIImage(cgImage: maskCG)
+                .clampedToExtent()
+                .applyingGaussianBlur(sigma: maskFeather)
+                .cropped(to: maskRect)
+
+            lock.lock()
+            state.cachedBeautyMask = quarterSoftMask
+            state.cachedBeautyMaskWidth = w
+            state.cachedBeautyMaskHeight = h
+            state.cachedBeautyMaskGeneration = faceGeneration
+            lock.unlock()
         }
 
-        guard let maskCG = maskCtx.makeImage() else { return image }
-        let maskFeather = max(5.0, Double(maxFaceWidth) * 0.055)
-        let softMask = CIImage(cgImage: maskCG)
+        let softMask = quarterSoftMask
+            .transformed(by: CGAffineTransform(scaleX: extent.width / CGFloat(w), y: extent.height / CGFloat(h)))
             .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
-            .clampedToExtent()
-            .applyingGaussianBlur(sigma: maskFeather)
             .cropped(to: extent)
 
         guard let blend = CIFilter(name: "CIBlendWithMask") else { return image }

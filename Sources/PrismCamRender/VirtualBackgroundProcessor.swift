@@ -231,16 +231,10 @@ public final class VirtualBackgroundProcessor {
     }
 
     private final class LayerMaskState {
-        var buffers: [CVPixelBuffer] = []
-        var activeIndex: Int = 0
-        var width: Int = 0
-        var height: Int = 0
-        var hasValidMask: Bool = false
         var lastSegmentationTime: CFTimeInterval = 0
         var isSegmentingAsync: Bool = false
-        var latestRawMask: CIImage?
 
-        // Zero-CoreImage OneComponent8 (r8Unorm) ping-pong matte buffers for Tier 1 Metal Virtual Background
+        // Zero-CoreImage OneComponent8 (r8Unorm) triple-buffered matte ring shared by Tier 1 Metal & Tier 2 CoreImage
         var r8Buffers: [CVPixelBuffer] = []
         var r8ActiveIndex: Int = 0
         var r8Width: Int = 0
@@ -249,7 +243,7 @@ public final class VirtualBackgroundProcessor {
         var latestRawR8Mask: CVPixelBuffer?
 
         func ensureR8PingPongBuffers(width: Int, height: Int) -> Bool {
-            if self.r8Width == width && self.r8Height == height && r8Buffers.count == 2 {
+            if self.r8Width == width && self.r8Height == height && r8Buffers.count == 3 {
                 return true
             }
             let attrs: [String: Any] = [
@@ -257,7 +251,7 @@ public final class VirtualBackgroundProcessor {
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:]
             ]
             var created: [CVPixelBuffer] = []
-            for _ in 0..<2 {
+            for _ in 0..<3 {
                 var pb: CVPixelBuffer?
                 let status = CVPixelBufferCreate(
                     kCFAllocatorDefault,
@@ -275,36 +269,6 @@ public final class VirtualBackgroundProcessor {
             self.r8Width = width
             self.r8Height = height
             hasValidR8Mask = false
-            return true
-        }
-
-        func ensurePingPongBuffers(width: Int, height: Int) -> Bool {
-            if self.width == width && self.height == height && buffers.count == 2 {
-                return true
-            }
-            let attrs: [String: Any] = [
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-            ]
-            var created: [CVPixelBuffer] = []
-            for _ in 0..<2 {
-                var pb: CVPixelBuffer?
-                let status = CVPixelBufferCreate(
-                    kCFAllocatorDefault,
-                    width,
-                    height,
-                    kCVPixelFormatType_32BGRA,
-                    attrs as CFDictionary,
-                    &pb
-                )
-                guard status == kCVReturnSuccess, let valid = pb else { return false }
-                created.append(valid)
-            }
-            buffers = created
-            activeIndex = 0
-            self.width = width
-            self.height = height
-            hasValidMask = false
             return true
         }
     }
@@ -592,7 +556,7 @@ public final class VirtualBackgroundProcessor {
         }
         let hasPrev = state.hasValidR8Mask
         let prevBuffer = state.r8Buffers[state.r8ActiveIndex]
-        let nextIndex = (state.r8ActiveIndex + 1) % 2
+        let nextIndex = (state.r8ActiveIndex + 1) % state.r8Buffers.count
         let dstBuffer = state.r8Buffers[nextIndex]
         lock.unlock()
 
@@ -763,7 +727,9 @@ public final class VirtualBackgroundProcessor {
             return image
         }
 
-        // Normalize to origin (0,0) for Vision stability
+        // Normalize to origin (0,0) for Vision stability; prefer underlying CVPixelBuffer when untransformed
+        // so Vision never triggers CIContext rendering inside segmentationQueue.
+        let rawSourcePixelBuffer: CVPixelBuffer? = (extent.origin == .zero) ? image.pixelBuffer : nil
         let normalizedInput: CIImage
         if extent.origin != .zero {
             normalizedInput = image.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
@@ -771,41 +737,44 @@ public final class VirtualBackgroundProcessor {
             normalizedInput = image
         }
 
-        // Half-rate async Apple Neural Engine segmentation:
-        // - First frame for a layer runs synchronously so initial frames & tests always have a valid matte.
-        // - Live subsequent frames reuse the temporally smoothed matte immediately (0ms render stall!)
-        //   while dispatching fresh ANE segmentation asynchronously at ~18–20 Hz (half cadence -> 2x-3x lower ANE power).
+        // Half-rate async Apple Neural Engine segmentation using lock-free OneComponent8 EMA smoothing
+        // (shared with Tier 1 Metal — zero CIContext.render and zero lock contention on CIContext.lock!).
         let now = CACurrentMediaTime()
-        let smoothedMask: CIImage
+        let smoothedMaskPB: CVPixelBuffer
         lock.lock()
         let state = layerStates[layerID] ?? {
             let s = LayerMaskState()
             layerStates[layerID] = s
             return s
         }()
-        let hasSmoothed = state.hasValidMask && !state.buffers.isEmpty
+        let hasSmoothed = state.hasValidR8Mask && !state.r8Buffers.isEmpty
         let useSmoothed = config.temporalSmoothing > 0.01 && hasSmoothed
-        let existingCachedMask: CIImage? = useSmoothed
-            ? CIImage(cvPixelBuffer: state.buffers[state.activeIndex])
-            : state.latestRawMask
+        let existingCachedMaskPB: CVPixelBuffer? = useSmoothed
+            ? state.r8Buffers[state.r8ActiveIndex]
+            : state.latestRawR8Mask
         let minSegInterval: CFTimeInterval = (config.quality == .accurate) ? 0.066 : 0.050
-        let shouldDispatchAsync = (existingCachedMask != nil) && !state.isSegmentingAsync && (now - state.lastSegmentationTime) >= minSegInterval
+        let shouldDispatchAsync = (existingCachedMaskPB != nil) && !state.isSegmentingAsync && (now - state.lastSegmentationTime) >= minSegInterval
         if shouldDispatchAsync {
             state.isSegmentingAsync = true
             state.lastSegmentationTime = now
         }
         lock.unlock()
 
-        if let cachedMask = existingCachedMask {
-            smoothedMask = cachedMask
+        if let cachedMaskPB = existingCachedMaskPB {
+            smoothedMaskPB = cachedMaskPB
             if shouldDispatchAsync {
                 let quality = config.quality
                 let smoothing = config.temporalSmoothing
                 segmentationQueue.async { [weak self] in
                     guard let self else { return }
-                    let freshMask = self.segmentPersonMask(from: normalizedInput, quality: quality)
+                    let freshMask: CVPixelBuffer?
+                    if let rawPB = rawSourcePixelBuffer {
+                        freshMask = self.segmentPersonMaskPixelBuffer(from: rawPB, quality: quality)
+                    } else {
+                        freshMask = self.segmentPersonMaskPixelBuffer(from: normalizedInput, quality: quality)
+                    }
                     if let freshMask {
-                        _ = self.applyTemporalSmoothing(
+                        _ = self.applyTemporalSmoothingR8(
                             currentMask: freshMask,
                             smoothing: smoothing,
                             layerID: layerID
@@ -814,26 +783,34 @@ public final class VirtualBackgroundProcessor {
                     self.lock.lock()
                     self.layerStates[layerID]?.isSegmentingAsync = false
                     if let freshMask {
-                        self.layerStates[layerID]?.latestRawMask = freshMask
+                        self.layerStates[layerID]?.latestRawR8Mask = freshMask
                     }
                     self.lock.unlock()
                 }
             }
         } else {
-            guard let rawMask = segmentPersonMask(from: normalizedInput, quality: config.quality) else {
+            let rawMask: CVPixelBuffer?
+            if let rawPB = rawSourcePixelBuffer {
+                rawMask = segmentPersonMaskPixelBuffer(from: rawPB, quality: config.quality)
+            } else {
+                rawMask = segmentPersonMaskPixelBuffer(from: normalizedInput, quality: config.quality)
+            }
+            guard let rawMask else {
                 // Gracefully handle headless / synthetic / non-segmentable frames without crashing
                 return image
             }
             lock.lock()
             state.lastSegmentationTime = now
-            state.latestRawMask = rawMask
+            state.latestRawR8Mask = rawMask
             lock.unlock()
-            smoothedMask = applyTemporalSmoothing(
+            smoothedMaskPB = applyTemporalSmoothingR8(
                 currentMask: rawMask,
                 smoothing: config.temporalSmoothing,
                 layerID: layerID
             )
         }
+
+        let smoothedMask = CIImage(cvPixelBuffer: smoothedMaskPB)
 
         // Scale mask up to exact image extent and apply edge feathering
         let maskExtent = smoothedMask.extent
@@ -939,9 +916,9 @@ public final class VirtualBackgroundProcessor {
         return generated
     }
 
-    // MARK: - Vision Person Segmentation
+    // MARK: - Vision Person Segmentation (CIImage Fallback)
 
-    private func segmentPersonMask(from normalizedImage: CIImage, quality: SegmentationQuality) -> CIImage? {
+    private func segmentPersonMaskPixelBuffer(from normalizedImage: CIImage, quality: SegmentationQuality) -> CVPixelBuffer? {
         lock.lock()
         let request: VNGeneratePersonSegmentationRequest
         if let cached = reusableRequests[quality] {
@@ -965,70 +942,10 @@ public final class VirtualBackgroundProcessor {
             guard let observation = request.results?.first as? VNPixelBufferObservation else {
                 return nil
             }
-            return CIImage(cvPixelBuffer: observation.pixelBuffer)
+            return observation.pixelBuffer
         } catch {
             return nil
         }
-    }
-
-    // MARK: - Temporal EMA Mask Smoothing
-
-    private func applyTemporalSmoothing(
-        currentMask: CIImage,
-        smoothing: Double,
-        layerID: UUID
-    ) -> CIImage {
-        let clampedSmoothing = min(max(smoothing, 0.0), 0.85)
-        let extent = currentMask.extent
-        let w = Int(extent.width.rounded())
-        let h = Int(extent.height.rounded())
-        guard clampedSmoothing > 0.01, w > 0, h > 0 else {
-            return currentMask
-        }
-
-        lock.lock()
-        let state = layerStates[layerID] ?? {
-            let s = LayerMaskState()
-            layerStates[layerID] = s
-            return s
-        }()
-
-        guard state.ensurePingPongBuffers(width: w, height: h) else {
-            lock.unlock()
-            return currentMask
-        }
-
-        let targetRect = CGRect(x: 0, y: 0, width: w, height: h)
-        let normalizedCurrent = currentMask.extent.origin == .zero
-            ? currentMask
-            : currentMask.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-
-        let blended: CIImage
-        if state.hasValidMask {
-            let prevBuffer = state.buffers[state.activeIndex]
-            let prevImage = CIImage(cvPixelBuffer: prevBuffer)
-            if let dissolve = CIFilter(name: "CIDissolveTransition") {
-                // inputTime = smoothing => current * (1 - smoothing) + previous * smoothing
-                dissolve.setValue(normalizedCurrent, forKey: kCIInputImageKey)
-                dissolve.setValue(prevImage, forKey: kCIInputTargetImageKey)
-                dissolve.setValue(Float(clampedSmoothing), forKey: kCIInputTimeKey)
-                blended = dissolve.outputImage?.cropped(to: targetRect) ?? normalizedCurrent
-            } else {
-                blended = normalizedCurrent
-            }
-        } else {
-            blended = normalizedCurrent
-        }
-
-        // Render into the alternate ping-pong buffer so CIImage graph never accumulates depth
-        let nextIndex = (state.activeIndex + 1) % 2
-        let dstBuffer = state.buffers[nextIndex]
-        ciContext.render(blended, to: dstBuffer, bounds: targetRect, colorSpace: sRGBColorSpace)
-        state.activeIndex = nextIndex
-        state.hasValidMask = true
-        lock.unlock()
-
-        return CIImage(cvPixelBuffer: dstBuffer)
     }
 
     // MARK: - Custom Image & Looping Video Backdrop Cache / Scaling

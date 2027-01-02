@@ -3345,12 +3345,24 @@ public final class StudioEngine: ObservableObject {
                 } else {
                     vbgMatte = nil
                 }
+                let faceBeauty: FaceTrackingProcessor.FastBeautyInput?
+                if layer.faceTracking.faceEffect == .studioBeauty {
+                    faceBeauty = compositor.faceTracking.prepareFastBeautyInput(
+                        for: pb,
+                        config: layer.faceTracking,
+                        layerID: layer.id
+                    )
+                } else {
+                    compositor.faceTracking.resetState(for: layer.id)
+                    faceBeauty = nil
+                }
                 collected.append(
                     MetalFastCompositor.FastLayerInput(
                         layer: layer,
                         pixelBuffer: pb,
                         hardwareSettings: cfg?.kind == .webcam ? cfg?.cameraHardware : nil,
-                        virtualBGMatte: vbgMatte
+                        virtualBGMatte: vbgMatte,
+                        faceBeauty: faceBeauty
                     )
                 )
             }
@@ -3383,7 +3395,9 @@ public final class StudioEngine: ObservableObject {
                     !t.dropShadow && abs(t.rotationDegrees) <= 0.01 &&
                     t.crop.left <= 0.0005 && t.crop.right <= 0.0005 && t.crop.top <= 0.0005 && t.crop.bottom <= 0.0005 &&
                     item.layer.color.isIdentity && !item.layer.chromaKey.enabled &&
-                    item.layer.virtualBackground.mode == .off && !hasHWTrim
+                    item.layer.virtualBackground.mode == .off &&
+                    item.layer.faceTracking.faceEffect == .none &&
+                    !item.layer.faceTracking.autoFraming && !hasHWTrim
 
                 let rawPB = item.pixelBuffer
                 let rawFmt = CVPixelBufferGetPixelFormatType(rawPB)
@@ -3478,8 +3492,18 @@ public final class StudioEngine: ObservableObject {
                 elapsedTime: elapsed
             )
 
-            if let pixelBuffer = compositor.renderToPixelBuffer(programCI, size: canvasSize) {
-                publishBuffer(pixelBuffer)
+            let tier2Status = compositor.renderToPixelBufferAsync(programCI, size: canvasSize) { renderedPB in
+                publishBuffer(renderedPB)
+            }
+            switch tier2Status {
+            case .submitted:
+                break
+            case .skippedBusy:
+                skippedBusyFrameCount &+= 1
+            case .unavailable:
+                if let pixelBuffer = compositor.renderToPixelBuffer(programCI, size: canvasSize) {
+                    publishBuffer(pixelBuffer)
+                }
             }
 
             // Motion detection (~10x/sec when enabled; completely skipped when disabled)
@@ -3531,12 +3555,23 @@ public final class StudioEngine: ObservableObject {
                     } else {
                         prevVbgMatte = nil
                     }
+                    let prevFaceBeauty: FaceTrackingProcessor.FastBeautyInput?
+                    if layer.faceTracking.faceEffect == .studioBeauty {
+                        prevFaceBeauty = compositor.faceTracking.prepareFastBeautyInput(
+                            for: pb,
+                            config: layer.faceTracking,
+                            layerID: layer.id
+                        )
+                    } else {
+                        prevFaceBeauty = nil
+                    }
                     collected.append(
                         MetalFastCompositor.FastLayerInput(
                             layer: layer,
                             pixelBuffer: pb,
                             hardwareSettings: cfg?.kind == .webcam ? cfg?.cameraHardware : nil,
-                            virtualBGMatte: prevVbgMatte
+                            virtualBGMatte: prevVbgMatte,
+                            faceBeauty: prevFaceBeauty
                         )
                     )
                 }
@@ -3579,7 +3614,6 @@ public final class StudioEngine: ObservableObject {
                     )
                 }
             } else {
-                defer { previewOverlayLease?.release() }
                 let lookup: (UUID) -> (VideoSourceConfig?, CIImage?) = { id in
                     (sourcesByID[id], srcMgr.frame(for: id))
                 }
@@ -3594,12 +3628,28 @@ public final class StudioEngine: ObservableObject {
                 if let previewOverlayPB {
                     prevCI = CIImage(cvPixelBuffer: previewOverlayPB).composited(over: prevCI).cropped(to: CGRect(origin: .zero, size: previewSize))
                 }
-                if let prevPB = compositor.renderToPixelBuffer(prevCI, size: previewSize) {
-                    videoSurfaceBus.enqueue(
+                let prevStatus = compositor.renderToPixelBufferAsync(prevCI, size: previewSize) { [weak self] prevPB in
+                    previewOverlayLease?.release()
+                    self?.videoSurfaceBus.enqueue(
                         pixelBuffer: prevPB,
                         channel: .preview,
                         presentationTime: CMClockGetTime(CMClockGetHostTimeClock())
                     )
+                }
+                switch prevStatus {
+                case .submitted:
+                    break
+                case .skippedBusy:
+                    previewOverlayLease?.release()
+                case .unavailable:
+                    defer { previewOverlayLease?.release() }
+                    if let prevPB = compositor.renderToPixelBuffer(prevCI, size: previewSize) {
+                        videoSurfaceBus.enqueue(
+                            pixelBuffer: prevPB,
+                            channel: .preview,
+                            presentationTime: CMClockGetTime(CMClockGetHostTimeClock())
+                        )
+                    }
                 }
             }
         }
@@ -3665,8 +3715,17 @@ public final class StudioEngine: ObservableObject {
                             l.virtualBackground.mode != .off
                                 ? compositor.virtualBG.prepareFastMatte(for: pb, config: l.virtualBackground, layerID: l.id, canvasSize: thumbSize)
                                 : nil
+                        let thumbBeauty: FaceTrackingProcessor.FastBeautyInput? =
+                            l.faceTracking.faceEffect == .studioBeauty
+                                ? compositor.faceTracking.prepareFastBeautyInput(for: pb, config: l.faceTracking, layerID: l.id)
+                                : nil
                         fastThumbInputs.append(
-                            MetalFastCompositor.FastLayerInput(layer: l, pixelBuffer: pb, virtualBGMatte: thumbVbg)
+                            MetalFastCompositor.FastLayerInput(
+                                layer: l,
+                                pixelBuffer: pb,
+                                virtualBGMatte: thumbVbg,
+                                faceBeauty: thumbBeauty
+                            )
                         )
                     }
                     if ok {
