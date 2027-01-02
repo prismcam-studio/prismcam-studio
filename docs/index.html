@@ -15,7 +15,7 @@
   <meta property="og:description" content="Free ManyCam Studio &amp; Camo alternative built natively in Swift &amp; Metal for Apple Silicon. Demand-driven, quiet, 4.6 MB notarized DMG, zero subscriptions, zero watermarks, GPLv3 free forever." />
   <meta property="og:image" content="https://focalbay.github.io/assets/social-banner.png" />
   <meta property="og:image:width" content="1280" />
-  <meta property="og:image:height" content="640" />
+  <meta property="og:image:height" content="720" />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="FocalBay — Free, Open-Source Apple Silicon Virtual Camera" />
@@ -30,7 +30,7 @@
       {
         "@type": "SoftwareApplication",
         "name": "FocalBay",
-        "alternateName": ["PrismCam", "FocalBay Virtual Camera"],
+        "alternateName": ["PrismCam Studio", "PrismCam", "FocalBay Virtual Camera"],
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "Virtual Webcam & Live Video Production Studio",
         "operatingSystem": "macOS 14.0+ (Apple Silicon M1, M2, M3, M4, M5)",
@@ -58,16 +58,16 @@
         "featureList": [
           "Simple & Pro interface modes: focused Simple Mode for calls & presentations with 1-click toggle to the full 8-tab Pro studio",
           "Native macOS CoreMediaIO Virtual Camera with live Check Setup self-test, honest Ready / In Use / Disconnected status, and Menu Bar Quick Control",
-          "Demand-driven Apple Silicon Metal TBDR compositor (active-scene-only capture & audio, analytical SDF drop shadows, consumer-matched FPS & resolution)",
-          "Instant Privacy Hold (Back Shortly card + camera & audio pause) and privacy-safe lost-source handling with zero silent fallback",
+          "Demand-driven Apple Silicon Metal TBDR compositor (active-scene-only capture & audio, cue-paused offstage preloading, native FP16 sharpening & Studio Skin Smooth, analytical SDF drop shadows, consumer-matched FPS & resolution)",
+          "Instant Privacy Hold (Back Shortly card + camera readiness verification & audio pause), protected custom scenes, and privacy-safe lost-source handling with zero silent fallback",
           "Apple Neural Engine Virtual Backgrounds (blur, studio, image, looping video) & Metal Compute Chroma Key",
           "USB UVC hardware webcam controls (exposure, focus, white balance, PTZ)",
           "Zero-app QR-code Wi-Fi Mobile Companion phone camera over local HTTPS",
           "Built-in .pptx, .key, .odp, and lazy-rendered multi-page .pdf slide presenter",
-          "Inline 1-Click On-Device Face-Aware Auto-Tune (Before/After + Undo) plus opt-in private Local MCP Bridge",
+          "Inline 1-Click On-Device Face-Aware Auto-Tune (100% Tier 1 Metal, Before/After + Undo) plus opt-in private Local MCP Bridge",
           "Smart 1080p Screen Presentation Auto-Size for 4K/5K/Retina/ultrawide displays via ScreenCaptureKit",
           "Custom .cube 3D LUT color grading (including 65-point DaVinci Resolve LUTs)",
-          "Fragmented 4K60 MP4/MOV recording (H.264, HEVC, ProRes 422) with safe quit finalization & take validation",
+          "Fragmented 4K60 MP4/MOV recording (H.264, HEVC, ProRes 422) with safe quit finalization & non-destructive verified copies",
           "Isolated per-destination hardware VideoToolbox multi-RTMP streaming with Mix-Minus virtual audio routing"
         ]
       },
@@ -112,6 +112,14 @@
             "acceptedAnswer": {
               "@type": "Answer",
               "text": "Drag FocalBay.app into /Applications (or install with Homebrew), open the Output tab, click Install Virtual Camera, and toggle FocalBay ON in System Settings -> General -> Login Items & Extensions -> Camera Extensions (or Privacy & Security on macOS 14 Sonoma). Then quit (Cmd+Q) and reopen your video call app once."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Was FocalBay formerly called PrismCam Studio?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. FocalBay v2.0.0 is the continuation and rebrand of PrismCam Studio, keeping the same Apple Silicon codebase, GPLv3 license, and internal system identifiers so existing workspaces, cameras, recordings, and macOS permissions migrate automatically."
             }
           },
           {
@@ -285,7 +293,8 @@
             <dt>Demand-driven resource engine</dt>
             <dd>
               Only sources visible in the active scene (plus transitions, Studio Preview, and explicitly pinned audio)
-              capture video or emit audio, with a short warm-grace pool for smooth switching. Audio mixing and LAN discovery
+              capture video or emit audio, with cue-paused offstage preloading (frame 0 ready at 0.0 s without advancing
+              movie timelines) and a short warm-grace pool for smooth switching. Audio mixing and LAN discovery
               stay off until actually needed, capture cadence and canvas sizing match active viewers, and hidden windows
               drop automatically into 1 Hz standby.
             </dd>
@@ -294,9 +303,10 @@
             <dt>Single-pass precompiled Metal compositor</dt>
             <dd>
               Precompiled <code>default.metallib</code> shaders fuse YUV-to-RGB conversion, digital zoom, pan, flip,
-              crop, color grading, <code>.cube</code> 3D LUTs, AI virtual backgrounds, rounded corners, borders, and
-              analytical SDF drop shadows inside one Tile-Based Deferred Rendering pass—with zero-copy pooled
-              <code>IOSurface</code> overlays and direct <code>32BGRA</code> output for zero redundant camera conversions.
+              crop, color grading, FP16 luminance sharpening, analytical face-masked Studio Skin Smooth,
+              <code>.cube</code> 3D LUTs, AI virtual backgrounds, rounded corners, borders, and
+              analytical SDF drop shadows inside one Tile-Based Deferred Rendering pass—keeping all Auto-Tune looks
+              100% on Tier 1 Metal with zero-copy pooled <code>IOSurface</code> overlays and direct <code>32BGRA</code> output.
             </dd>
           </div>
           <div class="arch-row">
@@ -608,6 +618,15 @@
               <strong>Output</strong> tab, click <strong>Install Virtual Camera</strong>, and toggle <strong>FocalBay</strong>
               ON in <code>System Settings → General → Login Items &amp; Extensions → Camera Extensions</code> (or
               <code>Privacy &amp; Security</code> on macOS 14 Sonoma). Then quit (<code>⌘Q</code>) and reopen your video call app once.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Was FocalBay formerly called PrismCam Studio?</summary>
+            <p>
+              Yes. <strong>FocalBay v2.0.0</strong> is the continuation and rebrand of <em>PrismCam Studio</em>. It keeps
+              the same Apple Silicon codebase, GNU GPLv3 license, and internal macOS bundle identifiers so existing
+              workspaces, scenes, recordings, and camera permissions migrate automatically.
             </p>
           </details>
 

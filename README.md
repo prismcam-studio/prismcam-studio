@@ -25,7 +25,7 @@
 
 ## What Is FocalBay?
 
-**FocalBay** is a clean-room, 100% native macOS virtual webcam controller, scene switcher, and live video production studio built from the ground up exclusively for **Apple Silicon (`arm64`)**.
+**FocalBay** *(formerly PrismCam Studio)* is a clean-room, 100% native macOS virtual webcam controller, scene switcher, and live video production studio built from the ground up exclusively for **Apple Silicon (`arm64`)**.
 
 Plug in your webcam, screen, slides, mobile phone, or browser source, polish your look with Neural Engine virtual backgrounds, green screen chroma key, custom `.cube` 3D LUTs, lower thirds, and live drawing—and send a crisp, watermark-free virtual camera directly into **Zoom, Microsoft Teams, Google Meet, Slack, FaceTime, Discord, Safari, Chrome, and Firefox**, while recording locally in up to **4K60** or multistreaming to **YouTube, Twitch, Kick, and custom RTMP**.
 
@@ -57,8 +57,8 @@ FocalBay's compositor was engineered specifically around the **Apple Silicon Uni
 | Stage | How FocalBay Runs on M-Series Macs |
 | :--- | :--- |
 | **Zero-Copy Capture** | Native `AVCaptureSession` (`videoSettings = nil`) and `ScreenCaptureKit` deliver hardware-backed `IOSurface` / `CVPixelBuffer` frames directly to the GPU without CPU pixel format conversions. |
-| **Demand-Driven Resource Engine** | [StudioDemandController.swift](Sources/PrismCamCore/StudioDemandController.swift) activates only sources needed for the active scene (plus transitions, Studio Preview, and explicitly pinned audio) with a 10 s warm-grace pool, keeps audio mixing and LAN discovery idle until needed, matches capture FPS/resolution to active viewers, and cuts hidden windows to 1 Hz standby. |
-| **Single-Pass Precompiled Metal Uber-Shader** | [MetalFastCompositor.swift](Sources/PrismCamRender/MetalFastCompositor.swift) loads a precompiled `default.metallib` shader library and fuses YUV→RGB conversion, zoom/pan/flip/crop, color grading, `.cube` 3D LUTs, AI virtual backgrounds, rounded corners, borders, and **analytical SDF drop shadows** into **one single TBDR Metal fragment pass**—with size-keyed private textures, zero-copy pooled `IOSurface` overlays, and direct `32BGRA` camera output. |
+| **Demand-Driven Resource Engine** | [StudioDemandController.swift](Sources/PrismCamCore/StudioDemandController.swift) activates only sources needed for the active scene (plus transitions, Studio Preview, and explicitly pinned audio) with cue-paused offstage preloading (frame 0 ready at `t = 0.0 s` without advancing clip timelines) and a 10 s warm-grace pool, keeps audio mixing and LAN discovery idle until needed, matches capture FPS/resolution to active viewers, and cuts hidden windows to 1 Hz standby. |
+| **Single-Pass Precompiled Metal Uber-Shader** | [MetalFastCompositor.swift](Sources/PrismCamRender/MetalFastCompositor.swift) loads a precompiled `default.metallib` shader library and fuses YUV→RGB conversion, zoom/pan/flip/crop, color grading, FP16 luminance sharpening, analytical face-masked Studio Skin Smooth, `.cube` 3D LUTs, AI virtual backgrounds, rounded corners, borders, and **analytical SDF drop shadows** into **one single TBDR Metal fragment pass**—keeping all Auto-Tune goals 100% on Tier 1 Metal with zero `CIContext` fallback. |
 | **Apple Neural Engine AI** | Person segmentation (`VNGeneratePersonSegmentationRequest`) and Vision face landmarks (`VNDetectFaceLandmarksRequest`) run asynchronously off the render thread with temporal EMA smoothing, keeping video smooth even with AI virtual backgrounds and face effects enabled. |
 | **Hardware Media Engine** | Recording (`AVAssetWriter` H.264, HEVC, ProRes 422) and RTMP streaming (`VTCompressionSession` → native FLV AVCC muxer with FFmpeg `-c:v copy`) run directly on Apple's dedicated Media Engine. |
 | **Idle-Aware Virtual Camera & Render Loop** | Our `CoreMediaIO` Camera System Extension (`CMIOExtensionProvider`) streams over zero-copy XPC/IOSurface buffers and stops frame publishing when no meeting app is watching; when the window is hidden with no active outputs, the render timer drops to a 1 Hz standby poll. |
@@ -78,7 +78,7 @@ Because FocalBay skips cross-platform wrappers (no Electron, no Qt, no Rosetta) 
 - **Private Unix-Socket Local AI Bridge (Off by Default)**: The optional MCP bridge (`--mcp-bridge`) opens **zero TCP ports**, runs over a private `0600` per-user Unix domain socket with Keychain Bearer + channel-bound HMAC authentication, verifies peer binaries via Apple `SecRequirement` (`LOCAL_PEERTOKEN`), inspects launcher code-signing OIDs (Developer ID / Mac App Store vs `.critical` warnings for Development certs, unsigned apps, and shell/script hops), and requires one-time two-phase **4-digit pairing-code approval** (with **Deny** as the default Return/Spacebar button) on privileged `tools/call` and `prompts/get` requests. This blocks exec-swap, `ELECTRON_RUN_AS_NODE`, and dev-cert spoofing in desktop AI apps and raises the bar on config-file tampering (for terminal-based CLI clients where same-user processes share a tty, the `.critical` script-hop dialog is the primary safeguard).
 - **Best-Effort CoreMediaIO Sink Verification**: The Camera System Extension applies its signing-ID allowlist whenever macOS reports a concrete client identifier and runs an Apple-anchored `SecRequirement` check on a best-effort basis when macOS’s `_cmiodalassistants` sandbox permits cross-process `SecCode` lookup (falling back safely when blocked by the OS sandbox, matching standard macOS virtual cameras).
 - **Hardened Runtime & Verifiable CI-Signed Releases**: Built on GitHub Actions with macOS Hardened Runtime and full library validation, Developer ID signed, Apple-notarized, and published with **SLSA Build Provenance Attestations** (`gh attestation verify`), `SHA256SUMS.txt` checksums, and a real-Mac [`PRE_RELEASE_CHECKLIST.md`](PRE_RELEASE_CHECKLIST.md).
-- **Persistent Untrusted-Import Safety & HTTPS-Only Extension**: External `.prismcam.json` imports persist a safety pause on network sources across restarts, disable RTMP destinations and Local MCP, and strip modifier-less hotkeys; the optional Browser Extension (`v1.2.0`) enforces `https://`-only allowlisting and isolated-world camera permission checks.
+- **Persistent Untrusted-Import Safety & HTTPS-Only Extension**: External `.focalbay.json` (and legacy `.prismcam.json`) imports persist a safety pause on network sources across restarts, disable RTMP destinations and Local MCP, and strip modifier-less hotkeys; the optional Browser Extension (`v1.2.0`) enforces `https://`-only allowlisting and isolated-world camera permission checks.
 
 ---
 
@@ -105,7 +105,7 @@ Because FocalBay skips cross-platform wrappers (no Electron, no Qt, no Rosetta) 
 - **Simple & Pro Interface Modes (`Simple | Pro`) & Menu Bar Quick Control**: Opens in a focused **Simple Mode** putting Camera & Virtual Camera (with 10-second **Check Setup** and instant **Privacy Hold**), **Share Window or Screen / Return to Camera**, and **Look & Background** (with inline Auto-Tune + `.cube` LUTs) up front — or flip to **Pro Mode** anytime for the full 8-tab broadcast studio, while keeping Camera / Present / Hold / Record accessible from the macOS Menu Bar.
 - Unlimited scenes & presets, Studio Mode (**Preview → Program**), and **7 GPU transitions** (Cut, Crossfade, Dip to Black, Wipe Left/Right, Slide, Zoom)
 - Interactive canvas with drag, resize, snapping, Picture-in-Picture (PiP), persistent **Global Layers**, and 1-click **Layout Templates** (Single, PiP, Side-by-Side Split, Presenter Bubble, 2×2 Quad)
-- Clean Program Feed popout window and portable `.prismcam.json` project save/import/export
+- Clean Program Feed popout window and portable `.focalbay.json` project save/import/export (with seamless automatic migration from legacy `.prismcam.json` workspaces)
 
 ### Video & Audio Input Sources
 - **Webcams & Continuity Camera**: Up to 4K60 plus raw `IOKit` USB **UVC hardware controls** (Exposure, White Balance, Focus, Pan/Tilt/Zoom, Anti-Flicker)
@@ -124,7 +124,7 @@ Because FocalBay skips cross-platform wrappers (no Electron, no Qt, no Rosetta) 
 
 ### Audio Mixer, Recording & Multistreaming
 - **Pro `AVAudioEngine` Mixer with Mix-Minus**: Single truthful Active Microphone selector, System Audio, Media/Playlist audio, and Polyphonic Soundboard with VU meters, Gain (0–200%), Pan, Mute/Solo, Noise Gate, 3-band Voice Clarity EQ, Lip-Sync Delay (0–500ms), Master Limiter, and **Mix-Minus** Virtual Audio output routing (excluding call/desktop audio from Zoom/Meet while keeping it in recordings)
-- **Fragmented 4K60 Recording & Take Validation**: Hardware VideoToolbox **H.264, HEVC, and Apple ProRes 422** with audio-on/off toggle, A/V-locked Pause/Resume, **1-second initial / 5-second Fragmented MP4/MOV** flushing, safe quit finalization, and automatic post-stop & startup take verification
+- **Fragmented 4K60 Recording & Non-Destructive Verified Copies**: Hardware VideoToolbox **H.264, HEVC, and Apple ProRes 422** with audio-on/off toggle, A/V-locked Pause/Resume, **1-second initial / 5-second Fragmented MP4/MOV** flushing, safe quit finalization, automatic post-stop & startup take verification, and non-destructive verified copy exports that never overwrite existing recordings
 - **Isolated Hardware RTMP/RTMPS Multistreaming**: Simultaneous multi-destination streaming (YouTube & Twitch default to encrypted `rtmps://`, plus Facebook, Kick, LinkedIn, Custom) sharing one hardware `VTCompressionSession` encode fed into isolated per-destination `-c:v copy` FFmpeg muxers with 48 kHz mixed audio, macOS Keychain stream key storage, independent exponential-backoff reconnect, and per-destination Restart
 - **Motion Detection & Hotkeys**: Real-time motion detection with auto-snapshot, auto-preset switching, macOS notifications, and webhook triggers
 
@@ -149,7 +149,7 @@ brew install --cask focalbay/tap/focalbay
    - Open the **Output** tab in FocalBay and click **Install / Activate Virtual Camera**.
    - **macOS 15 Sequoia & newer**: Open **System Settings → General → Login Items & Extensions → Camera Extensions (`ⓘ`)** and toggle **FocalBay** **ON**.
    - **macOS 14 Sonoma**: Open **System Settings → Privacy & Security**, scroll to Security, and click **Allow**.
-   - Quit (`⌘Q`) and reopen **Zoom, Chrome, Teams, Safari, or FaceTime** once—**`FocalBay Virtual Camera`** will now appear alongside your built-in Mac webcam everywhere!
+   - Quit (`⌘Q`) and reopen **Zoom, Chrome, Teams, Safari, or FaceTime** once—**`FocalBay Virtual Camera`** will now appear alongside your built-in Mac webcam everywhere! *(Camera Extension versioning is decoupled from routine app releases, so future updates leave your approved virtual camera untouched without re-toggling System Settings.)*
 
 ### macOS Privacy Permissions (`System Settings → Privacy & Security`)
 | Permission | Needed? | What It Enables |
