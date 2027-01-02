@@ -31,7 +31,7 @@ Plug in your webcam, screen, slides, mobile phone, or browser source, polish you
 
 <p align="center">
   <a href="https://focalbay.github.io/#demo">
-    <img src="https://focalbay.github.io/assets/prismcam-launch-poster.jpg" alt="Watch FocalBay in action" width="100%" />
+    <img src="https://focalbay.github.io/assets/focalbay-launch-poster.jpg" alt="Watch FocalBay in action" width="100%" />
   </a>
 </p>
 
