@@ -29,11 +29,7 @@
 
 Plug in your webcam, screen, slides, mobile phone, or browser source, polish your look with Neural Engine virtual backgrounds, green screen chroma key, custom `.cube` 3D LUTs, lower thirds, and live drawing—and send a crisp, watermark-free virtual camera directly into **Zoom, Microsoft Teams, Google Meet, Slack, FaceTime, Discord, Safari, Chrome, and Firefox**, while recording locally in up to **4K60** or multistreaming to **YouTube, Twitch, Kick, and custom RTMP**.
 
-<p align="center">
-  <a href="https://focalbay.github.io/#demo">
-    <img src="docs/assets/focalbay-launch-poster.jpg" alt="Watch FocalBay in action" width="100%" />
-  </a>
-</p>
+https://github.com/user-attachments/assets/8a814d4c-eb49-444a-b6d3-5fd333c6ebe3
 
 ---
 
