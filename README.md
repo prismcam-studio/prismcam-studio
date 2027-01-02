@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/social-banner.png" alt="FocalBay — Free, Open-Source Virtual Camera for Apple Silicon" width="100%" />
+  <img src="docs/assets/focalbay-social-banner.png" alt="FocalBay — Free, Open-Source Virtual Camera for Apple Silicon" width="100%" />
   <br /><br />
   <p><strong>Free, Open-Source, Apple Silicon–Native Virtual Camera &amp; Live Production Studio for macOS</strong></p>
   <p>
@@ -31,7 +31,7 @@ Plug in your webcam, screen, slides, mobile phone, or browser source, polish you
 
 <p align="center">
   <a href="https://focalbay.github.io/#demo">
-    <img src="https://focalbay.github.io/assets/focalbay-launch-poster.jpg" alt="Watch FocalBay in action" width="100%" />
+    <img src="docs/assets/focalbay-launch-poster.jpg" alt="Watch FocalBay in action" width="100%" />
   </a>
 </p>
 
