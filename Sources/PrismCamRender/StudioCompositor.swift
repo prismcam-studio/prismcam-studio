@@ -67,6 +67,9 @@ public final class StudioCompositor {
     private var pixelBufferPools: [PoolKey: CVPixelBufferPool] = [:]
     private var destTextureCache: CVMetalTextureCache?
     private var renderFrameCounter: UInt64 = 0
+    /// Double-buffered async GPU submission semaphore for Tier 2 CoreImage rendering
+    /// so `renderQueue` never stalls synchronously in `commandBuffer.waitUntilCompleted()`.
+    private let tier2InFlightSemaphore = DispatchSemaphore(value: 2)
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.metalDevice = device
@@ -301,7 +304,89 @@ public final class StudioCompositor {
         ciContextHolder.clearCachesIfInitialized()
     }
 
-    /// Renders a `CIImage` into a pooled BGRA `CVPixelBuffer` on the Apple Silicon Metal GPU.
+    /// Renders a `CIImage` into a pooled BGRA `CVPixelBuffer` asynchronously on the Apple Silicon Metal GPU
+    /// without blocking the caller in `waitUntilCompleted()`. Mirrors `MetalFastCompositor.renderAsyncDetailed`
+    /// with a double-buffered in-flight semaphore so busy GPUs drop excess ticks cleanly.
+    @discardableResult
+    public func renderToPixelBufferAsync(
+        _ image: CIImage,
+        size: CGSize,
+        completion: @escaping (CVPixelBuffer) -> Void
+    ) -> MetalFastCompositor.RenderSubmissionResult {
+        guard let cmdQueue = metalCommandQueue,
+              let texCache = destTextureCache else {
+            return .unavailable
+        }
+
+        guard tier2InFlightSemaphore.wait(timeout: .now()) == .success else {
+            return .skippedBusy
+        }
+
+        let w = max(2, Int(size.width.rounded()))
+        let h = max(2, Int(size.height.rounded()))
+        guard let pool = ensurePixelBufferPool(width: w, height: h) else {
+            tier2InFlightSemaphore.signal()
+            return .unavailable
+        }
+
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
+        guard status == kCVReturnSuccess, let pixelBuffer = pb else {
+            tier2InFlightSemaphore.signal()
+            return .unavailable
+        }
+
+        var cvTexOpt: CVMetalTexture?
+        poolLock.lock()
+        let texStatus = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            texCache,
+            pixelBuffer,
+            nil,
+            .bgra8Unorm,
+            w,
+            h,
+            0,
+            &cvTexOpt
+        )
+        renderFrameCounter &+= 1
+        let shouldFlush = (renderFrameCounter % 16 == 0)
+        if shouldFlush {
+            CVMetalTextureCacheFlush(texCache, 0)
+        }
+        poolLock.unlock()
+
+        guard texStatus == kCVReturnSuccess,
+              let cvTex = cvTexOpt,
+              let texture = CVMetalTextureGetTexture(cvTex),
+              let commandBuffer = cmdQueue.makeCommandBuffer() else {
+            tier2InFlightSemaphore.signal()
+            return .unavailable
+        }
+
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        let destination = CIRenderDestination(mtlTexture: texture, commandBuffer: commandBuffer)
+        destination.isFlipped = true
+        destination.colorSpace = colorSpace
+
+        do {
+            _ = try ciContext.startTask(toRender: image, from: bounds, to: destination, at: .zero)
+        } catch {
+            tier2InFlightSemaphore.signal()
+            return .unavailable
+        }
+
+        let sem = tier2InFlightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(cvTex) {}
+            sem.signal()
+            completion(pixelBuffer)
+        }
+        commandBuffer.commit()
+        return .submitted
+    }
+
+    /// Renders a `CIImage` into a pooled BGRA `CVPixelBuffer` on the Apple Silicon Metal GPU (synchronous).
     /// Uses `CVMetalTextureCache` to avoid pinning destination `IOSurface`s after completion.
     public func renderToPixelBuffer(_ image: CIImage, size: CGSize) -> CVPixelBuffer? {
         let w = max(2, Int(size.width.rounded()))
@@ -323,6 +408,7 @@ public final class StudioCompositor {
         if let cmdQueue = metalCommandQueue,
            let texCache = destTextureCache {
             var cvTexOpt: CVMetalTexture?
+            poolLock.lock()
             let texStatus = CVMetalTextureCacheCreateTextureFromImage(
                 kCFAllocatorDefault,
                 texCache,
@@ -334,6 +420,7 @@ public final class StudioCompositor {
                 0,
                 &cvTexOpt
             )
+            poolLock.unlock()
             if texStatus == kCVReturnSuccess,
                let cvTex = cvTexOpt,
                let texture = CVMetalTextureGetTexture(cvTex),
@@ -349,11 +436,11 @@ public final class StudioCompositor {
 
                     poolLock.lock()
                     renderFrameCounter &+= 1
-                    let shouldFlush = (renderFrameCounter % 30 == 0)
-                    poolLock.unlock()
+                    let shouldFlush = (renderFrameCounter % 16 == 0)
                     if shouldFlush {
                         CVMetalTextureCacheFlush(texCache, 0)
                     }
+                    poolLock.unlock()
                     return pixelBuffer
                 } catch {
                     // Fall back to standard CIContext render if task fails
@@ -442,12 +529,14 @@ public final class StudioCompositor {
         let destRect = layer.transform.rect.toCoreImageRect(canvasSize: canvasSize)
         guard destRect.width >= 1, destRect.height >= 1 else { return nil }
 
-        // 0. Normalize source image origin to (0,0)
+        // 0. Normalize source image origin to (0,0) and preserve raw un-blurred input for Vision
         let srcExtent = sourceImage.extent
         guard srcExtent.width >= 1, srcExtent.height >= 1 else { return nil }
+        let rawPixelBuffer: CVPixelBuffer? = (srcExtent.origin == .zero) ? sourceImage.pixelBuffer : nil
         var img = srcExtent.origin == .zero
             ? sourceImage
             : sourceImage.transformed(by: CGAffineTransform(translationX: -srcExtent.origin.x, y: -srcExtent.origin.y))
+        let rawSourceForVision = img
 
         // 1. Apply Virtual Background -> Chroma Key -> Face Tracking -> Color & Effects
         if layer.virtualBackground.mode != .off {
@@ -459,7 +548,13 @@ public final class StudioCompositor {
             img = chromaKey.apply(to: img, config: layer.chromaKey)
         }
         if layer.faceTracking.autoFraming || layer.faceTracking.faceEffect != .none {
-            img = faceTracking.apply(to: img, config: layer.faceTracking, layerID: layer.id)
+            img = faceTracking.apply(
+                to: img,
+                config: layer.faceTracking,
+                layerID: layer.id,
+                detectionSource: rawSourceForVision,
+                detectionPixelBuffer: rawPixelBuffer
+            )
         } else {
             faceTracking.resetState(for: layer.id)
         }
@@ -786,7 +881,7 @@ public final class StudioCompositor {
         }
 
         let poolAttributes: [String: Any] = [
-            kCVPixelBufferPoolMinimumBufferCountKey as String: 2,
+            kCVPixelBufferPoolMinimumBufferCountKey as String: 3,
             kCVPixelBufferPoolMaximumBufferAgeKey as String: 1.5
         ]
         let pixelBufferAttributes: [String: Any] = [

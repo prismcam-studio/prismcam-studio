@@ -8,7 +8,8 @@ import PrismCamCore
 
 /// Ultra-fast Apple Silicon TBDR (Tile-Based Deferred Rendering) Metal uber-shader compositor.
 /// - Single-pass FP16 (`half`/`half3`/`half4`) compositing with Metal Function Constant specialization
-///   (`kHasChromaKey`, `kHasColorGrade`, `kHasCustomLUT`, `kHasVirtualBG`) so unused branches are compiled out.
+///   (`kHasChromaKey`, `kHasColorGrade`, `kHasCustomLUT`, `kHasVirtualBG`, `kHasSharpen`, `kHasSkinSmooth`)
+///   so unused branches are compiled out.
 /// - Native hardware `texture3d` `.cube` 3D LUT sampling & Tier 1 Apple Neural Engine Virtual Background
 ///   (including 1/4-res 2-pass lossless-compressed Gaussian blur, studio/custom images, and looping video backdrops).
 /// - Native bi-planar NV12 (`420v`) Rec.709 output (−62.5% IOSurface RAM & bandwidth) via lossless-compressed
@@ -44,6 +45,8 @@ public final class MetalFastCompositor: @unchecked Sendable {
         static let colorGrade = FeatureFlags(rawValue: 1 << 1)
         static let customLUT  = FeatureFlags(rawValue: 1 << 2)
         static let virtualBG  = FeatureFlags(rawValue: 1 << 3)
+        static let sharpen    = FeatureFlags(rawValue: 1 << 4)
+        static let skinSmooth = FeatureFlags(rawValue: 1 << 5)
     }
 
     private struct PipelineVariantKey: Hashable {
@@ -99,6 +102,15 @@ public final class MetalFastCompositor: @unchecked Sendable {
         var vbgColor: SIMD4<Float>
         // Analytical SDF soft drop shadow: (radiusPx, offsetYPx, opacity, enabled)
         var shadowParams: SIMD4<Float>
+        // Enhancement params: (sharpness, beautyStrength, faceCount, reserved)
+        var enhanceParams: SIMD4<Float>
+        // Analytical elliptical face beauty regions (top-left source pixel coords; up to 2 faces)
+        var face0Box: SIMD4<Float>      // (centerX, centerY, invHalfW, invHalfH)
+        var face0RotEye: SIMD4<Float>   // (cosAngle, sinAngle, invEyeHalfW, invEyeHalfH)
+        var face0Eyes: SIMD4<Float>     // (leftEyeX, leftEyeY, rightEyeX, rightEyeY)
+        var face1Box: SIMD4<Float>
+        var face1RotEye: SIMD4<Float>
+        var face1Eyes: SIMD4<Float>
     }
 
     private struct BlurUniforms {
@@ -113,17 +125,20 @@ public final class MetalFastCompositor: @unchecked Sendable {
         public let pixelBuffer: CVPixelBuffer
         public let hardwareSettings: CameraHardwareSettings?
         public let virtualBGMatte: VirtualBackgroundProcessor.FastMatteInput?
+        public let faceBeauty: FaceTrackingProcessor.FastBeautyInput?
 
         public init(
             layer: SceneLayer,
             pixelBuffer: CVPixelBuffer,
             hardwareSettings: CameraHardwareSettings? = nil,
-            virtualBGMatte: VirtualBackgroundProcessor.FastMatteInput? = nil
+            virtualBGMatte: VirtualBackgroundProcessor.FastMatteInput? = nil,
+            faceBeauty: FaceTrackingProcessor.FastBeautyInput? = nil
         ) {
             self.layer = layer
             self.pixelBuffer = pixelBuffer
             self.hardwareSettings = hardwareSettings
             self.virtualBGMatte = virtualBGMatte
+            self.faceBeauty = faceBeauty
         }
     }
 
@@ -137,6 +152,8 @@ public final class MetalFastCompositor: @unchecked Sendable {
     constant bool kHasColorGrade [[function_constant(1)]];
     constant bool kHasCustomLUT  [[function_constant(2)]];
     constant bool kHasVirtualBG  [[function_constant(3)]];
+    constant bool kHasSharpen    [[function_constant(4)]];
+    constant bool kHasSkinSmooth [[function_constant(5)]];
 
     struct LayerUniforms {
         float4 destRect;      // x, y, w, h in pixels (top-left origin)
@@ -153,6 +170,13 @@ public final class MetalFastCompositor: @unchecked Sendable {
         float4 vbgParams;     // modeCode (0=off,1=remove,2=solid,3=textured), featherSoftness, bgUsesSourceUV, reserved
         float4 vbgColor;      // solidR, solidG, solidB, solidA
         float4 shadowParams;  // radiusPx, offsetYPx, opacity, enabled
+        float4 enhanceParams; // sharpness, beautyStrength, faceCount, reserved
+        float4 face0Box;      // centerX_px, centerY_px, invHalfW_px, invHalfH_px
+        float4 face0RotEye;   // cosA, sinA, invEyeHalfW_px, invEyeHalfH_px
+        float4 face0Eyes;     // leftEyeX_px, leftEyeY_px, rightEyeX_px, rightEyeY_px
+        float4 face1Box;
+        float4 face1RotEye;
+        float4 face1Eyes;
     };
 
     struct BlurUniforms {
@@ -259,6 +283,82 @@ public final class MetalFastCompositor: @unchecked Sendable {
         half g = yf - 0.1873h * cbf - 0.4681h * crf;
         half b = yf + 1.8556h * cbf;
         return clamp(half3(r, g, b), 0.0h, 1.0h);
+    }
+
+    static inline half3 sampleYUV422At(
+        texture2d<half, access::sample> texPacked,
+        float2 uv,
+        float srcWidth,
+        float yuvMode
+    ) {
+        constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
+        half4 p = texPacked.sample(sLinear, uv);
+        half y = (yuvMode < 2.5f) ? ((p.g + p.a) * 0.5h) : ((p.r + p.b) * 0.5h);
+        half cb = (yuvMode < 2.5f) ? p.r : p.g;
+        half cr = (yuvMode < 2.5f) ? p.b : p.a;
+        return ycbcrToRGB(y, cb, cr, 0.0h);
+    }
+
+    static inline half evalFaceBeautyMask(
+        float2 px,
+        float4 box,
+        float4 rotEye,
+        float4 eyes
+    ) {
+        float2 d = px - box.xy;
+        float c = rotEye.x;
+        float s = rotEye.y;
+        float2 localFace = float2(d.x * c + d.y * s, -d.x * s + d.y * c);
+        float faceDist = length(localFace * box.zw);
+        half faceMask = half(1.0f - smoothstep(0.76f, 1.14f, faceDist));
+        if (faceMask <= 0.001h) {
+            return 0.0h;
+        }
+        float2 dL = px - eyes.xy;
+        float2 localL = float2(dL.x * c + dL.y * s, -dL.x * s + dL.y * c) * rotEye.zw;
+        half eyeL = half(smoothstep(0.70f, 1.35f, length(localL)));
+
+        float2 dR = px - eyes.zw;
+        float2 localR = float2(dR.x * c + dR.y * s, -dR.x * s + dR.y * c) * rotEye.zw;
+        half eyeR = half(smoothstep(0.70f, 1.35f, length(localR)));
+
+        return faceMask * eyeL * eyeR;
+    }
+
+    static inline half evalLayerSkinMask(float2 sampleUV, constant LayerUniforms &u) {
+        if (u.enhanceParams.z < 0.5f) {
+            return 0.45h; // Gentle full-frame fallback before Vision locks onto a face
+        }
+        float2 px = sampleUV * u.extra.zw;
+        half m = evalFaceBeautyMask(px, u.face0Box, u.face0RotEye, u.face0Eyes);
+        if (u.enhanceParams.z >= 1.5f) {
+            m = max(m, evalFaceBeautyMask(px, u.face1Box, u.face1RotEye, u.face1Eyes));
+        }
+        return m;
+    }
+
+    static inline half bilateralWeight(half3 centerRGB, half3 sampleRGB, half invSigma2) {
+        half3 diff = sampleRGB - centerRGB;
+        return exp(-dot(diff, diff) * invSigma2);
+    }
+
+    static inline half3 applyStudioBeautyPolish(half3 baseRGB, half3 smoothRGB, half strength, half skinMask) {
+        half blendAmt = clamp(strength * 0.72h, 0.0h, 0.85h);
+        half3 beauty = mix(baseRGB, smoothRGB, blendAmt);
+        beauty.r *= (1.0h + strength * 0.028h);
+        beauty.b *= (1.0h - strength * 0.022h);
+        beauty = (beauty - 0.5h) * (1.0h + strength * 0.035h) + 0.5h + strength * 0.020h;
+        half luma = dot(clamp(beauty, 0.0h, 1.0h), half3(0.2126h, 0.7152h, 0.0722h));
+        half shadowLift = (1.0h - luma) * (1.0h - luma) * strength * 0.06h;
+        beauty = clamp(beauty + half3(shadowLift), 0.0h, 1.0h);
+        return mix(baseRGB, beauty, skinMask);
+    }
+
+    static inline half3 applyLuminanceSharpen(half3 rgb, half centerLuma, half neighborAvgLuma, half sharpness) {
+        half detail = centerLuma - neighborAvgLuma;
+        half gain = clamp(sharpness, 0.0h, 2.5h) * 0.75h;
+        half boost = clamp(detail * gain, -0.35h, 0.35h);
+        return clamp(rgb + half3(boost), 0.0h, 1.0h);
     }
 
     static inline half4 applyEffectsAndShape(
@@ -419,6 +519,48 @@ public final class MetalFastCompositor: @unchecked Sendable {
             return half4(0.0h);
         }
         half4 sampleColor = tex.sample(s, uv);
+        half3 rgb = sampleColor.rgb;
+        float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+        half skinMask = 0.0h;
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            skinMask = evalLayerSkinMask(uv, u);
+            if (skinMask > 0.002h) {
+                half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+                float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+                float2 r1 = texel * radiusPx;
+                float2 r2 = texel * (radiusPx * 1.35f);
+                half sigmaC = 0.11h + strength * 0.08h;
+                half invSigma2 = 0.5h / (sigmaC * sigmaC);
+                half3 acc = rgb;
+                half wSum = 1.0h;
+                const float2 offs[8] = {
+                    float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                    float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+                };
+                for (int i = 0; i < 8; ++i) {
+                    half3 tap = tex.sample(s, uv + offs[i]).rgb;
+                    half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                    acc += tap * w;
+                    wSum += w;
+                }
+                rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+            }
+        }
+        if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+            half3 n = tex.sample(s, uv + float2(0.0f, -texel.y)).rgb;
+            half3 so = tex.sample(s, uv + float2(0.0f,  texel.y)).rgb;
+            half3 w = tex.sample(s, uv + float2(-texel.x, 0.0f)).rgb;
+            half3 e = tex.sample(s, uv + float2( texel.x, 0.0f)).rgb;
+            const half3 lumaW = half3(0.2126h, 0.7152h, 0.0722h);
+            half centerL = dot(sampleColor.rgb, lumaW);
+            half avgL = 0.25h * (dot(n, lumaW) + dot(so, lumaW) + dot(w, lumaW) + dot(e, lumaW));
+            half sharpAmt = half(u.enhanceParams.x);
+            if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+                sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+            }
+            rgb = applyLuminanceSharpen(rgb, centerL, avgL, sharpAmt);
+        }
+        sampleColor.rgb = rgb;
         return applyEffectsAndShape(sampleColor, uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
     }
 
@@ -453,7 +595,50 @@ public final class MetalFastCompositor: @unchecked Sendable {
         }
         half y = texY.sample(s, uv).r;
         half2 cbcr = texCbCr.sample(s, uv).rg;
-        half3 rgb = ycbcrToRGB(y, cbcr.x, cbcr.y, half(u.chroma2.w));
+        half isFull = half(u.chroma2.w);
+        half3 rgb = ycbcrToRGB(y, cbcr.x, cbcr.y, isFull);
+        float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+        half skinMask = 0.0h;
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            skinMask = evalLayerSkinMask(uv, u);
+            if (skinMask > 0.002h) {
+                half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+                float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+                float2 r1 = texel * radiusPx;
+                float2 r2 = texel * (radiusPx * 1.35f);
+                half sigmaC = 0.11h + strength * 0.08h;
+                half invSigma2 = 0.5h / (sigmaC * sigmaC);
+                half3 acc = rgb;
+                half wSum = 1.0h;
+                const float2 offs[8] = {
+                    float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                    float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+                };
+                for (int i = 0; i < 8; ++i) {
+                    float2 tuv = uv + offs[i];
+                    half ty = texY.sample(s, tuv).r;
+                    half2 tc = texCbCr.sample(s, tuv).rg;
+                    half3 tap = ycbcrToRGB(ty, tc.x, tc.y, isFull);
+                    half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                    acc += tap * w;
+                    wSum += w;
+                }
+                rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+            }
+        }
+        if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+            half yN = texY.sample(s, uv + float2(0.0f, -texel.y)).r;
+            half yS = texY.sample(s, uv + float2(0.0f,  texel.y)).r;
+            half yW = texY.sample(s, uv + float2(-texel.x, 0.0f)).r;
+            half yE = texY.sample(s, uv + float2( texel.x, 0.0f)).r;
+            half lumaScale = (isFull > 0.5h) ? 1.0h : (255.0h / 219.0h);
+            half yAvg = 0.25h * (yN + yS + yW + yE);
+            half sharpAmt = half(u.enhanceParams.x);
+            if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+                sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+            }
+            rgb = applyLuminanceSharpen(rgb, y * lumaScale, yAvg * lumaScale, sharpAmt);
+        }
         return applyEffectsAndShape(half4(rgb, 1.0h), uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
     }
 
@@ -491,25 +676,52 @@ public final class MetalFastCompositor: @unchecked Sendable {
             cb = packedSmooth.g;
             cr = packedSmooth.a;
         }
-        half3 rgb = ycbcrToRGB(y, cb, cr, 0.0h);
+        half3 baseRGB = ycbcrToRGB(y, cb, cr, 0.0h);
+        half3 rgb = baseRGB;
+        float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+        half skinMask = 0.0h;
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            skinMask = evalLayerSkinMask(uv, u);
+            if (skinMask > 0.002h) {
+                half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+                float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+                float2 r1 = texel * radiusPx;
+                float2 r2 = texel * (radiusPx * 1.35f);
+                half sigmaC = 0.11h + strength * 0.08h;
+                half invSigma2 = 0.5h / (sigmaC * sigmaC);
+                half3 acc = rgb;
+                half wSum = 1.0h;
+                const float2 offs[8] = {
+                    float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                    float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+                };
+                for (int i = 0; i < 8; ++i) {
+                    half3 tap = sampleYUV422At(texPacked, uv + offs[i], u.extra.z, u.chroma2.w);
+                    half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                    acc += tap * w;
+                    wSum += w;
+                }
+                rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+            }
+        }
+        if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+            half3 n = sampleYUV422At(texPacked, uv + float2(0.0f, -texel.y), u.extra.z, u.chroma2.w);
+            half3 so = sampleYUV422At(texPacked, uv + float2(0.0f,  texel.y), u.extra.z, u.chroma2.w);
+            half3 w = sampleYUV422At(texPacked, uv + float2(-texel.x, 0.0f), u.extra.z, u.chroma2.w);
+            half3 e = sampleYUV422At(texPacked, uv + float2( texel.x, 0.0f), u.extra.z, u.chroma2.w);
+            const half3 lumaW = half3(0.2126h, 0.7152h, 0.0722h);
+            half centerL = dot(baseRGB, lumaW);
+            half avgL = 0.25h * (dot(n, lumaW) + dot(so, lumaW) + dot(w, lumaW) + dot(e, lumaW));
+            half sharpAmt = half(u.enhanceParams.x);
+            if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+                sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+            }
+            rgb = applyLuminanceSharpen(rgb, centerL, avgL, sharpAmt);
+        }
         return applyEffectsAndShape(half4(rgb, 1.0h), uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
     }
 
     // MARK: - 1/4-Res 2-Pass Separable Gaussian Blur for Tier 1 Virtual Background
-
-    static inline half3 sampleYUV422At(
-        texture2d<half, access::sample> texPacked,
-        float2 uv,
-        float srcWidth,
-        float yuvMode
-    ) {
-        constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
-        half4 p = texPacked.sample(sLinear, uv);
-        half y = (yuvMode < 2.5f) ? ((p.g + p.a) * 0.5h) : ((p.r + p.b) * 0.5h);
-        half cb = (yuvMode < 2.5f) ? p.r : p.g;
-        half cr = (yuvMode < 2.5f) ? p.b : p.a;
-        return ycbcrToRGB(y, cb, cr, 0.0h);
-    }
 
     fragment half4 prism_blur_h_bgra(
         FullQuadOut in [[stage_in]],
@@ -782,7 +994,9 @@ public final class MetalFastCompositor: @unchecked Sendable {
                         [.virtualBG],
                         [.colorGrade],
                         [.chromaKey],
-                        [.virtualBG, .colorGrade]
+                        [.virtualBG, .colorGrade],
+                        [.colorGrade, .sharpen],
+                        [.virtualBG, .colorGrade, .sharpen, .skinSmooth]
                     ]
                     for fmt in [SourceFormatKind.yuv420, .bgra, .yuv422] {
                         for feat in commonFeatures {
@@ -852,10 +1066,14 @@ public final class MetalFastCompositor: @unchecked Sendable {
         var hasColor  = features.contains(.colorGrade)
         var hasLUT    = features.contains(.customLUT)
         var hasVBG    = features.contains(.virtualBG)
+        var hasSharp  = features.contains(.sharpen)
+        var hasBeauty = features.contains(.skinSmooth)
         constants.setConstantValue(&hasChroma, type: .bool, index: 0)
         constants.setConstantValue(&hasColor,  type: .bool, index: 1)
         constants.setConstantValue(&hasLUT,    type: .bool, index: 2)
         constants.setConstantValue(&hasVBG,    type: .bool, index: 3)
+        constants.setConstantValue(&hasSharp,  type: .bool, index: 4)
+        constants.setConstantValue(&hasBeauty, type: .bool, index: 5)
 
         guard let frag = try? library.makeFunction(name: fnName, constantValues: constants) else {
             return nil
@@ -906,15 +1124,16 @@ public final class MetalFastCompositor: @unchecked Sendable {
     }
 
     /// Returns `true` when `layer` can be rendered in our Tier 1 FP16 Metal pipeline without CoreImage.
-    /// Supports Virtual Backgrounds, Chroma Key, Color Grading, `.cube` 3D LUTs, and analytical SDF drop shadows (OPT-02).
+    /// Supports Virtual Backgrounds, Chroma Key, Color Grading, Sharpness, Studio Skin Smooth, `.cube` 3D LUTs,
+    /// and analytical SDF drop shadows (OPT-02).
     public static func canRenderFast(layer: SceneLayer, sourceConfig: VideoSourceConfig?) -> Bool {
         guard !(layer.chromaKey.enabled && layer.chromaKey.edgeChoke > 0.01) else { return false }
         // Keyed or background-removed transparent cutouts need silhouette drop shadows from CoreImage Tier 2,
         // whereas opaque PiP/Bubble frames use Tier 1 analytical rounded-box SDF drop shadows (OPT-02).
         guard !(layer.transform.dropShadow && (layer.chromaKey.enabled || layer.virtualBackground.mode == .remove)) else { return false }
-        guard !layer.faceTracking.autoFraming && layer.faceTracking.faceEffect == .none else { return false }
+        guard !layer.faceTracking.autoFraming &&
+              (layer.faceTracking.faceEffect == .none || layer.faceTracking.faceEffect == .studioBeauty) else { return false }
         guard layer.color.filterPreset == .none else { return false }
-        guard layer.color.sharpness <= 0.01 else { return false }
         if let cfg = sourceConfig {
             switch cfg.kind {
             case .webcam, .screenDisplay, .appWindow, .screenRegion:
@@ -1295,6 +1514,25 @@ public final class MetalFastCompositor: @unchecked Sendable {
             if !item.layer.color.isBasicIdentity {
                 features.insert(.colorGrade)
             }
+            let sharpnessVal = Float(min(max(item.layer.color.sharpness, 0.0), 2.5))
+            if sharpnessVal > 0.01 {
+                features.insert(.sharpen)
+            }
+            let effectiveBeauty: FaceTrackingProcessor.FastBeautyInput?
+            if let supplied = item.faceBeauty, supplied.strength > 0.005 {
+                effectiveBeauty = supplied
+            } else if item.layer.faceTracking.faceEffect == .studioBeauty,
+                      item.layer.faceTracking.beautyStrength > 0.005 {
+                effectiveBeauty = FaceTrackingProcessor.FastBeautyInput(
+                    strength: Float(min(max(item.layer.faceTracking.beautyStrength, 0.0), 1.0)),
+                    faces: []
+                )
+            } else {
+                effectiveBeauty = nil
+            }
+            if effectiveBeauty != nil {
+                features.insert(.skinSmooth)
+            }
             if item.layer.color.hasCustomLUT,
                let lutPath = item.layer.color.customLUTPath,
                let lutTex = cached3DLUTTexture(forPath: lutPath),
@@ -1356,7 +1594,9 @@ public final class MetalFastCompositor: @unchecked Sendable {
                 pixelFormat: p.fmt,
                 lutParams: lutParams,
                 vbgParams: vbgParams,
-                vbgColor: vbgColor
+                vbgColor: vbgColor,
+                sharpness: sharpnessVal,
+                faceBeauty: effectiveBeauty
             )
 
             encoder.setRenderPipelineState(pipe)
@@ -1410,7 +1650,14 @@ public final class MetalFastCompositor: @unchecked Sendable {
                 lutParams: SIMD4<Float>(0, 0, 0, 0),
                 vbgParams: SIMD4<Float>(0, 0, 0, 0),
                 vbgColor: SIMD4<Float>(0, 0, 0, 1),
-                shadowParams: SIMD4<Float>(0, 0, 0, 0)
+                shadowParams: SIMD4<Float>(0, 0, 0, 0),
+                enhanceParams: SIMD4<Float>(0, 0, 0, 0),
+                face0Box: SIMD4<Float>(0, 0, 0, 0),
+                face0RotEye: SIMD4<Float>(1, 0, 0, 0),
+                face0Eyes: SIMD4<Float>(0, 0, 0, 0),
+                face1Box: SIMD4<Float>(0, 0, 0, 0),
+                face1RotEye: SIMD4<Float>(1, 0, 0, 0),
+                face1Eyes: SIMD4<Float>(0, 0, 0, 0)
             )
             encoder.setRenderPipelineState(pipe)
             encoder.setVertexBytes(&ovUniforms, length: MemoryLayout<LayerUniforms>.stride, index: 0)
@@ -1616,7 +1863,9 @@ public final class MetalFastCompositor: @unchecked Sendable {
         pixelFormat: OSType,
         lutParams: SIMD4<Float>,
         vbgParams: SIMD4<Float>,
-        vbgColor: SIMD4<Float>
+        vbgColor: SIMD4<Float>,
+        sharpness: Float,
+        faceBeauty: FaceTrackingProcessor.FastBeautyInput?
     ) -> LayerUniforms {
         let t = layer.transform
         let destX = Float(t.rect.x) * Float(canvasWidth)
@@ -1762,8 +2011,35 @@ public final class MetalFastCompositor: @unchecked Sendable {
             vbgColor: vbgColor,
             shadowParams: t.dropShadow
                 ? SIMD4<Float>(18.0 * resScale, 6.0 * resScale, 0.42, 1.0)
-                : SIMD4<Float>(0, 0, 0, 0)
+                : SIMD4<Float>(0, 0, 0, 0),
+            enhanceParams: SIMD4<Float>(
+                sharpness,
+                faceBeauty?.strength ?? 0.0,
+                Float(min(faceBeauty?.faces.count ?? 0, 2)),
+                0.0
+            ),
+            face0Box: Self.packFaceBox(faceBeauty?.faces.first),
+            face0RotEye: Self.packFaceRotEye(faceBeauty?.faces.first),
+            face0Eyes: Self.packFaceEyes(faceBeauty?.faces.first),
+            face1Box: Self.packFaceBox(faceBeauty?.faces.dropFirst().first),
+            face1RotEye: Self.packFaceRotEye(faceBeauty?.faces.dropFirst().first),
+            face1Eyes: Self.packFaceEyes(faceBeauty?.faces.dropFirst().first)
         )
+    }
+
+    private static func packFaceBox(_ face: FaceTrackingProcessor.FastBeautyFace?) -> SIMD4<Float> {
+        guard let f = face else { return SIMD4<Float>(0, 0, 0, 0) }
+        return SIMD4<Float>(f.centerX, f.centerY, 1.0 / max(1.0, f.halfWidth), 1.0 / max(1.0, f.halfHeight))
+    }
+
+    private static func packFaceRotEye(_ face: FaceTrackingProcessor.FastBeautyFace?) -> SIMD4<Float> {
+        guard let f = face else { return SIMD4<Float>(1, 0, 0, 0) }
+        return SIMD4<Float>(cos(f.angleRadians), sin(f.angleRadians), 1.0 / max(1.0, f.eyeHalfWidth), 1.0 / max(1.0, f.eyeHalfHeight))
+    }
+
+    private static func packFaceEyes(_ face: FaceTrackingProcessor.FastBeautyFace?) -> SIMD4<Float> {
+        guard let f = face else { return SIMD4<Float>(0, 0, 0, 0) }
+        return SIMD4<Float>(f.leftEyeX, f.leftEyeY, f.rightEyeX, f.rightEyeY)
     }
 
     // MARK: - Dummy & Native Hardware 3D LUT Texture Helpers

@@ -9,6 +9,8 @@ constant bool kHasChromaKey  [[function_constant(0)]];
 constant bool kHasColorGrade [[function_constant(1)]];
 constant bool kHasCustomLUT  [[function_constant(2)]];
 constant bool kHasVirtualBG  [[function_constant(3)]];
+constant bool kHasSharpen    [[function_constant(4)]];
+constant bool kHasSkinSmooth [[function_constant(5)]];
 
 struct LayerUniforms {
     float4 destRect;      // x, y, w, h in pixels (top-left origin)
@@ -25,6 +27,13 @@ struct LayerUniforms {
     float4 vbgParams;     // modeCode (0=off,1=remove,2=solid,3=textured), featherSoftness, bgUsesSourceUV, reserved
     float4 vbgColor;      // solidR, solidG, solidB, solidA
     float4 shadowParams;  // radiusPx, offsetYPx, opacity, enabled
+    float4 enhanceParams; // sharpness, beautyStrength, faceCount, reserved
+    float4 face0Box;      // centerX_px, centerY_px, invHalfW_px, invHalfH_px
+    float4 face0RotEye;   // cosA, sinA, invEyeHalfW_px, invEyeHalfH_px
+    float4 face0Eyes;     // leftEyeX_px, leftEyeY_px, rightEyeX_px, rightEyeY_px
+    float4 face1Box;
+    float4 face1RotEye;
+    float4 face1Eyes;
 };
 
 struct BlurUniforms {
@@ -131,6 +140,82 @@ static inline half3 ycbcrToRGB(half y, half cb, half cr, half isFullRange) {
     half g = yf - 0.1873h * cbf - 0.4681h * crf;
     half b = yf + 1.8556h * cbf;
     return clamp(half3(r, g, b), 0.0h, 1.0h);
+}
+
+static inline half3 sampleYUV422At(
+    texture2d<half, access::sample> texPacked,
+    float2 uv,
+    float srcWidth,
+    float yuvMode
+) {
+    constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
+    half4 p = texPacked.sample(sLinear, uv);
+    half y = (yuvMode < 2.5f) ? ((p.g + p.a) * 0.5h) : ((p.r + p.b) * 0.5h);
+    half cb = (yuvMode < 2.5f) ? p.r : p.g;
+    half cr = (yuvMode < 2.5f) ? p.b : p.a;
+    return ycbcrToRGB(y, cb, cr, 0.0h);
+}
+
+static inline half evalFaceBeautyMask(
+    float2 px,
+    float4 box,
+    float4 rotEye,
+    float4 eyes
+) {
+    float2 d = px - box.xy;
+    float c = rotEye.x;
+    float s = rotEye.y;
+    float2 localFace = float2(d.x * c + d.y * s, -d.x * s + d.y * c);
+    float faceDist = length(localFace * box.zw);
+    half faceMask = half(1.0f - smoothstep(0.76f, 1.14f, faceDist));
+    if (faceMask <= 0.001h) {
+        return 0.0h;
+    }
+    float2 dL = px - eyes.xy;
+    float2 localL = float2(dL.x * c + dL.y * s, -dL.x * s + dL.y * c) * rotEye.zw;
+    half eyeL = half(smoothstep(0.70f, 1.35f, length(localL)));
+
+    float2 dR = px - eyes.zw;
+    float2 localR = float2(dR.x * c + dR.y * s, -dR.x * s + dR.y * c) * rotEye.zw;
+    half eyeR = half(smoothstep(0.70f, 1.35f, length(localR)));
+
+    return faceMask * eyeL * eyeR;
+}
+
+static inline half evalLayerSkinMask(float2 sampleUV, constant LayerUniforms &u) {
+    if (u.enhanceParams.z < 0.5f) {
+        return 0.45h; // Gentle full-frame fallback before Vision locks onto a face
+    }
+    float2 px = sampleUV * u.extra.zw;
+    half m = evalFaceBeautyMask(px, u.face0Box, u.face0RotEye, u.face0Eyes);
+    if (u.enhanceParams.z >= 1.5f) {
+        m = max(m, evalFaceBeautyMask(px, u.face1Box, u.face1RotEye, u.face1Eyes));
+    }
+    return m;
+}
+
+static inline half bilateralWeight(half3 centerRGB, half3 sampleRGB, half invSigma2) {
+    half3 diff = sampleRGB - centerRGB;
+    return exp(-dot(diff, diff) * invSigma2);
+}
+
+static inline half3 applyStudioBeautyPolish(half3 baseRGB, half3 smoothRGB, half strength, half skinMask) {
+    half blendAmt = clamp(strength * 0.72h, 0.0h, 0.85h);
+    half3 beauty = mix(baseRGB, smoothRGB, blendAmt);
+    beauty.r *= (1.0h + strength * 0.028h);
+    beauty.b *= (1.0h - strength * 0.022h);
+    beauty = (beauty - 0.5h) * (1.0h + strength * 0.035h) + 0.5h + strength * 0.020h;
+    half luma = dot(clamp(beauty, 0.0h, 1.0h), half3(0.2126h, 0.7152h, 0.0722h));
+    half shadowLift = (1.0h - luma) * (1.0h - luma) * strength * 0.06h;
+    beauty = clamp(beauty + half3(shadowLift), 0.0h, 1.0h);
+    return mix(baseRGB, beauty, skinMask);
+}
+
+static inline half3 applyLuminanceSharpen(half3 rgb, half centerLuma, half neighborAvgLuma, half sharpness) {
+    half detail = centerLuma - neighborAvgLuma;
+    half gain = clamp(sharpness, 0.0h, 2.5h) * 0.75h;
+    half boost = clamp(detail * gain, -0.35h, 0.35h);
+    return clamp(rgb + half3(boost), 0.0h, 1.0h);
 }
 
 static inline half4 applyEffectsAndShape(
@@ -288,6 +373,48 @@ fragment half4 prism_layer_frag_bgra(
         return half4(0.0h);
     }
     half4 sampleColor = tex.sample(s, uv);
+    half3 rgb = sampleColor.rgb;
+    float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+    half skinMask = 0.0h;
+    if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+        skinMask = evalLayerSkinMask(uv, u);
+        if (skinMask > 0.002h) {
+            half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+            float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+            float2 r1 = texel * radiusPx;
+            float2 r2 = texel * (radiusPx * 1.35f);
+            half sigmaC = 0.11h + strength * 0.08h;
+            half invSigma2 = 0.5h / (sigmaC * sigmaC);
+            half3 acc = rgb;
+            half wSum = 1.0h;
+            const float2 offs[8] = {
+                float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+            };
+            for (int i = 0; i < 8; ++i) {
+                half3 tap = tex.sample(s, uv + offs[i]).rgb;
+                half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                acc += tap * w;
+                wSum += w;
+            }
+            rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+        }
+    }
+    if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+        half3 n = tex.sample(s, uv + float2(0.0f, -texel.y)).rgb;
+        half3 so = tex.sample(s, uv + float2(0.0f,  texel.y)).rgb;
+        half3 w = tex.sample(s, uv + float2(-texel.x, 0.0f)).rgb;
+        half3 e = tex.sample(s, uv + float2( texel.x, 0.0f)).rgb;
+        const half3 lumaW = half3(0.2126h, 0.7152h, 0.0722h);
+        half centerL = dot(sampleColor.rgb, lumaW);
+        half avgL = 0.25h * (dot(n, lumaW) + dot(so, lumaW) + dot(w, lumaW) + dot(e, lumaW));
+        half sharpAmt = half(u.enhanceParams.x);
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+        }
+        rgb = applyLuminanceSharpen(rgb, centerL, avgL, sharpAmt);
+    }
+    sampleColor.rgb = rgb;
     return applyEffectsAndShape(sampleColor, uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
 }
 
@@ -322,7 +449,50 @@ fragment half4 prism_layer_frag_yuv420(
     }
     half y = texY.sample(s, uv).r;
     half2 cbcr = texCbCr.sample(s, uv).rg;
-    half3 rgb = ycbcrToRGB(y, cbcr.x, cbcr.y, half(u.chroma2.w));
+    half isFull = half(u.chroma2.w);
+    half3 rgb = ycbcrToRGB(y, cbcr.x, cbcr.y, isFull);
+    float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+    half skinMask = 0.0h;
+    if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+        skinMask = evalLayerSkinMask(uv, u);
+        if (skinMask > 0.002h) {
+            half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+            float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+            float2 r1 = texel * radiusPx;
+            float2 r2 = texel * (radiusPx * 1.35f);
+            half sigmaC = 0.11h + strength * 0.08h;
+            half invSigma2 = 0.5h / (sigmaC * sigmaC);
+            half3 acc = rgb;
+            half wSum = 1.0h;
+            const float2 offs[8] = {
+                float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+            };
+            for (int i = 0; i < 8; ++i) {
+                float2 tuv = uv + offs[i];
+                half ty = texY.sample(s, tuv).r;
+                half2 tc = texCbCr.sample(s, tuv).rg;
+                half3 tap = ycbcrToRGB(ty, tc.x, tc.y, isFull);
+                half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                acc += tap * w;
+                wSum += w;
+            }
+            rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+        }
+    }
+    if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+        half yN = texY.sample(s, uv + float2(0.0f, -texel.y)).r;
+        half yS = texY.sample(s, uv + float2(0.0f,  texel.y)).r;
+        half yW = texY.sample(s, uv + float2(-texel.x, 0.0f)).r;
+        half yE = texY.sample(s, uv + float2( texel.x, 0.0f)).r;
+        half lumaScale = (isFull > 0.5h) ? 1.0h : (255.0h / 219.0h);
+        half yAvg = 0.25h * (yN + yS + yW + yE);
+        half sharpAmt = half(u.enhanceParams.x);
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+        }
+        rgb = applyLuminanceSharpen(rgb, y * lumaScale, yAvg * lumaScale, sharpAmt);
+    }
     return applyEffectsAndShape(half4(rgb, 1.0h), uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
 }
 
@@ -360,25 +530,52 @@ fragment half4 prism_layer_frag_yuv422(
         cb = packedSmooth.g;
         cr = packedSmooth.a;
     }
-    half3 rgb = ycbcrToRGB(y, cb, cr, 0.0h);
+    half3 baseRGB = ycbcrToRGB(y, cb, cr, 0.0h);
+    half3 rgb = baseRGB;
+    float2 texel = 1.0f / max(u.extra.zw, float2(1.0f));
+    half skinMask = 0.0h;
+    if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+        skinMask = evalLayerSkinMask(uv, u);
+        if (skinMask > 0.002h) {
+            half strength = clamp(half(u.enhanceParams.y), 0.0h, 1.0h);
+            float radiusPx = clamp(u.extra.w / 540.0f, 1.0f, 2.5f) * (0.70f + 0.45f * float(strength));
+            float2 r1 = texel * radiusPx;
+            float2 r2 = texel * (radiusPx * 1.35f);
+            half sigmaC = 0.11h + strength * 0.08h;
+            half invSigma2 = 0.5h / (sigmaC * sigmaC);
+            half3 acc = rgb;
+            half wSum = 1.0h;
+            const float2 offs[8] = {
+                float2( r1.x, 0.0f), float2(-r1.x, 0.0f), float2(0.0f,  r1.y), float2(0.0f, -r1.y),
+                float2( r2.x,  r2.y), float2(-r2.x,  r2.y), float2( r2.x, -r2.y), float2(-r2.x, -r2.y)
+            };
+            for (int i = 0; i < 8; ++i) {
+                half3 tap = sampleYUV422At(texPacked, uv + offs[i], u.extra.z, u.chroma2.w);
+                half w = bilateralWeight(rgb, tap, invSigma2) * ((i < 4) ? 0.85h : 0.60h);
+                acc += tap * w;
+                wSum += w;
+            }
+            rgb = applyStudioBeautyPolish(rgb, acc / wSum, strength, skinMask);
+        }
+    }
+    if (kHasSharpen && u.enhanceParams.x > 0.01f) {
+        half3 n = sampleYUV422At(texPacked, uv + float2(0.0f, -texel.y), u.extra.z, u.chroma2.w);
+        half3 so = sampleYUV422At(texPacked, uv + float2(0.0f,  texel.y), u.extra.z, u.chroma2.w);
+        half3 w = sampleYUV422At(texPacked, uv + float2(-texel.x, 0.0f), u.extra.z, u.chroma2.w);
+        half3 e = sampleYUV422At(texPacked, uv + float2( texel.x, 0.0f), u.extra.z, u.chroma2.w);
+        const half3 lumaW = half3(0.2126h, 0.7152h, 0.0722h);
+        half centerL = dot(baseRGB, lumaW);
+        half avgL = 0.25h * (dot(n, lumaW) + dot(so, lumaW) + dot(w, lumaW) + dot(e, lumaW));
+        half sharpAmt = half(u.enhanceParams.x);
+        if (kHasSkinSmooth && u.enhanceParams.y > 0.005f) {
+            sharpAmt *= (1.0h - skinMask * clamp(half(u.enhanceParams.y) * 0.75h, 0.0h, 0.75h));
+        }
+        rgb = applyLuminanceSharpen(rgb, centerL, avgL, sharpAmt);
+    }
     return applyEffectsAndShape(half4(rgb, 1.0h), uv, in.localUV, in.localPx, u, lutTex, matteTex, bgTex);
 }
 
 // MARK: - 1/4-Res 2-Pass Separable Gaussian Blur for Tier 1 Virtual Background
-
-static inline half3 sampleYUV422At(
-    texture2d<half, access::sample> texPacked,
-    float2 uv,
-    float srcWidth,
-    float yuvMode
-) {
-    constexpr sampler sLinear(filter::linear, address::clamp_to_edge);
-    half4 p = texPacked.sample(sLinear, uv);
-    half y = (yuvMode < 2.5f) ? ((p.g + p.a) * 0.5h) : ((p.r + p.b) * 0.5h);
-    half cb = (yuvMode < 2.5f) ? p.r : p.g;
-    half cr = (yuvMode < 2.5f) ? p.b : p.a;
-    return ycbcrToRGB(y, cb, cr, 0.0h);
-}
 
 fragment half4 prism_blur_h_bgra(
     FullQuadOut in [[stage_in]],

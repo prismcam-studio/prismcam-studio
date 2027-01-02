@@ -258,7 +258,7 @@ public struct CameraHardwareSettings: Codable, Equatable {
         whiteBalanceKelvin: Double = 5200,
         autoFocus: Bool = true,
         focusPosition: Double = 0.5,
-        lowLightBoost: Bool = true
+        lowLightBoost: Bool = false
     ) {
         self.autoExposure = autoExposure
         self.exposureBias = exposureBias

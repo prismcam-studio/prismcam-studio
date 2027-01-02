@@ -5393,4 +5393,296 @@ struct PrismCamStudioTests {
         #expect(parsed.dmgByteSize == 4_752_676)
         #expect(parsed.checksumsDownloadURL?.lastPathComponent == "SHA256SUMS.txt")
     }
+
+    // MARK: - 68. Tier 1 Metal Native Sharpness & Studio Skin Smooth (Zero CoreImage + Auto-Tune Parity)
+
+    @Test func testTier1MetalSharpnessSkinSmoothAndAutoTuneZeroCoreImage() throws {
+        let compositor = StudioCompositor()
+        guard compositor.fastMetal.isAvailable else { return }
+        #expect(!compositor.isCIContextInitialized)
+
+        let camSrc = VideoSourceConfig(name: "FaceTime HD Camera", kind: .webcam)
+
+        // 1. Sharpness, Studio Skin Smooth, and Auto-Tune combinations MUST stay eligible for Tier 1 Metal
+        var autoTuneLayer = SceneLayer(name: "Auto-Tuned Cam", sourceID: camSrc.id)
+        autoTuneLayer.color.sharpness = 0.28
+        autoTuneLayer.color.vignette = 0.2
+        autoTuneLayer.faceTracking.faceEffect = .studioBeauty
+        autoTuneLayer.faceTracking.beautyStrength = 0.18
+        autoTuneLayer.virtualBackground.mode = .blur
+        autoTuneLayer.virtualBackground.quality = .accurate
+        #expect(MetalFastCompositor.canRenderFast(layer: autoTuneLayer, sourceConfig: camSrc) == true)
+
+        // Non-Metal face effects, auto-framing, and filter presets still route to Tier 2 CoreImage
+        var glassesLayer = autoTuneLayer
+        glassesLayer.faceTracking.faceEffect = .studioGlasses
+        #expect(MetalFastCompositor.canRenderFast(layer: glassesLayer, sourceConfig: camSrc) == false)
+
+        var autoFrameLayer = autoTuneLayer
+        autoFrameLayer.faceTracking.autoFraming = true
+        #expect(MetalFastCompositor.canRenderFast(layer: autoFrameLayer, sourceConfig: camSrc) == false)
+
+        var presetLayer = autoTuneLayer
+        presetLayer.color.filterPreset = .warmCinema
+        #expect(MetalFastCompositor.canRenderFast(layer: presetLayer, sourceConfig: camSrc) == false)
+
+        // 2. Tier 1 Metal Luminance Sharpening increases edge contrast on BGRA without initializing CIContext
+        let edgePB = try makeBGRAPixelBuffer(width: 128, height: 128) { x, _ in
+            let v: UInt8 = x < 64 ? 90 : 160
+            return (b: v, g: v, r: v, a: 255)
+        }
+        var sharpLayer = SceneLayer(name: "Sharpened", sourceID: camSrc.id)
+        sharpLayer.color.sharpness = 1.2
+        let plainLayer = SceneLayer(name: "Plain", sourceID: camSrc.id)
+
+        let outPlain = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: plainLayer, pixelBuffer: edgePB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        let outSharp = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: sharpLayer, pixelBuffer: edgePB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        let plainRightEdge = sampleBGRAPixel(from: outPlain, x: 64, y: 64)
+        let sharpRightEdge = sampleBGRAPixel(from: outSharp, x: 64, y: 64)
+        let plainLeftEdge = sampleBGRAPixel(from: outPlain, x: 63, y: 64)
+        let sharpLeftEdge = sampleBGRAPixel(from: outSharp, x: 63, y: 64)
+        #expect(Int(sharpRightEdge.r) > Int(plainRightEdge.r) + 5)
+        #expect(Int(sharpLeftEdge.r) < Int(plainLeftEdge.r) - 5)
+
+        // 2b. Verify YUV 420v (native webcam format) also sharpens cleanly in Tier 1 Metal
+        var yuvOpt: CVPixelBuffer?
+        let yuvAttrs: [String: Any] = [
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 128, 128, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, yuvAttrs as CFDictionary, &yuvOpt) == kCVReturnSuccess)
+        let yuvEdgePB = try #require(yuvOpt)
+        CVPixelBufferLockBaseAddress(yuvEdgePB, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(yuvEdgePB, 0)?.assumingMemoryBound(to: UInt8.self) {
+            let yBpr = CVPixelBufferGetBytesPerRowOfPlane(yuvEdgePB, 0)
+            for y in 0..<128 {
+                for x in 0..<128 {
+                    yBase[y * yBpr + x] = x < 64 ? 95 : 165
+                }
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(yuvEdgePB, 1)?.assumingMemoryBound(to: UInt8.self) {
+            let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(yuvEdgePB, 1)
+            for y in 0..<64 {
+                memset(uvBase.advanced(by: y * uvBpr), 128, 128)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(yuvEdgePB, [])
+        let outYUVPlain = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: plainLayer, pixelBuffer: yuvEdgePB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        let outYUVSharp = try #require(compositor.fastMetal.renderSync(
+            layers: [MetalFastCompositor.FastLayerInput(layer: sharpLayer, pixelBuffer: yuvEdgePB)],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+        #expect(Int(sampleBGRAPixel(from: outYUVSharp, x: 64, y: 64).r) > Int(sampleBGRAPixel(from: outYUVPlain, x: 64, y: 64).r) + 5)
+        #expect(Int(sampleBGRAPixel(from: outYUVSharp, x: 63, y: 64).r) < Int(sampleBGRAPixel(from: outYUVPlain, x: 63, y: 64).r) - 5)
+
+        // 3. Tier 1 Metal Studio Skin Smooth smooths high-frequency skin texture inside the analytical face ellipse
+        //    while keeping the eye exclusion region & background outside the face untouched.
+        let noisySkinPB = try makeBGRAPixelBuffer(width: 128, height: 128) { x, y in
+            // Subtle checkerboard skin grain within bilateral sigma so cheek smooths strongly
+            let grain: Int = ((x + y) % 2 == 0) ? 14 : -14
+            let r = UInt8(clamping: 190 + grain)
+            let g = UInt8(clamping: 150 + grain)
+            let b = UInt8(clamping: 130 + grain)
+            return (b: b, g: g, r: r, a: 255)
+        }
+        let syntheticFace = FaceTrackingProcessor.FastBeautyFace(
+            centerX: 64,
+            centerY: 64,
+            halfWidth: 36,
+            halfHeight: 42,
+            angleRadians: 0,
+            leftEyeX: 50,
+            leftEyeY: 54,
+            rightEyeX: 78,
+            rightEyeY: 54,
+            eyeHalfWidth: 7,
+            eyeHalfHeight: 4
+        )
+        var beautyLayer = SceneLayer(name: "Beauty", sourceID: camSrc.id)
+        beautyLayer.faceTracking.faceEffect = .studioBeauty
+        beautyLayer.faceTracking.beautyStrength = 0.85
+
+        let outBeauty = try #require(compositor.fastMetal.renderSync(
+            layers: [
+                MetalFastCompositor.FastLayerInput(
+                    layer: beautyLayer,
+                    pixelBuffer: noisySkinPB,
+                    faceBeauty: FaceTrackingProcessor.FastBeautyInput(strength: 0.85, faces: [syntheticFace])
+                )
+            ],
+            backgroundColor: .black,
+            overlayCGImage: nil,
+            canvasSize: CGSize(width: 128, height: 128)
+        ))
+
+        // Cheek center (64, 72) is inside face ellipse & outside eyes -> checkerboard contrast significantly reduced
+        let cheekA = sampleBGRAPixel(from: outBeauty, x: 64, y: 72)
+        let cheekB = sampleBGRAPixel(from: outBeauty, x: 65, y: 72)
+        let cheekDiff = abs(Int(cheekA.r) - Int(cheekB.r))
+
+        // Left eye center (50, 54) is excluded from beauty mask -> checkerboard contrast preserved
+        let eyeA = sampleBGRAPixel(from: outBeauty, x: 50, y: 54)
+        let eyeB = sampleBGRAPixel(from: outBeauty, x: 51, y: 54)
+        let eyeDiff = abs(Int(eyeA.r) - Int(eyeB.r))
+
+        // Background corner (8, 8) is outside face ellipse -> checkerboard contrast preserved
+        let bgA = sampleBGRAPixel(from: outBeauty, x: 8, y: 8)
+        let bgB = sampleBGRAPixel(from: outBeauty, x: 9, y: 8)
+        let bgDiff = abs(Int(bgA.r) - Int(bgB.r))
+
+        #expect(cheekDiff < 16)
+        #expect(eyeDiff > cheekDiff + 6)
+        #expect(bgDiff > cheekDiff + 6)
+
+        // 4. prepareFastBeautyInput + all Tier 1 rendering above MUST leave CoreImage uninitialized!
+        let preparedBeauty = compositor.faceTracking.prepareFastBeautyInput(
+            for: noisySkinPB,
+            config: beautyLayer.faceTracking,
+            layerID: beautyLayer.id
+        )
+        #expect(preparedBeauty != nil)
+        #expect(!compositor.isCIContextInitialized)
+    }
+
+    // MARK: - 69. Tier 2 Async Render, Lock-Free R8 VirtualBG Smoothing & Raw-Source Vision Routing
+
+    @Test func testTier2AsyncRenderLockFreeVirtualBGAndRawVisionSource() async throws {
+        let compositor = StudioCompositor(device: Self.isMetalRenderingAvailable ? MTLCreateSystemDefaultDevice() : nil)
+        let size = CGSize(width: 128, height: 72)
+        let rect = CGRect(origin: .zero, size: size)
+
+        // 1. Async Tier 2 renderToPixelBufferAsync completes cleanly with upright orientation
+        if Self.isMetalRenderingAvailable {
+            let bottomBlue = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 128, height: 36))
+            let topRed = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 36, width: 128, height: 36))
+            let splitCI = topRed.composited(over: bottomBlue).cropped(to: rect)
+
+            let asyncPB: CVPixelBuffer? = await withCheckedContinuation { cont in
+                let status = compositor.renderToPixelBufferAsync(splitCI, size: size) { rendered in
+                    cont.resume(returning: rendered)
+                }
+                if status != .submitted {
+                    cont.resume(returning: nil)
+                }
+            }
+            let validPB = try #require(asyncPB)
+            #expect(CVPixelBufferGetWidth(validPB) == 128)
+            #expect(CVPixelBufferGetHeight(validPB) == 72)
+            let topPx = sampleBGRAPixel(from: validPB, x: 64, y: 8)
+            let botPx = sampleBGRAPixel(from: validPB, x: 64, y: 64)
+            #expect(topPx.r > 200 && topPx.b < 40)
+            #expect(botPx.b > 200 && botPx.r < 40)
+        }
+
+        // 2. VirtualBackgroundProcessor Tier 2 apply() uses lock-free OneComponent8 smoothing with zero CIContext use
+        let vbg = VirtualBackgroundProcessor(ciContextProvider: {
+            Issue.record("VirtualBackgroundProcessor must not invoke CIContext during OneComponent8 temporal smoothing")
+            return self.makeTestCIContext()
+        })
+        defer { vbg.resetState() }
+
+        let srcPB = try makeBGRAPixelBuffer(width: 128, height: 72) { _, _ in (120, 140, 160, 255) }
+        let srcCI = CIImage(cvPixelBuffer: srcPB)
+        let blurCfg = VirtualBackgroundConfig(
+            mode: .blur,
+            quality: .fast,
+            blurRadius: 10.0,
+            edgeFeather: 1.0,
+            temporalSmoothing: 0.85
+        )
+        let vbgOut = vbg.apply(to: srcCI, config: blurCfg)
+        #expect(vbgOut.extent == rect)
+
+        // 3. FaceTrackingProcessor accepts raw un-blurred detectionSource & detectionPixelBuffer cleanly
+        let face = FaceTrackingProcessor()
+        defer { face.resetState() }
+        let beautyCfg = FaceTrackingConfig(autoFraming: false, faceEffect: .studioBeauty, beautyStrength: 0.35)
+        let faceOut = face.apply(
+            to: vbgOut,
+            config: beautyCfg,
+            detectionSource: srcCI,
+            detectionPixelBuffer: srcPB
+        )
+        #expect(faceOut.extent == rect)
+    }
+
+    // MARK: - 70. Webcam Aspect-Ratio-Aware Format Ranking & Low-Light FPS Floor
+
+    @Test func testWebcamAspectAwareFormatRankingAndLowLightFloor() throws {
+        // 1. Built-in FaceTime HD Camera exposes 1552x1552 (2.41 MP square) alongside 1920x1080 (2.07 MP 16:9).
+        //    On a 4K 16:9 canvas cap, 1920x1080 MUST win because it yields more usable 16:9 pixels and avoids
+        //    AVCaptureSession format-reconfiguration churn.
+        let facetimeFormats: [WebcamSourceProvider.FormatRankingCandidate] = [
+            .init(width: 1280, height: 720, targetFPS: 30, isStandardFormat: true),
+            .init(width: 1552, height: 1552, targetFPS: 30, isStandardFormat: true),
+            .init(width: 1920, height: 1080, targetFPS: 30, isStandardFormat: true)
+        ]
+        let bestFaceTime4K = try #require(WebcamSourceProvider.selectBestFormatIndex(
+            from: facetimeFormats,
+            maxWidth: 3840,
+            maxHeight: 2160,
+            maxFPS: 60
+        ))
+        #expect(facetimeFormats[bestFaceTime4K].width == 1920)
+        #expect(facetimeFormats[bestFaceTime4K].height == 1080)
+
+        // 2. External 4K camera still selects 3840x2160 on 4K canvas, and 1080p@60 over 1080p@30 on 1080p60 canvas
+        let externalCamFormats: [WebcamSourceProvider.FormatRankingCandidate] = [
+            .init(width: 1920, height: 1080, targetFPS: 30, isStandardFormat: true),
+            .init(width: 1920, height: 1080, targetFPS: 60, isStandardFormat: true),
+            .init(width: 3840, height: 2160, targetFPS: 30, isStandardFormat: true)
+        ]
+        let bestExt4K = try #require(WebcamSourceProvider.selectBestFormatIndex(
+            from: externalCamFormats,
+            maxWidth: 3840,
+            maxHeight: 2160,
+            maxFPS: 60
+        ))
+        #expect(externalCamFormats[bestExt4K].width == 3840)
+
+        let bestExt1080 = try #require(WebcamSourceProvider.selectBestFormatIndex(
+            from: externalCamFormats,
+            maxWidth: 1920,
+            maxHeight: 1080,
+            maxFPS: 60
+        ))
+        #expect(externalCamFormats[bestExt1080].width == 1920)
+        #expect(externalCamFormats[bestExt1080].targetFPS == 60)
+
+        // 3. Same usable 16:9 area (1280x960 4:3 vs 1280x720 16:9) prefers native 16:9 aspect ratio
+        let aspectTieFormats: [WebcamSourceProvider.FormatRankingCandidate] = [
+            .init(width: 1280, height: 960, targetFPS: 30, isStandardFormat: true),
+            .init(width: 1280, height: 720, targetFPS: 30, isStandardFormat: true)
+        ]
+        let bestAspect = try #require(WebcamSourceProvider.selectBestFormatIndex(
+            from: aspectTieFormats,
+            maxWidth: 1920,
+            maxHeight: 1080,
+            maxFPS: 30
+        ))
+        #expect(aspectTieFormats[bestAspect].height == 720)
+
+        // 4. Low-light boost defaults off (locked frame rate) and keeps 30fps webcams >= 24fps when enabled
+        #expect(CameraHardwareSettings().lowLightBoost == false)
+        #expect(WebcamSourceProvider.lowLightFloorFPS(forTargetFPS: 60.0) == 30.0)
+        #expect(WebcamSourceProvider.lowLightFloorFPS(forTargetFPS: 30.0) == 24.0)
+    }
 }

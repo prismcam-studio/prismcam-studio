@@ -468,7 +468,7 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
                 let targetFPS = min(self.preferredMaxFPS, max(bestRange.minFrameRate, bestRange.maxFrameRate))
                 let minDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(round(targetFPS)))))
                 if settings.lowLightBoost {
-                    let floorFPS = targetFPS >= 55.0 ? 30.0 : 15.0
+                    let floorFPS = Self.lowLightFloorFPS(forTargetFPS: targetFPS)
                     let lowLightFPS = max(bestRange.minFrameRate, min(floorFPS, targetFPS))
                     let maxDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(round(lowLightFPS)))))
                     device.activeVideoMinFrameDuration = clampDuration(minDuration, to: bestRange)
@@ -735,15 +735,107 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
         output.videoSettings = nil
     }
 
+    /// Pure value representation of an `AVCaptureDevice.Format` candidate for deterministic ranking & testing.
+    public struct FormatRankingCandidate: Equatable, Sendable {
+        public let width: Int32
+        public let height: Int32
+        public let targetFPS: Double
+        public let isStandardFormat: Bool
+
+        public init(width: Int32, height: Int32, targetFPS: Double, isStandardFormat: Bool = true) {
+            self.width = width
+            self.height = height
+            self.targetFPS = targetFPS
+            self.isStandardFormat = isStandardFormat
+        }
+    }
+
+    /// Minimum frame-rate floor permitted when `lowLightBoost` extends auto-exposure duration.
+    /// Keeps 60 fps webcams >= 30 fps and 30 fps webcams >= 24 fps so indoor lighting never halves
+    /// a 30 fps camera down to a choppy 15 fps.
+    public static func lowLightFloorFPS(forTargetFPS targetFPS: Double) -> Double {
+        if targetFPS >= 55.0 { return 30.0 }
+        if targetFPS >= 29.0 { return 24.0 }
+        return 15.0
+    }
+
+    /// Ranks video format candidates by effective usable pixel area matching the canvas aspect ratio
+    /// (`maxWidth × maxHeight`), preventing square Center Stage sensor formats (e.g. `1552×1552`)
+    /// from outranking native 16:9 formats (`1920×1080`) on widescreen canvases.
+    public static func selectBestFormatIndex(
+        from candidates: [FormatRankingCandidate],
+        maxWidth: Int32,
+        maxHeight: Int32,
+        maxFPS: Double
+    ) -> Int? {
+        let targetAspect = Double(max(1, maxWidth)) / Double(max(1, maxHeight))
+
+        struct Scored {
+            let index: Int
+            let cappedFPS: Double
+            let meets30FPS: Bool
+            let usablePixels: Int64
+            let aspectDelta: Double
+            let isStandardFormat: Bool
+        }
+
+        var capped: [Scored] = []
+        var fallback: [Scored] = []
+
+        for (idx, c) in candidates.enumerated() {
+            guard c.width > 0, c.height > 0, c.width <= 3840, c.height <= 2160 else { continue }
+            let cappedFPS = min(c.targetFPS, maxFPS)
+            let fmtW = Double(c.width)
+            let fmtH = Double(c.height)
+            let fmtAspect = fmtW / max(1.0, fmtH)
+            let usableW = (fmtAspect > targetAspect) ? (fmtH * targetAspect) : fmtW
+            let usableH = (fmtAspect > targetAspect) ? fmtH : (fmtW / targetAspect)
+            let usablePixels = Int64((usableW * usableH).rounded())
+
+            let scored = Scored(
+                index: idx,
+                cappedFPS: cappedFPS,
+                meets30FPS: cappedFPS >= 29.0,
+                usablePixels: usablePixels,
+                aspectDelta: abs(fmtAspect - targetAspect),
+                isStandardFormat: c.isStandardFormat
+            )
+            if c.width <= maxWidth && c.height <= maxHeight {
+                capped.append(scored)
+            } else {
+                fallback.append(scored)
+            }
+        }
+
+        let usingFallback = capped.isEmpty
+        let pool = usingFallback ? fallback : capped
+        return pool.max { lhs, rhs in
+            if lhs.meets30FPS != rhs.meets30FPS {
+                return !lhs.meets30FPS && rhs.meets30FPS
+            }
+            if lhs.usablePixels != rhs.usablePixels {
+                return usingFallback ? (lhs.usablePixels > rhs.usablePixels) : (lhs.usablePixels < rhs.usablePixels)
+            }
+            if abs(lhs.aspectDelta - rhs.aspectDelta) > 0.02 {
+                return lhs.aspectDelta > rhs.aspectDelta
+            }
+            if abs(lhs.cappedFPS - rhs.cappedFPS) > 0.5 {
+                return lhs.cappedFPS < rhs.cappedFPS
+            }
+            if lhs.isStandardFormat != rhs.isStandardFormat {
+                return !lhs.isStandardFormat && rhs.isStandardFormat
+            }
+            return false
+        }?.index
+    }
+
     private struct FormatCandidate {
         let format: AVCaptureDevice.Format
         let width: Int32
         let height: Int32
         let targetFPS: Double
         let bestRange: AVFrameRateRange
-        let meets30FPS: Bool
         let isStandardFormat: Bool
-        let withinCap: Bool
     }
 
     private func selectBestFormatCandidate(
@@ -760,8 +852,8 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
             kCVPixelFormatType_32BGRA
         ]
 
-        var cappedCandidates: [FormatCandidate] = []
-        var fallbackCandidates: [FormatCandidate] = []
+        var rawCandidates: [FormatCandidate] = []
+        var rankingDescriptors: [FormatRankingCandidate] = []
 
         for format in device.formats {
             let desc = format.formatDescription
@@ -778,42 +870,36 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
 
             let cappedFPS = min(bestRange.maxFrameRate, maxFPS)
             let subType = CMFormatDescriptionGetMediaSubType(desc)
-            let withinCap = (dims.width <= maxWidth && dims.height <= maxHeight)
-            let candidate = FormatCandidate(
-                format: format,
-                width: dims.width,
-                height: dims.height,
-                targetFPS: cappedFPS,
-                bestRange: bestRange,
-                meets30FPS: cappedFPS >= 29.0,
-                isStandardFormat: preferredSubTypes.contains(subType),
-                withinCap: withinCap
+            let isStandard = preferredSubTypes.contains(subType)
+            rawCandidates.append(
+                FormatCandidate(
+                    format: format,
+                    width: dims.width,
+                    height: dims.height,
+                    targetFPS: cappedFPS,
+                    bestRange: bestRange,
+                    isStandardFormat: isStandard
+                )
             )
-            if withinCap {
-                cappedCandidates.append(candidate)
-            } else {
-                fallbackCandidates.append(candidate)
-            }
+            rankingDescriptors.append(
+                FormatRankingCandidate(
+                    width: dims.width,
+                    height: dims.height,
+                    targetFPS: cappedFPS,
+                    isStandardFormat: isStandard
+                )
+            )
         }
 
-        let pool = cappedCandidates.isEmpty ? fallbackCandidates : cappedCandidates
-        return pool.max { lhs, rhs in
-            if lhs.meets30FPS != rhs.meets30FPS {
-                return !lhs.meets30FPS && rhs.meets30FPS
-            }
-            let lhsPixels = Int64(lhs.width) * Int64(lhs.height)
-            let rhsPixels = Int64(rhs.width) * Int64(rhs.height)
-            if lhsPixels != rhsPixels {
-                return cappedCandidates.isEmpty ? (lhsPixels > rhsPixels) : (lhsPixels < rhsPixels)
-            }
-            if abs(lhs.targetFPS - rhs.targetFPS) > 0.5 {
-                return lhs.targetFPS < rhs.targetFPS
-            }
-            if lhs.isStandardFormat != rhs.isStandardFormat {
-                return !lhs.isStandardFormat && rhs.isStandardFormat
-            }
-            return false
+        guard let bestIdx = Self.selectBestFormatIndex(
+            from: rankingDescriptors,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            maxFPS: maxFPS
+        ) else {
+            return nil
         }
+        return rawCandidates[bestIdx]
     }
 
     /// Selects the highest-resolution format up to `maxWidth × maxHeight @ maxFPS`, favoring >= 30fps
