@@ -16,11 +16,11 @@ import PrismCamCore
 
 public enum PrismCamVirtualCameraConstants {
     public static let extensionBundleIdentifier = "dev.aimickyj.prismcam.cameraextension"
-    public static let localizedDeviceName = "PrismCam Studio Virtual Camera"
-    public static let manufacturer = "PrismCam Studio"
+    public static let localizedDeviceName = "FocalBay Virtual Camera"
+    public static let manufacturer = "FocalBay"
     public static let modelID = "PrismCam-AppleSilicon-v1"
-    public static let streamLocalizedName = "PrismCam Studio Video"
-    public static let sinkStreamLocalizedName = "PrismCam Studio Sink"
+    public static let streamLocalizedName = "FocalBay Video"
+    public static let sinkStreamLocalizedName = "FocalBay Sink"
     public static let deviceUUID = UUID(uuidString: "A4B7C2D0-8F3E-4E91-9A25-505249534D01")!
     public static let streamUUID = UUID(uuidString: "A4B7C2D0-8F3E-4E91-9A25-505249534D02")!
     public static let sinkStreamUUID = UUID(uuidString: "A4B7C2D0-8F3E-4E91-9A25-505249534D03")!
@@ -1567,7 +1567,7 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         ctx.setAllowsFontSmoothing(true)
 
         drawCenteredText(
-            "PrismCam Studio Virtual Camera — Ready",
+            "FocalBay Virtual Camera — Ready",
             in: ctx,
             centerX: w * 0.5,
             baselineY: cardRect.midY - 6.0 * scale,
@@ -1577,7 +1577,7 @@ public final class PrismCamProviderSource: NSObject, CMIOExtensionProviderSource
         )
 
         drawCenteredText(
-            "Launch PrismCam Studio to stream live video  •  \(width)×\(height) @ \(fps) fps",
+            "Launch FocalBay to stream live video  •  \(width)×\(height) @ \(fps) fps",
             in: ctx,
             centerX: w * 0.5,
             baselineY: cardRect.midY - 64.0 * scale,

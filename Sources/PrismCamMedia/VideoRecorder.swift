@@ -744,23 +744,74 @@ public final class VideoRecorder: @unchecked Sendable {
         return readBytes == 1 && value == 1
     }
 
+    /// Allocates a unique, non-colliding sibling filename for a verified copy export
+    /// (`<base>_verified.<ext>`, `<base>_verified_2.<ext>`, ...) so repeat exports never overwrite earlier copies (`NEW-04`).
+    public static func nextAvailableVerifiedCopyURL(for sourceURL: URL) -> URL {
+        let folder = sourceURL.deletingLastPathComponent()
+        let base = sourceURL.deletingPathExtension().lastPathComponent
+        let ext = sourceURL.pathExtension.isEmpty ? "mp4" : sourceURL.pathExtension
+        var candidate = folder.appendingPathComponent("\(base)_verified.\(ext)")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folder.appendingPathComponent("\(base)_verified_\(suffix).\(ext)")
+            suffix += 1
+        }
+        return candidate
+    }
+
     /// Saves a cleanly remuxed copy of a playable interrupted/fragmented take via `AVAssetExportSession`
-    /// passthrough while leaving the original file untouched (`NEW-04`).
+    /// passthrough while leaving the original file AND any existing destination untouched (`NEW-04`):
+    /// - Refuses to overwrite an already-existing `destinationURL`.
+    /// - Validates `sourceURL` is readable/playable before writing anything.
+    /// - Exports into a hidden temporary sibling file, verifies playability/tracks/duration, stamps the
+    ///   finalized marker, and moves into `destinationURL` atomically without replacing.
     public static func exportVerifiedCopy(from sourceURL: URL, to destinationURL: URL) async -> Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: destinationURL.path) else {
+            return false
+        }
+        let inputSummary = await validateRecordedFile(at: sourceURL)
+        guard inputSummary.isPlayable else {
+            return false
+        }
+
         let asset = AVURLAsset(url: sourceURL)
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             return false
         }
-        try? FileManager.default.removeItem(at: destinationURL)
-        session.outputURL = destinationURL
+
         let ext = destinationURL.pathExtension.lowercased()
-        session.outputFileType = (ext == "mov") ? .mov : .mp4
+        let fileExt = (ext == "mov") ? "mov" : "mp4"
+        let tempURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".FocalBay-verified-\(UUID().uuidString)")
+            .appendingPathExtension(fileExt)
+        defer { try? fm.removeItem(at: tempURL) }
+
+        session.outputURL = tempURL
+        session.outputFileType = (fileExt == "mov") ? .mov : .mp4
         await session.export()
-        if session.status == .completed {
-            markCleanlyFinalized(url: destinationURL)
-            return true
+        guard session.status == .completed else {
+            return false
         }
-        return false
+
+        let outputSummary = await validateRecordedFile(at: tempURL)
+        let durationDelta = abs(outputSummary.durationSeconds - inputSummary.durationSeconds)
+        let allowedDrift = max(0.25, inputSummary.durationSeconds * 0.02)
+        guard outputSummary.isPlayable,
+              outputSummary.durationSeconds > 0,
+              (!inputSummary.hasAudio || outputSummary.hasAudio),
+              durationDelta <= allowedDrift else {
+            return false
+        }
+
+        markCleanlyFinalized(url: tempURL)
+        do {
+            try fm.moveItem(at: tempURL, to: destinationURL)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Scans `directory` for recent fragmented PrismCam recordings and accurately distinguishes cleanly
@@ -776,7 +827,8 @@ public final class VideoRecorder: @unchecked Sendable {
 
         let media = items.filter { url in
             let ext = url.pathExtension.lowercased()
-            return (ext == "mp4" || ext == "mov") && url.lastPathComponent.hasPrefix("PrismCam_")
+            let name = url.lastPathComponent
+            return (ext == "mp4" || ext == "mov") && (name.hasPrefix("FocalBay_") || name.hasPrefix("PrismCam_"))
         }.sorted { lhs, rhs in
             let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -858,10 +910,10 @@ public final class VideoRecorder: @unchecked Sendable {
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let baseStamp = formatter.string(from: Date())
 
-        var candidate = directory.appendingPathComponent("PrismCam_\(baseStamp).\(fileExtension)")
+        var candidate = directory.appendingPathComponent("FocalBay_\(baseStamp).\(fileExtension)")
         var suffix = 1
         while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = directory.appendingPathComponent("PrismCam_\(baseStamp)_\(suffix).\(fileExtension)")
+            candidate = directory.appendingPathComponent("FocalBay_\(baseStamp)_\(suffix).\(fileExtension)")
             suffix += 1
         }
         return candidate
@@ -931,11 +983,11 @@ public final class VideoRecorder: @unchecked Sendable {
 /// Saves full-resolution still snapshots (`PNG` or `JPEG`) with timestamped filenames.
 public enum SnapshotManager {
 
-    /// Default snapshot directory (`~/Pictures/PrismCam`).
+    /// Default snapshot directory (`~/Pictures/FocalBay`).
     public static var defaultDirectory: URL {
         URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Pictures", isDirectory: true)
-            .appendingPathComponent("PrismCam", isDirectory: true)
+            .appendingPathComponent("FocalBay", isDirectory: true)
     }
 
     /// Saves `cgImage` to `directory` (defaults to `~/Pictures/PrismCam`) in the requested format (`"png"` or `"jpg"`/`"jpeg"`).
@@ -974,10 +1026,10 @@ public enum SnapshotManager {
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss-SSS"
         let timestamp = formatter.string(from: Date())
 
-        var outputURL = targetDir.appendingPathComponent("PrismCam_Snapshot_\(timestamp).\(ext)")
+        var outputURL = targetDir.appendingPathComponent("FocalBay_Snapshot_\(timestamp).\(ext)")
         var counter = 1
         while FileManager.default.fileExists(atPath: outputURL.path) {
-            outputURL = targetDir.appendingPathComponent("PrismCam_Snapshot_\(timestamp)_\(counter).\(ext)")
+            outputURL = targetDir.appendingPathComponent("FocalBay_Snapshot_\(timestamp)_\(counter).\(ext)")
             counter += 1
         }
 

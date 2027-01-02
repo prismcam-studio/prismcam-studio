@@ -3,7 +3,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-// Generates a crisp native macOS 1024x1024 app icon for PrismCam Studio.
+// Generates a crisp native macOS 1024x1024 app icon for FocalBay.
 let outPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "AppIcon.png"
 let size = 1024
 let colorSpace = CGColorSpaceCreateDeviceRGB()

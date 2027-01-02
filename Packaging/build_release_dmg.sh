@@ -36,9 +36,9 @@ EXT_DIR="$ROOT_DIR/Extension"
 RELEASE_DIR="$ROOT_DIR/dist/release-$VERSION"
 STAGE_DIR="$RELEASE_DIR/dmg-stage"
 ARCHIVE_PATH="$RELEASE_DIR/PrismCamStudio.xcarchive"
-APP_NAME="PrismCam Studio.app"
+APP_NAME="FocalBay.app"
 APP_PATH="$STAGE_DIR/$APP_NAME"
-DMG_NAME="PrismCamStudio-${VERSION}-arm64.dmg"
+DMG_NAME="FocalBay-${VERSION}-arm64.dmg"
 DMG_PATH="$RELEASE_DIR/$DMG_NAME"
 CHECKSUM_PATH="$RELEASE_DIR/SHA256SUMS.txt"
 
@@ -70,7 +70,7 @@ echo "==> Staging app bundle"
 cp -R "$ARCHIVE_PATH/Products/Applications/$APP_NAME" "$APP_PATH"
 
 echo "==> Running mandatory Apple Silicon GPU & 4K memory soak gate"
-"$ROOT_DIR/Packaging/benchmark_suite.sh" "$APP_PATH/Contents/MacOS/PrismCam Studio"
+"$ROOT_DIR/Packaging/benchmark_suite.sh" "$APP_PATH/Contents/MacOS/FocalBay"
 
 echo "==> Inside-out Hardened Runtime verification & re-sign"
 SYSEXT_PATH="$APP_PATH/Contents/Library/SystemExtensions/dev.aimickyj.prismcam.cameraextension.systemextension"
@@ -92,7 +92,7 @@ ln -s /Applications "$STAGE_DIR/Applications"
 
 if command -v create-dmg >/dev/null 2>&1; then
   create-dmg \
-    --volname "PrismCam Studio $VERSION" \
+    --volname "FocalBay $VERSION" \
     --volicon "$ROOT_DIR/Packaging/AppIcon.icns" \
     --window-pos 200 120 \
     --window-size 660 400 \
@@ -104,7 +104,7 @@ if command -v create-dmg >/dev/null 2>&1; then
     "$STAGE_DIR"
 else
   hdiutil create \
-    -volname "PrismCam Studio $VERSION" \
+    -volname "FocalBay $VERSION" \
     -srcfolder "$STAGE_DIR" \
     -ov -format UDZO \
     "$DMG_PATH"

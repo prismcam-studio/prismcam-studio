@@ -1983,7 +1983,7 @@ struct PrismCamStudioTests {
         httpProc.waitUntilExit()
         #expect(httpProc.terminationStatus == 0)
         let html = String(data: htmlBytes, encoding: .utf8) ?? ""
-        #expect(html.contains("PrismCam Mobile"))
+        #expect(html.contains("FocalBay Mobile"))
         #expect(!html.localizedCaseInsensitiveContains("Access-Control-Allow-Origin"))
 
         // 2. Live HTTPS GET /status + POST /frame with real JPEG image and pairing token
@@ -4979,16 +4979,18 @@ struct PrismCamStudioTests {
         #expect(ready.state == .active)
         #expect(ready.needsToggleRecovery == false)
 
-        // 2. Registered in macOS but sink still attaching -> stays activating, no premature toggle prompt
+        // 2. Registered in macOS but sink still unbound (stale DAL in running process) ->
+        // honest bridgeReady state recommending 1-click relaunch without nagging System Settings
         let attaching = VirtualCameraController.resolvePostActivationOutcome(
             sinkConnected: false,
             systemRegistered: true
         )
-        #expect(attaching.state == .activating)
+        #expect(attaching.state == .bridgeReady)
         #expect(attaching.needsToggleRecovery == false)
+        #expect(attaching.message.lowercased().contains("relaunch"))
 
-        // 3. macOS marked replacement .completed yet device stayed unregistered after grace window ->
-        // honest needsApproval state with exact Camera Extensions OFF -> ON toggle guidance
+        // 3. macOS marked activation .completed yet device stayed unregistered after grace window ->
+        // honest needsApproval state guiding user to Camera Extensions settings
         let stalled = VirtualCameraController.resolvePostActivationOutcome(
             sinkConnected: false,
             systemRegistered: false
@@ -4996,7 +4998,6 @@ struct PrismCamStudioTests {
         #expect(stalled.state == .needsApproval)
         #expect(stalled.needsToggleRecovery == true)
         #expect(stalled.message.contains("Camera Extensions"))
-        #expect(stalled.message.contains("OFF then back ON"))
 
         // 4. Silent pre-upgrade disconnect does not trigger mid-session onDisconnected callback
         let sink = CMIOSinkClient()
@@ -5684,5 +5685,300 @@ struct PrismCamStudioTests {
         #expect(CameraHardwareSettings().lowLightBoost == false)
         #expect(WebcamSourceProvider.lowLightFloorFPS(forTargetFPS: 60.0) == 30.0)
         #expect(WebcamSourceProvider.lowLightFloorFPS(forTargetFPS: 30.0) == 24.0)
+    }
+
+    // MARK: - 71. Adversarial Dirty-Project Presentation Safety (NEW-02 / NEW-03)
+
+    @Test func testSharePreservesCustomPreviewAndNeverExposesHiddenMedia() throws {
+        var project = StudioProject.makeStarterProject(defaultCameraID: "fixture")
+        let hiddenClip = VideoSourceConfig(name: "Hidden Calibration Clip", kind: .mediaFile)
+        project.sources.append(hiddenClip)
+        let wantedCameraID = project.presets[0].layers[0].sourceID
+
+        // Customize starter preset 2 (clears managedPresenterID) with a hidden clip between desktop & camera,
+        // and queue it in Studio Mode Preview.
+        project.presets[1].name = "Saved Slide Layout"
+        project.presets[1].layers.insert(SceneLayer(name: "Interstitial", sourceID: hiddenClip.id, isVisible: false), at: 1)
+        #expect(project.presets[1].managedPresenterID == nil)
+        project.studioModeEnabled = true
+        project.previewPresetID = project.presets[1].id
+        let originalPreviewSnapshot = project.presets[1]
+
+        var cameraID: UUID?
+        var presentationID: UUID?
+        let result = StudioPresentationSafety.applyShareWithPresenterBubble(
+            to: &project,
+            prePresentationCameraPresetID: &cameraID,
+            reusablePresentationPresetID: &presentationID,
+            displayID: 91
+        )
+        project.activePresetID = result.presentationPresetID
+
+        // 1. Active Program scene contains ONLY the shared display + visible camera — NEVER the hidden clip!
+        let active = try #require(project.presets.first(where: { $0.id == project.activePresetID }))
+        let visibleIDs = active.layers.filter { $0.isVisible && $0.transform.opacity > 0.001 }.map(\.sourceID)
+        #expect(!visibleIDs.contains(hiddenClip.id))
+        #expect(visibleIDs.contains(wantedCameraID))
+
+        // 2. Hidden clip MUST NOT enter activeAudioSourceIDs!
+        let plan = StudioDemandController().evaluate(input: StudioDemandInput(project: project, isRecording: true), now: 30)
+        #expect(!plan.activeAudioSourceIDs.contains(hiddenClip.id))
+
+        // 3. Custom Preview scene, its layer list, its referenced sources, and distinct Preview/Program IDs survive untouched.
+        let retainedPreview = try #require(project.presets.first(where: { $0.id == originalPreviewSnapshot.id }))
+        #expect(retainedPreview == originalPreviewSnapshot)
+        #expect(project.previewPresetID == originalPreviewSnapshot.id)
+        #expect(project.activePresetID != project.previewPresetID)
+        let allSourceIDs = Set(project.sources.map(\.id))
+        #expect(originalPreviewSnapshot.layers.allSatisfy { allSourceIDs.contains($0.sourceID) })
+
+        // 4. Duplicating a managed presentation scene gives a new ID so the duplicate is NEVER repurposed.
+        var dup = active
+        dup.id = UUID()
+        #expect(dup.managedPresenterID != dup.id)
+
+        // 5. Twenty repeated shares on a clean starter project keep source & preset counts bounded (4 sources, 4 presets).
+        var cleanProject = StudioProject.makeStarterProject(defaultCameraID: "fixture")
+        var cleanCam: UUID?
+        var cleanPres: UUID?
+        for i in 1...20 {
+            let r = StudioPresentationSafety.applyShareWithPresenterBubble(
+                to: &cleanProject,
+                prePresentationCameraPresetID: &cleanCam,
+                reusablePresentationPresetID: &cleanPres,
+                displayID: UInt32(100 + i)
+            )
+            cleanProject.activePresetID = r.presentationPresetID
+        }
+        #expect(cleanProject.presets.count == 4)
+        #expect(cleanProject.sources.count == 4)
+    }
+
+    // MARK: - 72. Non-Destructive Verified Copy Export & Unique Naming (NEW-04)
+
+    @Test func testVerifiedCopyNeverOverwritesOrDeletesPriorExports() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FocalBay-NEW04-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let missingSrc = dir.appendingPathComponent("PrismCam_Missing.mp4")
+        let priorExport = dir.appendingPathComponent("PrismCam_Missing_verified.mp4")
+        let sentinelBytes = Data("original-prior-recovery-copy-must-stay-byte-identical".utf8)
+        try sentinelBytes.write(to: priorExport, options: .withoutOverwriting)
+
+        // 1. Missing source MUST fail AND leave prior destination byte-identical!
+        let missingResult = await VideoRecorder.exportVerifiedCopy(from: missingSrc, to: priorExport)
+        #expect(missingResult == false)
+        #expect((try? Data(contentsOf: priorExport)) == sentinelBytes)
+
+        // 2. Existing destination MUST refuse overwrite even with a different target check,
+        //    and nextAvailableVerifiedCopyURL MUST allocate _verified_2, _verified_3, etc.
+        let nextURL = VideoRecorder.nextAvailableVerifiedCopyURL(for: missingSrc)
+        #expect(nextURL.lastPathComponent == "PrismCam_Missing_verified_2.mp4")
+        try Data("second".utf8).write(to: nextURL, options: .withoutOverwriting)
+        let thirdURL = VideoRecorder.nextAvailableVerifiedCopyURL(for: missingSrc)
+        #expect(thirdURL.lastPathComponent == "PrismCam_Missing_verified_3.mp4")
+    }
+
+    // MARK: - 73. Offstage Cue-Paused Preloading Without Playhead Drift (OPT-01)
+
+    @Test func testDemandControllerSeparatesOffstageCuePausedFromProgramPlay() throws {
+        var project = StudioProject.makeStarterProject(defaultCameraID: "fixture")
+        let clipSrc = VideoSourceConfig(name: "Intro Clip", kind: .mediaFile, filePath: "/tmp/nonexistent.mp4")
+        let pinnedClipSrc = VideoSourceConfig(
+            name: "Rolling Loop",
+            kind: .mediaFile,
+            filePath: "/tmp/nonexistent2.mp4",
+            continuePlayingOffstage: true
+        )
+        project.sources.append(contentsOf: [clipSrc, pinnedClipSrc])
+        let clipPreset = ScenePreset(
+            name: "Clip Scene",
+            layers: [
+                SceneLayer(name: "Clip", sourceID: clipSrc.id, isVisible: true),
+                SceneLayer(name: "Rolling", sourceID: pinnedClipSrc.id, isVisible: true)
+            ]
+        )
+        project.presets.append(clipPreset)
+        project.activePresetID = project.presets[0].id
+
+        let controller = StudioDemandController(gracePeriodSeconds: 10.0)
+
+        // 1. Hovering Clip Scene demands it for preload, but marks standard clip cue-paused (not Program-active),
+        //    while opt-in `continuePlayingOffstage` clip is NOT cue-paused.
+        let hoverPlan = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true, hoveredOrNextPresetID: clipPreset.id),
+            now: 10.0
+        )
+        #expect(hoverPlan.runningSourceIDs.contains(clipSrc.id))
+        #expect(hoverPlan.cuePausedSourceIDs.contains(clipSrc.id))
+        #expect(!hoverPlan.programActiveSourceIDs.contains(clipSrc.id))
+        #expect(!hoverPlan.cuePausedSourceIDs.contains(pinnedClipSrc.id))
+
+        // 2. Cutting Clip Scene live to Program releases cue-pause immediately so picture + audio start on frame 0.
+        project.activePresetID = clipPreset.id
+        let livePlan = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true),
+            now: 12.0
+        )
+        #expect(livePlan.programActiveSourceIDs.contains(clipSrc.id))
+        #expect(!livePlan.cuePausedSourceIDs.contains(clipSrc.id))
+
+        // 3. Cutting back away enters 10 s warm grace -> immediately re-cues paused so warm grace never burns timeline!
+        project.activePresetID = project.presets[0].id
+        let gracePlan = controller.evaluate(
+            input: StudioDemandInput(project: project, isMainWindowVisible: true),
+            now: 14.0
+        )
+        #expect(gracePlan.warmGraceSourceIDs.contains(clipSrc.id))
+        #expect(gracePlan.cuePausedSourceIDs.contains(clipSrc.id))
+    }
+
+    // MARK: - 74. Privacy Hold Camera Readiness & Hidden-Camera Simple Mode Binding (NEW-03 / FIX-08)
+
+    @Test func testPrivacyHoldCameraReadinessAndVisibleCameraSimpleBinding() throws {
+        var project = StudioProject.makeStarterProject(defaultCameraID: "cam-A")
+        let camB = VideoSourceConfig(name: "Visible USB Cam", kind: .webcam, deviceUniqueID: "cam-B")
+        project.sources.append(camB)
+        let camA = project.sources[0]
+
+        // 1. Evaluate Return to Camera with targetCameraHasFreshFrame == false -> fails closed on Hold & muted!
+        let notReady = StudioPresentationSafety.evaluateReturnToCamera(
+            in: project,
+            preferredCameraPresetID: project.presets[0].id,
+            isPrivacyHoldActive: true,
+            currentMasterMuted: true,
+            preHoldMasterMuted: false,
+            targetCameraHasFreshFrame: false
+        )
+        #expect(!notReady.succeeded)
+        #expect(notReady.shouldKeepOrEnableHold)
+        #expect(!notReady.shouldLiftHold)
+        #expect(notReady.resultingMasterMuted == true)
+
+        // 2. Waking destination camera during Hold wakes ONLY that camera with zero activeAudioSourceIDs.
+        let wakePlan = StudioDemandController().evaluate(
+            input: StudioDemandInput(
+                project: project,
+                isPrivacyHoldActive: true,
+                wakingCameraSourceIDs: [camA.id]
+            ),
+            now: 5.0
+        )
+        #expect(wakePlan.runningSourceIDs == [camA.id])
+        #expect(wakePlan.activeAudioSourceIDs.isEmpty)
+
+        // 3. Hidden camera A placed BEFORE visible camera B -> Simple Mode MUST resolve visible camera B!
+        project.interfaceMode = .simple
+        let hiddenLayerA = SceneLayer(name: "Hidden Cam A", sourceID: camA.id, isVisible: false)
+        let visibleLayerB = SceneLayer(name: "Visible Cam B", sourceID: camB.id, isVisible: true)
+        project.presets[0].layers = [hiddenLayerA, visibleLayerB]
+        let resolved = try #require(StudioPresentationSafety.resolveAITargetLayer(
+            in: project,
+            editingPresetID: project.presets[0].id,
+            selectedLayerID: hiddenLayerA.id
+        ))
+        #expect(resolved.layer.id == visibleLayerB.id)
+    }
+
+    // MARK: - 75. Permanent Auto-Tune Tier-1 Metal Invariant (Prevents Silent CoreImage Fallback Regression)
+
+    @Test func testAllAutoTuneGoalsRemainStrictlyTier1MetalEligible() throws {
+        let camSrc = VideoSourceConfig(name: "FaceTime HD Camera", kind: .webcam)
+        let testFrames: [CVPixelBuffer] = [
+            try makeBGRAPixelBuffer(width: 128, height: 72) { _, _ in (35, 35, 35, 255) },   // dark underexposed
+            try makeBGRAPixelBuffer(width: 128, height: 72) { _, _ in (235, 235, 235, 255) }, // bright overexposed
+            try makeBGRAPixelBuffer(width: 128, height: 72) { _, _ in (110, 155, 110, 255) }, // green fluorescent cast
+            try makeBGRAPixelBuffer(width: 128, height: 72) { _, _ in (128, 128, 128, 255) }  // neutral
+        ]
+
+        for goal in AIStudioGoal.allCases {
+            for pb in testFrames {
+                let analyzed = OnDeviceFaceAwareAutoTuner.analyze(
+                    pixelBuffer: pb,
+                    currentColor: ColorAdjustment(),
+                    goal: goal
+                )
+                let recipe = analyzed.recipe
+                var layer = SceneLayer(name: "Camera", sourceID: camSrc.id)
+                layer.color.exposure = recipe.exposure ?? layer.color.exposure
+                layer.color.brightness = recipe.brightness ?? layer.color.brightness
+                layer.color.contrast = recipe.contrast ?? layer.color.contrast
+                layer.color.saturation = recipe.saturation ?? layer.color.saturation
+                layer.color.gamma = recipe.gamma ?? layer.color.gamma
+                layer.color.temperature = recipe.temperature ?? layer.color.temperature
+                layer.color.tint = recipe.tint ?? layer.color.tint
+                layer.color.sharpness = recipe.sharpness ?? layer.color.sharpness
+                layer.color.vignette = recipe.vignette ?? layer.color.vignette
+                if let skin = recipe.skinSmoothing, skin > 0.01 {
+                    layer.faceTracking.faceEffect = .studioBeauty
+                    layer.faceTracking.beautyStrength = skin
+                }
+                layer.virtualBackground.mode = .blur
+                #expect(
+                    MetalFastCompositor.canRenderFast(layer: layer, sourceConfig: camSrc) == true,
+                    "Auto-Tune goal \(goal.rawValue) MUST stay on Tier 1 Metal (never silently fall back to CoreImage Tier 2)"
+                )
+            }
+        }
+    }
+
+    // MARK: - 76. FocalBay Rebrand Migration, Updater Identity & Precompiled Metal Shader Parity
+
+    @Test func testFocalBayRebrandMigrationAndShaderLibraryParity() throws {
+        // 1. Workspace path uses FocalBay while keeping legacy PrismCamStudio auto-migration intact
+        #expect(ProjectSerializer.defaultProjectURL.path.hasSuffix("/FocalBay/workspace.focalbay.json"))
+        #expect(ProjectSerializer.legacyProjectURL.path.hasSuffix("/PrismCamStudio/workspace.prismcam.json"))
+
+        // 2. Updater targets focalbay/focalbay while preserving Option B bundle ID for seamless signing/TCC upgrade
+        #expect(AppUpdateChecker.releasesAPIURL.absoluteString.contains("/repos/focalbay/focalbay/releases/latest"))
+        #expect(AppUpdateChecker.expectedBundleIdentifier == "dev.aimickyj.prismcam")
+        #expect(AppUpdateChecker.isAllowedDownloadURL(URL(string: "https://github.com/focalbay/focalbay/releases/download/v2.0.0/FocalBay-2.0.0-arm64.dmg")!))
+        // Missing staged app bundle must throw immediately before replacing target
+        let nonexistentStaged = FileManager.default.temporaryDirectory.appendingPathComponent("nonexistent-\(UUID().uuidString)/FocalBay.app")
+        #expect(throws: Error.self) {
+            try AppUpdateChecker.launchAtomicReplaceAndRelaunchHelper(
+                stagedAppURL: nonexistentStaged,
+                targetAppURL: FileManager.default.temporaryDirectory.appendingPathComponent("FocalBay.app"),
+                stagingDir: nonexistentStaged.deletingLastPathComponent()
+            )
+        }
+        // Virtual camera self-feedback guard recognizes FocalBay even without the word "Virtual"
+        #expect(WebcamSourceProvider.isLikelyVirtualCamera(name: "FocalBay", manufacturer: "FocalBay", uniqueID: "dev-focalbay"))
+
+        // 3. MCP bridge snippet & pairing text reflect FocalBay
+        let snippet = LocalMCPServer.claudeDesktopConfigSnippet()
+        #expect(snippet.contains("\"focalbay\""))
+        #expect(snippet.contains("/Applications/FocalBay.app/Contents/MacOS/FocalBay"))
+        let pendingPromptData = try #require(LocalMCPServer.buildPendingApprovalResponse(id: 1, method: "prompts/get", pairingCode: "4821"))
+        let pendingPromptText = String(decoding: pendingPromptData, as: UTF8.self)
+        #expect(pendingPromptText.contains("FocalBay"))
+        #expect(pendingPromptText.contains("4821"))
+
+        // 4. Precompiled PrismCamShaders.metal compiles cleanly with Metal and exports all 12 entry points
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let metalURL = repoRoot.appendingPathComponent("Sources/PrismCamRender/PrismCamShaders.metal")
+        let metalSource = try String(contentsOf: metalURL, encoding: .utf8)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let library = try device.makeLibrary(source: metalSource, options: nil)
+            let expectedFunctions = [
+                "prism_layer_vert",
+                "prism_fullquad_vert",
+                "prism_layer_frag_bgra",
+                "prism_layer_frag_overlay_premul",
+                "prism_layer_frag_yuv420",
+                "prism_layer_frag_yuv422",
+                "prism_blur_h_bgra",
+                "prism_blur_h_yuv420",
+                "prism_blur_h_yuv422",
+                "prism_blur_v",
+                "prism_bgra_to_nv12",
+                "prismcam_chroma_key"
+            ]
+            for fn in expectedFunctions {
+                #expect(library.makeFunction(name: fn) != nil, "Missing Metal shader entry point \(fn) in PrismCamShaders.metal")
+            }
+        }
     }
 }

@@ -17,6 +17,7 @@ public struct AudioAndBroadcastView: View {
     @State private var selectedSection: Section = .audio
     @State private var flashedPadID: UUID?
     @State private var revealedKeyIDs: Set<UUID> = []
+    @State private var exportingTakeURLs: Set<URL> = []
 
     public init(engine: StudioEngine) {
         self.engine = engine
@@ -792,7 +793,7 @@ public struct AudioAndBroadcastView: View {
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                         if take.isRecoveredCandidate && take.isPlayable {
-                                            Text("Interrupted")
+                                            Text("Unverified")
                                                 .font(.system(size: 8.5, weight: .semibold))
                                                 .foregroundStyle(.orange)
                                                 .padding(.horizontal, 4)
@@ -802,7 +803,7 @@ public struct AudioAndBroadcastView: View {
                                     }
                                     Text(
                                         take.isPlayable
-                                            ? "\(take.isRecoveredCandidate ? "Playable up to " : "")\(formatDuration(take.durationSeconds)) · \(take.hasAudio ? "A+V" : "Video only") · \(formatByteSize(take.fileSizeBytes))"
+                                            ? "\(take.isRecoveredCandidate ? "Playable · " : "")\(formatDuration(take.durationSeconds)) · \(take.hasAudio ? "A+V" : "Video only") · \(formatByteSize(take.fileSizeBytes))"
                                             : (take.errorMessage ?? "Unverified file")
                                     )
                                     .font(.system(size: 9.5))
@@ -811,27 +812,30 @@ public struct AudioAndBroadcastView: View {
                                 Spacer(minLength: 4)
                                 if take.isRecoveredCandidate && take.isPlayable {
                                     Button {
-                                        let base = take.url.deletingPathExtension().lastPathComponent
-                                        let ext = take.url.pathExtension
-                                        let copyURL = take.url.deletingLastPathComponent().appendingPathComponent("\(base)_verified.\(ext)")
-                                        Task {
-                                            let ok = await VideoRecorder.exportVerifiedCopy(from: take.url, to: copyURL)
+                                        guard !exportingTakeURLs.contains(take.url) else { return }
+                                        exportingTakeURLs.insert(take.url)
+                                        let sourceURL = take.url
+                                        Task.detached(priority: .userInitiated) {
+                                            let copyURL = VideoRecorder.nextAvailableVerifiedCopyURL(for: sourceURL)
+                                            let ok = await VideoRecorder.exportVerifiedCopy(from: sourceURL, to: copyURL)
                                             await MainActor.run {
+                                                exportingTakeURLs.remove(sourceURL)
                                                 if ok {
                                                     engine.notify("Saved verified copy: \(copyURL.lastPathComponent)")
                                                     NSWorkspace.shared.activateFileViewerSelecting([copyURL])
                                                     Task { await engine.refreshRecentRecordings() }
                                                 } else {
-                                                    engine.notify("Could not save verified copy of \(take.url.lastPathComponent).")
+                                                    engine.notify("Could not save verified copy of \(sourceURL.lastPathComponent) — existing files left untouched.")
                                                 }
                                             }
                                         }
                                     } label: {
-                                        Image(systemName: "doc.on.doc")
+                                        Image(systemName: exportingTakeURLs.contains(take.url) ? "hourglass" : "doc.on.doc")
                                             .font(.caption2)
                                     }
                                     .buttonStyle(.borderless)
-                                    .help("Save a cleanly remuxed copy (keeps original untouched)")
+                                    .disabled(exportingTakeURLs.contains(take.url))
+                                    .help("Save a cleanly remuxed copy under a unique filename (keeps original and prior copies untouched)")
                                 }
                                 Button {
                                     NSWorkspace.shared.activateFileViewerSelecting([take.url])
@@ -1191,7 +1195,7 @@ public struct AudioAndBroadcastView: View {
                     Text("NDI Stream Name")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("PrismCam Studio", text: $engine.project.ndiOutputName)
+                    TextField("FocalBay", text: $engine.project.ndiOutputName)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                         .font(.caption)
@@ -1856,7 +1860,7 @@ private struct VirtualCameraSetupHintView: View {
                 Text("1. Click Activate above → Open Camera Extensions Settings.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                Text("2. Scroll to Extensions → click (i) next to Camera Extensions → switch PrismCam Studio Virtual Camera ON, then restart Zoom or your browser.")
+                Text("2. Scroll to Extensions → click (i) next to Camera Extensions → switch FocalBay Virtual Camera ON, then restart Zoom or your browser.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

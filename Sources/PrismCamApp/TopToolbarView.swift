@@ -205,7 +205,7 @@ public struct TopToolbarView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help(engine.isPrivacyHoldActive ? "Resume camera & PrismCam audio (⇧⌘H)" : "Pause camera & show Back Shortly card (⇧⌘H)")
+            .help(engine.isPrivacyHoldActive ? "Resume camera & FocalBay audio (⇧⌘H)" : "Pause camera & show Back Shortly card (⇧⌘H)")
 
             // Record + Pause Group
             HStack(spacing: 4) {
@@ -421,7 +421,7 @@ public struct TopToolbarView: View {
                         .background(Capsule().fill(Color.green))
                 }
                 .buttonStyle(.plain)
-                .help("PrismCam Studio \(update.tagName) is available")
+                .help("FocalBay \(update.tagName) is available")
             }
 
             if !isCompact {
@@ -599,7 +599,7 @@ public struct TopToolbarView: View {
 
     private func exportProjectPanel() {
         let panel = NSSavePanel()
-        panel.title = "Export PrismCam Studio Project"
+        panel.title = "Export FocalBay Project"
         panel.prompt = "Export"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
@@ -607,7 +607,7 @@ public struct TopToolbarView: View {
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        panel.nameFieldStringValue = "\(safeName.isEmpty ? "PrismCamStudio" : safeName).prismcam.json"
+        panel.nameFieldStringValue = "\(safeName.isEmpty ? "FocalBay" : safeName).focalbay.json"
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
@@ -619,7 +619,7 @@ public struct TopToolbarView: View {
 
     private func importProjectPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Import PrismCam Studio Project"
+        panel.title = "Import FocalBay Project"
         panel.prompt = "Import"
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
@@ -642,7 +642,7 @@ public struct TopToolbarView: View {
                     .font(.system(size: 24))
                     .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("PrismCam Studio \(release.tagName) Available")
+                    Text("FocalBay \(release.tagName) Available")
                         .font(.headline)
                     HStack(spacing: 6) {
                         Text("Installed: v\(AppUpdateChecker.currentAppVersion())")
@@ -703,7 +703,7 @@ public struct TopToolbarView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.shield.fill")
                         .foregroundStyle(.green)
-                    Text("PrismCam Studio v\(ver) verified (SHA-256, Apple Developer ID & Notarization). Ready to restart and update.")
+                    Text("FocalBay v\(ver) verified (SHA-256, Apple Developer ID & Notarization). Ready to restart and update.")
                         .font(.caption)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -715,7 +715,7 @@ public struct TopToolbarView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Finishing active tasks and restarting PrismCam Studio…")
+                    Text("Finishing active tasks and restarting FocalBay…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -733,10 +733,19 @@ public struct TopToolbarView: View {
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
-            if engine.isRecording || engine.isStreaming {
-                Text("Tip: Stop your active recording or live stream before restarting to install.")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
+            let isLiveSessionActive = engine.isRecording || engine.isStreaming || engine.virtualCamera.externalViewerStatus.count > 0
+            if isLiveSessionActive {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Live output or recording is active. Install after this session ends so you don't interrupt your call or take.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
             HStack(spacing: 8) {
@@ -765,6 +774,7 @@ public struct TopToolbarView: View {
 
                 Button("Later") {
                     engine.dismissedUpdateTag = release.tagName
+                    engine.installUpdateWhenSessionEnds = false
                     engine.discardStagedUpdateIfNeeded()
                     engine.showingUpdateSheet = false
                 }
@@ -773,11 +783,25 @@ public struct TopToolbarView: View {
 
                 switch engine.updateInstallState {
                 case .readyToRelaunch:
-                    Button("Restart & Install") {
-                        Task { await engine.installStagedUpdateAndRelaunch() }
+                    if isLiveSessionActive {
+                        Button("Restart Now", role: .destructive) {
+                            Task { await engine.installStagedUpdateAndRelaunch() }
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Install After Session") {
+                            engine.installUpdateWhenSessionEnds = true
+                            engine.showingUpdateSheet = false
+                            engine.notify("Update verified and queued — FocalBay will install once your recording/stream ends.")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                    } else {
+                        Button("Restart & Install") {
+                            Task { await engine.installStagedUpdateAndRelaunch() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
                 case .downloading, .verifying, .installing:
                     Button("Installing…") {}
                         .buttonStyle(.borderedProminent)

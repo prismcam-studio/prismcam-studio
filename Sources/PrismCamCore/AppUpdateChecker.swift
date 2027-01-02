@@ -64,9 +64,9 @@ public enum AppUpdateInstallState: Equatable, Sendable {
 /// Verifies HTTPS origin, SHA-256 checksum, strict Apple Developer ID + Team ID signature, and Gatekeeper notarization
 /// before replacing the installed `.app` bundle.
 public enum AppUpdateChecker {
-    public static let releasesAPIURL = URL(string: "https://api.github.com/repos/prismcam-studio/prismcam-studio/releases/latest")!
-    public static let releasesWebURL = URL(string: "https://github.com/prismcam-studio/prismcam-studio/releases/latest")!
-    public static let homebrewUpgradeCommand = "brew upgrade --cask prismcam-studio"
+    public static let releasesAPIURL = URL(string: "https://api.github.com/repos/focalbay/focalbay/releases/latest")!
+    public static let releasesWebURL = URL(string: "https://github.com/focalbay/focalbay/releases/latest")!
+    public static let homebrewUpgradeCommand = "brew upgrade --cask focalbay"
     public static let expectedBundleIdentifier = "dev.aimickyj.prismcam"
 
     private static let allowedDownloadHosts: Set<String> = [
@@ -298,7 +298,7 @@ public enum AppUpdateChecker {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 8.0
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("PrismCamStudio/\(localVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("FocalBay/\(localVersion)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -326,7 +326,7 @@ public enum AppUpdateChecker {
         onState: @escaping @Sendable (AppUpdateInstallState) -> Void
     ) async -> AppUpdateInstallState {
         guard currentBundleURL.pathExtension.lowercased() == "app" else {
-            let msg = "In-app install is available for installed PrismCam Studio.app bundles."
+            let msg = "In-app install is available for installed FocalBay.app bundles."
             let st = AppUpdateInstallState.failed(message: msg)
             onState(st)
             return st
@@ -391,7 +391,7 @@ public enum AppUpdateChecker {
         }
 
         // 2. Stream-download the notarized .dmg with live progress updates
-        let dmgFileName = release.dmgFileName ?? "PrismCamStudio-\(release.version)-arm64.dmg"
+        let dmgFileName = release.dmgFileName ?? "FocalBay-\(release.version)-arm64.dmg"
         let localDMGURL = stagingDir.appendingPathComponent(dmgFileName)
         do {
             let downloader = UpdateFileDownloader(expectedBytes: release.dmgByteSize ?? 0) { progress, written, total in
@@ -414,9 +414,8 @@ public enum AppUpdateChecker {
         }
 
         // 4. Mount DMG privately, copy .app out with ditto, and detach immediately
-        onState(.verifying(stage: "Extracting PrismCam Studio \(release.tagName)…"))
+        onState(.verifying(stage: "Extracting FocalBay \(release.tagName)…"))
         let mountDir = stagingDir.appendingPathComponent("mnt", isDirectory: true)
-        let stagedAppURL = stagingDir.appendingPathComponent("PrismCam Studio.app", isDirectory: true)
         try? fm.createDirectory(at: mountDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         let attach = runProcess("/usr/bin/hdiutil", arguments: [
@@ -431,10 +430,17 @@ public enum AppUpdateChecker {
             try? fm.removeItem(at: mountDir)
         }
 
-        let mountedAppURL = mountDir.appendingPathComponent("PrismCam Studio.app", isDirectory: true)
-        guard fm.fileExists(atPath: mountedAppURL.path) else {
-            return failAndCleanup("Downloaded disk image does not contain PrismCam Studio.app.")
+        let mountedAppURL: URL
+        let focalCandidate = mountDir.appendingPathComponent("FocalBay.app", isDirectory: true)
+        let legacyCandidate = mountDir.appendingPathComponent("PrismCam Studio.app", isDirectory: true)
+        if fm.fileExists(atPath: focalCandidate.path) {
+            mountedAppURL = focalCandidate
+        } else if fm.fileExists(atPath: legacyCandidate.path) {
+            mountedAppURL = legacyCandidate
+        } else {
+            return failAndCleanup("Downloaded disk image does not contain FocalBay.app.")
         }
+        let stagedAppURL = stagingDir.appendingPathComponent(mountedAppURL.lastPathComponent, isDirectory: true)
         let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedAppURL.path, stagedAppURL.path])
         guard copyRes.exitCode == 0 else {
             return failAndCleanup("Could not extract updated application bundle.")
@@ -472,10 +478,13 @@ public enum AppUpdateChecker {
         parentPID: Int32 = ProcessInfo.processInfo.processIdentifier
     ) throws {
         let fm = FileManager.default
+        guard fm.fileExists(atPath: stagedAppURL.path) else {
+            throw makeError("Staged update bundle is no longer available in caches — please download the update again.")
+        }
         let targetParent = targetAppURL.deletingLastPathComponent()
         guard fm.isWritableFile(atPath: targetParent.path),
               (!fm.fileExists(atPath: targetAppURL.path) || fm.isWritableFile(atPath: targetAppURL.path)) else {
-            throw makeError("Cannot write to \(targetParent.path). Move PrismCam Studio.app to a writable /Applications folder or update via DMG.")
+            throw makeError("Cannot write to \(targetParent.path). Move FocalBay.app to a writable /Applications folder or update via DMG.")
         }
 
         // Atomic swap with rollback on failure, zero interpolated variables (all paths passed as $1..$4).

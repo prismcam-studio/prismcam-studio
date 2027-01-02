@@ -5,18 +5,18 @@ set -euo pipefail
 # the matching Homebrew Cask update directly from a verified GitHub Release asset + SHA256SUMS.txt (REL-01).
 #
 # Usage:
-#   ./Packaging/sync_release_metadata.sh v1.7.0 [path/to/PrismCamStudio-1.7.0-arm64.dmg]
+#   ./Packaging/sync_release_metadata.sh v2.0.0 [path/to/FocalBay-2.0.0-arm64.dmg]
 
 if [ "$#" -lt 1 ]; then
-    echo "Usage: $0 <tag-e.g.-v1.7.0> [optional-local-dmg-path]" >&2
+    echo "Usage: $0 <tag-e.g.-v2.0.0> [optional-local-dmg-path]" >&2
     exit 1
 fi
 
 TAG="$1"
 VERSION="${TAG#v}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-REPO="prismcam-studio/prismcam-studio"
-DMG_NAME="PrismCamStudio-${VERSION}-arm64.dmg"
+REPO="focalbay/focalbay"
+DMG_NAME="FocalBay-${VERSION}-arm64.dmg"
 LOCAL_DMG="${2:-}"
 
 if [ -n "$LOCAL_DMG" ]; then
@@ -55,11 +55,11 @@ for rel in ["docs/index.html", "docs/llms.txt", "docs/llms-full.txt"]:
     text = p.read_text(encoding="utf-8")
     # Anchor version substitutions strictly to PrismCam release URLs and release-version labels
     text = re.sub(r'(releases/(?:tag|download)/)v\d+\.\d+\.\d+', rf'\g<1>{tag}', text)
-    text = re.sub(r'(PrismCamStudio-)\d+\.\d+\.\d+(-arm64\.dmg)', rf'\g<1>{ver}\g<2>', text)
+    text = re.sub(r'(FocalBay-)\d+\.\d+\.\d+(-arm64\.dmg)', rf'\g<1>{ver}\g<2>', text)
     text = re.sub(r'("softwareVersion":\s*")\d+\.\d+\.\d+(")', rf'\g<1>{ver}\g<2>', text)
     text = re.sub(r'(Latest (?:Version|Release)(?:\*\*)?:\s*)v\d+\.\d+\.\d+', rf'\g<1>{tag}', text)
     text = re.sub(r'(Latest Release \()v\d+\.\d+\.\d+(\))', rf'\g<1>{tag}\g<2>', text)
-    text = re.sub(r'(PrismCam Studio\s+)v\d+\.\d+\.\d+', rf'\g<1>{tag}', text)
+    text = re.sub(r'(FocalBay\s+)v\d+\.\d+\.\d+', rf'\g<1>{tag}', text)
     text = re.sub(r'(<dd>)v\d+\.\d+\.\d+(</dd>)', rf'\g<1>{tag}\g<2>', text)
     text = re.sub(r'(Download for Apple Silicon</span>\s*<span class="btn-sub">)v\d+\.\d+\.\d+', rf'\g<1>{tag}', text)
     text = re.sub(r'("fileSize":\s*")[\d.]+MB(")', rf'\g<1>{size_mb}MB\g<2>', text)
@@ -74,12 +74,12 @@ PY
 
 cat <<CASK
 
-==> Homebrew Tap Cask stanza (prismcam-studio/homebrew-tap -> Casks/prismcam-studio.rb):
-cask "prismcam-studio" do
+==> Homebrew Tap Cask stanza (focalbay/homebrew-tap -> Casks/focalbay.rb):
+cask "focalbay" do
   arch arm: "arm64"
   version "${VERSION}"
   sha256 "${SHA256}"
-  url "https://github.com/prismcam-studio/prismcam-studio/releases/download/v#{version}/PrismCamStudio-#{version}-#{arch}.dmg"
+  url "https://github.com/focalbay/focalbay/releases/download/v#{version}/FocalBay-#{version}-#{arch}.dmg"
   ...
 end
 CASK

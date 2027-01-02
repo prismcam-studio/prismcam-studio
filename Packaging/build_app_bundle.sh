@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="PrismCam Studio.app"
+APP_NAME="FocalBay.app"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 BUILD_CONFIG="${1:-release}"
@@ -15,7 +15,7 @@ elif [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
     SDK_FLAGS=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
 fi
 
-echo "==> Building PrismCam Studio ($BUILD_CONFIG, native arm64)..."
+echo "==> Building FocalBay ($BUILD_CONFIG, native arm64)..."
 CLANG_MODULE_CACHE_PATH=/tmp/prismcam_clang_cache \
 SWIFT_MODULE_CACHE_PATH=/tmp/prismcam_swift_cache \
 TMPDIR=/tmp \
@@ -49,8 +49,8 @@ echo "==> Assembling app bundle from $BIN_PATH → $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/PrismCamStudio"
-chmod +x "$APP_DIR/Contents/MacOS/PrismCamStudio"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/FocalBay"
+chmod +x "$APP_DIR/Contents/MacOS/FocalBay"
 cp "$ROOT_DIR/Packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
 printf "APPL????" > "$APP_DIR/Contents/PkgInfo"
 
@@ -62,5 +62,5 @@ echo "==> Ad-hoc code signing app bundle for local Apple Silicon execution..."
 codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
 
 echo "==> Built: $APP_DIR"
-file "$APP_DIR/Contents/MacOS/PrismCamStudio"
-ls -lh "$APP_DIR/Contents/MacOS/PrismCamStudio"
+file "$APP_DIR/Contents/MacOS/FocalBay"
+ls -lh "$APP_DIR/Contents/MacOS/FocalBay"

@@ -784,7 +784,7 @@ public struct CleanFeedPopoutView: View {
         .background(Color.black)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             guard let window = notification.object as? NSWindow,
-                  window.title == "PrismCam Studio — Clean Program Feed" else { return }
+                  window.title == "FocalBay — Clean Program Feed" else { return }
             Task { @MainActor in
                 if engine.isCleanFeedWindowOpen {
                     engine.toggleCleanFeedWindow { EmptyView() }

@@ -1,19 +1,19 @@
 (function () {
   // Automatically resolve the active GitHub repository whether hosted on:
-  //   - https://prismcam-studio.github.io
-  //   - https://ai-mickyj.github.io/prismcam-studio
+  //   - https://focalbay.github.io
+  //   - https://ai-mickyj.github.io/focalbay
   //   - local file preview
   var host = window.location.hostname.toLowerCase();
   var pathParts = window.location.pathname.split("/").filter(Boolean);
 
-  var owner = "prismcam-studio";
-  var repo = "prismcam-studio";
+  var owner = "focalbay";
+  var repo = "focalbay";
 
   if (host.endsWith(".github.io")) {
     var hostOwner = host.replace(".github.io", "");
-    if (hostOwner === "prismcam-studio") {
-      owner = "prismcam-studio";
-      repo = "prismcam-studio";
+    if (hostOwner === "focalbay" || hostOwner === "prismcam-studio") {
+      owner = "focalbay";
+      repo = "focalbay";
     } else if (hostOwner) {
       owner = hostOwner;
       if (pathParts.length > 0) {
@@ -82,7 +82,7 @@
       if (dmgAsset && downloadBtn && downloadLabel && downloadMeta) {
         var sizeMB = (dmgAsset.size / (1024 * 1024)).toFixed(1);
         downloadBtn.href = dmgAsset.browser_download_url;
-        downloadLabel.textContent = "Download PrismCam Studio " + tag;
+        downloadLabel.textContent = "Download FocalBay " + tag;
         downloadMeta.textContent = "Apple Silicon DMG · " + sizeMB + " MB · Free Forever";
       } else if (tag && downloadLabel) {
         downloadLabel.textContent = "View Release " + tag;

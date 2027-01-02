@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$EXT_DIR/.." && pwd)"
 TEAM_ID="${1:-${DEVELOPMENT_TEAM:-}}"
 
 echo "================================================================"
-echo "  PrismCam Studio — Native CoreMediaIO Virtual Camera Builder"
+echo "  FocalBay — Native CoreMediaIO Virtual Camera Builder"
 echo "================================================================"
 
 # 1. Verify full Xcode.app is installed (use DEVELOPER_DIR locally so global xcode-select stays untouched)
@@ -52,7 +52,7 @@ DEVELOPMENT_TEAM="$TEAM_ID" xcodegen generate
 
 # 5. Build signed Release app with embedded CoreMediaIO Camera System Extension
 BUILD_DIR="$EXT_DIR/build"
-echo "==> Building & code-signing PrismCam Studio + CoreMediaIO Camera Extension..."
+echo "==> Building & code-signing FocalBay + CoreMediaIO Camera Extension..."
 xcodebuild \
     -project "$EXT_DIR/PrismCamStudio.xcodeproj" \
     -scheme PrismCamStudio \
@@ -63,33 +63,33 @@ xcodebuild \
     -allowProvisioningDeviceRegistration \
     build
 
-BUILT_APP="$BUILD_DIR/Build/Products/Release/PrismCam Studio.app"
+BUILT_APP="$BUILD_DIR/Build/Products/Release/FocalBay.app"
 if [ ! -d "$BUILT_APP" ]; then
     echo "ERROR: Expected signed app at $BUILT_APP"
     exit 1
 fi
 
 # 6. Install to /Applications (macOS requires System Extension host apps to live in /Applications)
-echo "==> Installing signed PrismCam Studio.app to /Applications..."
+echo "==> Installing signed FocalBay.app to /Applications..."
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-rm -rf "/Applications/PrismCam Studio.app"
-cp -R "$BUILT_APP" "/Applications/PrismCam Studio.app"
+rm -rf "/Applications/FocalBay.app"
+cp -R "$BUILT_APP" "/Applications/FocalBay.app"
 "$LSREG" -u "$BUILT_APP" 2>/dev/null || true
 rm -rf "$BUILD_DIR"
-"$LSREG" -f "/Applications/PrismCam Studio.app"
+"$LSREG" -f "/Applications/FocalBay.app"
 
 # 7. Verify code signature and embedded .systemextension
 echo "==> Verifying signature & embedded Camera System Extension..."
-codesign --verify --deep --strict --verbose=2 "/Applications/PrismCam Studio.app"
-ls -la "/Applications/PrismCam Studio.app/Contents/Library/SystemExtensions/"
+codesign --verify --deep --strict --verbose=2 "/Applications/FocalBay.app"
+ls -la "/Applications/FocalBay.app/Contents/Library/SystemExtensions/"
 
 echo ""
 echo "================================================================"
-echo "  SUCCESS! Installed /Applications/PrismCam Studio.app"
+echo "  SUCCESS! Installed /Applications/FocalBay.app"
 echo "================================================================"
 echo "Next steps:"
-echo "  1. Launching /Applications/PrismCam Studio.app now..."
+echo "  1. Launching /Applications/FocalBay.app now..."
 echo "  2. Open 'Stream & Rec' -> 'Virtual Camera' -> click 'Activate System Extension'."
-echo "  3. Approve PrismCam Studio in System Settings -> Privacy & Security -> Camera Extensions."
-echo "  4. Restart Zoom / Chrome / Firefox / Safari — 'PrismCam Studio Virtual Camera' will appear natively!"
-open "/Applications/PrismCam Studio.app"
+echo "  3. Approve FocalBay in System Settings -> Privacy & Security -> Camera Extensions."
+echo "  4. Restart Zoom / Chrome / Firefox / Safari — 'FocalBay Virtual Camera' will appear natively!"
+open "/Applications/FocalBay.app"

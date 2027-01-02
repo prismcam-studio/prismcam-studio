@@ -104,7 +104,10 @@ public struct SimpleStudioInspectorView: View {
     // MARK: - 1. Camera & Virtual Camera
 
     private var cameraAndVirtualCamCard: some View {
-        let webcamIndex = engine.project.sources.firstIndex(where: { $0.kind == .webcam })
+        let activeCameraSourceID = engine.primaryCameraLayerBinding?.wrappedValue.sourceID
+        let webcamIndex = activeCameraSourceID.flatMap { sid in
+            engine.project.sources.firstIndex(where: { $0.id == sid && $0.kind == .webcam })
+        } ?? engine.project.sources.firstIndex(where: { $0.kind == .webcam })
         let vcamStatus = engine.telemetry.virtualCameraViewerStatus
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -183,20 +186,14 @@ public struct SimpleStudioInspectorView: View {
                 .controlSize(.small)
             }
 
-            if engine.telemetry.virtualCameraState == .needsApproval {
+            if let readinessWarn = engine.cameraReadinessHoldWarning, engine.isPrivacyHoldActive {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(engine.virtualCamStatusMessage.isEmpty
-                         ? "Toggle PrismCam Studio Virtual Camera OFF then ON in System Settings → Camera Extensions."
-                         : engine.virtualCamStatusMessage)
+                    Text(readinessWarn)
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button {
-                        VirtualCameraController.openCameraExtensionsSettings()
-                    } label: {
-                        Label("Open Camera Extensions Settings", systemImage: "gearshape")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .frame(maxWidth: .infinity)
+                    Button("Resume Anyway (Audio & Output)") {
+                        engine.togglePrivacyHold()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -206,6 +203,63 @@ public struct SimpleStudioInspectorView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(Color.orange.opacity(0.10))
+                )
+            }
+
+            if engine.telemetry.virtualCameraState == .needsApproval {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(engine.virtualCamStatusMessage.isEmpty
+                         ? "Enable FocalBay Virtual Camera in System Settings → Camera Extensions, then relaunch FocalBay once if needed."
+                         : engine.virtualCamStatusMessage)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Button {
+                            VirtualCameraController.openCameraExtensionsSettings()
+                        } label: {
+                            Label("Open Settings", systemImage: "gearshape")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            Task { await engine.relaunchApplication() }
+                        } label: {
+                            Label("Relaunch", systemImage: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+            } else if engine.telemetry.virtualCameraState == .bridgeReady && engine.virtualCamera.isExtensionBundled {
+                HStack(spacing: 8) {
+                    Text(engine.virtualCamStatusMessage.isEmpty
+                         ? "Virtual Camera disconnected — relaunch to reconnect."
+                         : engine.virtualCamStatusMessage)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Relaunch") {
+                        Task { await engine.relaunchApplication() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.orange.opacity(0.08))
                 )
             }
 
@@ -455,6 +509,10 @@ public struct SimpleStudioInspectorView: View {
             HStack {
                 Text("Look & Background")
                     .font(.system(size: 12, weight: .semibold))
+                Text("· \(layer.wrappedValue.name)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 if !color.isIdentity {
                     Button("Reset Look") {

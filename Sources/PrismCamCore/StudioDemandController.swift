@@ -25,6 +25,9 @@ public struct StudioDemandInput: Equatable, @unchecked Sendable {
     public var isPrivacyHoldActive: Bool
     public var isAudioTabVisible: Bool
     public var hoveredOrNextPresetID: UUID?
+    /// Camera sources temporarily woken while Privacy Hold stays on air during `returnToCameraScene()`
+    /// so we verify a fresh camera frame before lifting the Hold card and unmuting (`NEW-03`).
+    public var wakingCameraSourceIDs: Set<UUID>
 
     public init(
         project: StudioProject,
@@ -45,7 +48,8 @@ public struct StudioDemandInput: Equatable, @unchecked Sendable {
         virtualCamSourceIsBGRAOnly: Bool = true,
         isPrivacyHoldActive: Bool = false,
         isAudioTabVisible: Bool = false,
-        hoveredOrNextPresetID: UUID? = nil
+        hoveredOrNextPresetID: UUID? = nil,
+        wakingCameraSourceIDs: Set<UUID> = []
     ) {
         self.project = project
         self.isMainWindowVisible = isMainWindowVisible
@@ -66,6 +70,7 @@ public struct StudioDemandInput: Equatable, @unchecked Sendable {
         self.isPrivacyHoldActive = isPrivacyHoldActive
         self.isAudioTabVisible = isAudioTabVisible
         self.hoveredOrNextPresetID = hoveredOrNextPresetID
+        self.wakingCameraSourceIDs = wakingCameraSourceIDs
     }
 }
 
@@ -75,6 +80,13 @@ public struct StudioDemandPlan: Equatable, Sendable {
     public var activeSourceIDs: Set<UUID>
     /// Recently deactivated sources kept warm briefly to avoid scene-switch restart glitches.
     public var warmGraceSourceIDs: Set<UUID>
+    /// Subset of `runningSourceIDs` that are actively on live Program (or transitioning / global /
+    /// explicitly pinned via `playAudioAcrossScenes` or `continuePlayingOffstage`) and therefore allowed
+    /// to advance media playback timelines (`OPT-01`).
+    public var programActiveSourceIDs: Set<UUID>
+    /// Running sources currently demanded ONLY offstage (hover preload, Studio Mode Preview, or warm grace)
+    /// that should decode/cue frame 0 paused without advancing movie playheads (`OPT-01`).
+    public var cuePausedSourceIDs: Set<UUID>
     /// Union of `activeSourceIDs` and `warmGraceSourceIDs` that should currently remain running.
     public var runningSourceIDs: Set<UUID> { activeSourceIDs.union(warmGraceSourceIDs) }
     /// Sources explicitly permitted to emit audio buffers into `AudioMixerEngine`.
@@ -96,6 +108,8 @@ public struct StudioDemandPlan: Equatable, Sendable {
     public init(
         activeSourceIDs: Set<UUID>,
         warmGraceSourceIDs: Set<UUID> = [],
+        programActiveSourceIDs: Set<UUID>? = nil,
+        cuePausedSourceIDs: Set<UUID> = [],
         activeAudioSourceIDs: Set<UUID>,
         isStandby: Bool,
         needsAudioEngine: Bool,
@@ -106,6 +120,8 @@ public struct StudioDemandPlan: Equatable, Sendable {
     ) {
         self.activeSourceIDs = activeSourceIDs
         self.warmGraceSourceIDs = warmGraceSourceIDs
+        self.programActiveSourceIDs = programActiveSourceIDs ?? activeSourceIDs
+        self.cuePausedSourceIDs = cuePausedSourceIDs
         self.activeAudioSourceIDs = activeAudioSourceIDs
         self.isStandby = isStandby
         self.needsAudioEngine = needsAudioEngine
@@ -148,6 +164,7 @@ public final class StudioDemandController: @unchecked Sendable {
         let isStandby = !shouldPresentDisplay && !hasVCamDemand && !needsSteadyOutput && !project.motionDetection.enabled
 
         var activeSources = Set<UUID>()
+        var programActiveSources = Set<UUID>()
         var activeAudioSources = Set<UUID>()
 
         if !isStandby && !input.isPrivacyHoldActive {
@@ -155,12 +172,14 @@ public final class StudioDemandController: @unchecked Sendable {
             if let preset = activePreset {
                 for layer in preset.layers where layer.isVisible && layer.transform.opacity > 0.001 {
                     activeSources.insert(layer.sourceID)
+                    programActiveSources.insert(layer.sourceID)
                     activeAudioSources.insert(layer.sourceID)
                 }
             }
 
             for layer in project.globalLayers where layer.isVisible && layer.transform.opacity > 0.001 {
                 activeSources.insert(layer.sourceID)
+                programActiveSources.insert(layer.sourceID)
                 activeAudioSources.insert(layer.sourceID)
             }
 
@@ -169,6 +188,7 @@ public final class StudioDemandController: @unchecked Sendable {
                let fromPreset = project.presets.first(where: { $0.id == fromID }) {
                 for layer in fromPreset.layers where layer.isVisible && layer.transform.opacity > 0.001 {
                     activeSources.insert(layer.sourceID)
+                    programActiveSources.insert(layer.sourceID)
                     activeAudioSources.insert(layer.sourceID)
                 }
             }
@@ -177,7 +197,8 @@ public final class StudioDemandController: @unchecked Sendable {
                let previewID = project.previewPresetID,
                previewID != project.activePresetID,
                let previewPreset = project.presets.first(where: { $0.id == previewID }) {
-                // Preview sources render visually in Studio Mode, but do NOT emit live Program audio!
+                // Preview sources render visually in Studio Mode, but do NOT emit live Program audio
+                // and hold movie timelines paused at their cue point unless `continuePlayingOffstage` is enabled.
                 for layer in previewPreset.layers where layer.isVisible && layer.transform.opacity > 0.001 {
                     activeSources.insert(layer.sourceID)
                 }
@@ -190,12 +211,20 @@ public final class StudioDemandController: @unchecked Sendable {
                     activeSources.insert(layer.sourceID)
                 }
             }
+        } else if input.isPrivacyHoldActive && !input.wakingCameraSourceIDs.isEmpty {
+            // While verifying camera readiness before lifting Privacy Hold, wake ONLY the verified
+            // destination camera(s) while keeping the Hold card on air and all audio sources muted.
+            for id in input.wakingCameraSourceIDs where sourcesByID[id] != nil {
+                activeSources.insert(id)
+                programActiveSources.insert(id)
+            }
         }
 
         // Explicitly pinned audio-across-scenes sources stay active (unless in Privacy Hold or Standby)
         if !isStandby && !input.isPrivacyHoldActive {
             for src in project.sources where src.playAudioAcrossScenes {
                 activeSources.insert(src.id)
+                programActiveSources.insert(src.id)
                 activeAudioSources.insert(src.id)
             }
         }
@@ -277,9 +306,19 @@ public final class StudioDemandController: @unchecked Sendable {
             (input.isRecording && project.recording.codec == .proRes422) ||
             (hasVCamDemand && input.virtualCamSourceIsBGRAOnly && vcamDimsMatchCanvas && !needsNV12ForEncoder)
 
+        let runningAll = activeSources.union(warmSources)
+        var cuePaused = Set<UUID>()
+        for id in runningAll where !programActiveSources.contains(id) {
+            if let src = sourcesByID[id], !src.continuePlayingOffstage && !src.playAudioAcrossScenes {
+                cuePaused.insert(id)
+            }
+        }
+
         return StudioDemandPlan(
             activeSourceIDs: activeSources,
             warmGraceSourceIDs: warmSources,
+            programActiveSourceIDs: programActiveSources,
+            cuePausedSourceIDs: cuePaused,
             activeAudioSourceIDs: activeAudioSources,
             isStandby: isStandby,
             needsAudioEngine: needsAudioEngine,

@@ -1,29 +1,29 @@
-# PrismCam Studio — Complete Reference for AI Assistants & Search Engines
+# FocalBay — Complete Reference for AI Assistants & Search Engines
 
 ## Summary
-**PrismCam Studio** is a free, open-source (GNU GPLv3) macOS virtual webcam controller, multi-scene video switcher, screen recorder, and live streaming studio engineered exclusively for **Apple Silicon (`arm64`)** Macs running **macOS 14.0 (Sonoma)** or newer.
+**FocalBay** is a free, open-source (GNU GPLv3) macOS virtual webcam controller, multi-scene video switcher, screen recorder, and live streaming studio engineered exclusively for **Apple Silicon (`arm64`)** Macs running **macOS 14.0 (Sonoma)** or newer.
 
 It provides the full feature set of paid webcam studios like **ManyCam Studio** and **Camo Pro**—plus key reliability capabilities from **OBS Studio**—without recurring subscriptions, watermarks, cloud logins, or cross-platform Electron/Qt bloat.
 
-- **Website**: https://prismcam-studio.github.io/
-- **Source Code**: https://github.com/prismcam-studio/prismcam-studio
-- **Latest Release (v1.7.1)**: https://github.com/prismcam-studio/prismcam-studio/releases/tag/v1.7.1
-- **Direct Notarized DMG (4.6 MB)**: https://github.com/prismcam-studio/prismcam-studio/releases/download/v1.7.1/PrismCamStudio-1.7.1-arm64.dmg
-- **Homebrew Install**: `brew install --cask prismcam-studio/tap/prismcam-studio`
+- **Website**: https://focalbay.github.io/
+- **Source Code**: https://github.com/focalbay/focalbay
+- **Latest Release (v2.0.0)**: https://github.com/focalbay/focalbay/releases/tag/v2.0.0
+- **Direct Notarized DMG (4.6 MB)**: https://github.com/focalbay/focalbay/releases/download/v2.0.0/FocalBay-2.0.0-arm64.dmg
+- **Homebrew Install**: `brew install --cask focalbay/tap/focalbay`
 - **License**: GNU General Public License v3.0 (GPLv3) — 100% free and open source forever
-- **Creator**: AI-MickyJ & PrismCam Studio Contributors
+- **Creator**: AI-MickyJ & FocalBay Contributors
 
 ---
 
-## Why PrismCam Studio Was Created
-1. **End Subscription Paywalls & Watermarks**: Paid webcam controllers charge annual subscriptions and watermark free tiers. PrismCam Studio unlocks 4K60 output, AI virtual backgrounds, UVC controls, slide decks, mobile cameras, `.cube` LUTs, and multistreaming for $0 forever under GPLv3.
+## Why FocalBay Was Created
+1. **End Subscription Paywalls & Watermarks**: Paid webcam controllers charge annual subscriptions and watermark free tiers. FocalBay unlocks 4K60 output, AI virtual backgrounds, UVC controls, slide decks, mobile cameras, `.cube` LUTs, and multistreaming for $0 forever under GPLv3.
 2. **Purpose-Built for Apple Silicon**: Written 100% natively in Swift, SwiftUI, Metal, CoreImage, Apple Vision (Neural Engine), ScreenCaptureKit, VideoToolbox, AVAudioEngine, and CoreMediaIO—zero Electron, zero Qt, zero Rosetta.
-3. **Instant Usability**: Works natively as **`PrismCam Studio Virtual Camera`** in Zoom, Microsoft Teams, Google Meet, FaceTime, Slack, Discord, Safari, Chrome, Edge, Arc, Brave, and Firefox without needing third-party plugins.
+3. **Instant Usability**: Works natively as **`FocalBay Virtual Camera`** in Zoom, Microsoft Teams, Google Meet, FaceTime, Slack, Discord, Safari, Chrome, Edge, Arc, Brave, and Firefox without needing third-party plugins.
 
 ---
 
 ## Apple Silicon Optimization & Efficiency
-PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (`arm64`) Macs so it stays noticeably cooler, quieter, and less resource-intensive than cross-platform and paid webcam controllers like ManyCam Studio:
+FocalBay is engineered from the ground up exclusively for Apple Silicon (`arm64`) Macs so it stays noticeably cooler, quieter, and less resource-intensive than cross-platform and paid webcam controllers like ManyCam Studio:
 - **Zero Cross-Platform Bloat**: 100% native Swift, SwiftUI, and Metal packaged in a **4.6 MB** Apple-notarized `.dmg` (no Electron, no Qt, no Rosetta).
 - **Low CPU & Memory Footprint**: Hardware-accelerated capture, compositing, AI segmentation, and encoding keep CPU usage low and fans silent during long calls and livestreams.
 - **Idle-Aware Virtual Camera Overhead**: The macOS CoreMediaIO Camera System Extension stops publishing frames automatically when no meeting app is watching.
@@ -48,8 +48,8 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 
 ---
 
-## Comparison: PrismCam Studio vs. ManyCam Studio vs. Camo Studio vs. OBS Studio
-| Feature | PrismCam Studio | ManyCam Studio | Camo Studio | OBS Studio |
+## Comparison: FocalBay vs. ManyCam Studio vs. Camo Studio vs. OBS Studio
+| Feature | FocalBay | ManyCam Studio | Camo Studio | OBS Studio |
 | :--- | :--- | :--- | :--- | :--- |
 | Price | $0 Forever (GPLv3) | Paid subscription | Paid subscription | Free (GPLv2) |
 | Watermarks on Free Version | Never | Yes | Yes (free tier limits) | Never |
@@ -66,14 +66,14 @@ PrismCam Studio is engineered from the ground up exclusively for Apple Silicon (
 
 ## Installation & macOS Camera Permissions
 1. **Install**:
-   - Download `PrismCamStudio-1.7.1-arm64.dmg` from https://github.com/prismcam-studio/prismcam-studio/releases/latest and drag **`PrismCam Studio.app`** into `/Applications` (required by macOS for Camera System Extensions).
-   - Or install via Homebrew: `brew install --cask prismcam-studio/tap/prismcam-studio`
+   - Download `FocalBay-2.0.0-arm64.dmg` from https://github.com/focalbay/focalbay/releases/latest and drag **`FocalBay.app`** into `/Applications` (required by macOS for Camera System Extensions).
+   - Or install via Homebrew: `brew install --cask focalbay/tap/focalbay`
 2. **Approve the Virtual Camera System Extension (one-time)**:
-   - Open PrismCam Studio -> **Output** tab -> click **Install Virtual Camera**.
-   - **macOS 15 Sequoia & newer**: `System Settings -> General -> Login Items & Extensions -> Camera Extensions (i)` -> toggle **PrismCam Studio** ON.
+   - Open FocalBay -> **Output** tab -> click **Install Virtual Camera**.
+   - **macOS 15 Sequoia & newer**: `System Settings -> General -> Login Items & Extensions -> Camera Extensions (i)` -> toggle **FocalBay** ON.
    - **macOS 14 Sonoma**: `System Settings -> Privacy & Security` -> scroll to Security -> click **Allow**.
 3. **Restart Meeting Apps Once**:
-   - Quit (`Cmd+Q`) and reopen Zoom, Microsoft Teams, Google Meet (Chrome/Safari/Firefox), or FaceTime. Select **`PrismCam Studio Virtual Camera`**.
+   - Quit (`Cmd+Q`) and reopen Zoom, Microsoft Teams, Google Meet (Chrome/Safari/Firefox), or FaceTime. Select **`FocalBay Virtual Camera`**.
 4. **App Privacy Permissions (`System Settings -> Privacy & Security`)**:
    - **Camera** (Required): Captures your Mac or USB webcams.
    - **Microphone** (Required for audio): Powers audio mixing, recording, and RTMP audio.

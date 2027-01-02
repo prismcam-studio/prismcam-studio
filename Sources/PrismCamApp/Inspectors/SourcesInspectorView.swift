@@ -261,11 +261,11 @@ public struct SourcesInspectorView: View {
 
                         if engine.canRelaunchAppBundle {
                             Button("Quit & Reopen") {
-                                engine.relaunchApplication()
+                                Task { await engine.relaunchApplication() }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
-                            .help("Quit and relaunch PrismCam Studio so macOS activates the Screen Recording toggle")
+                            .help("Quit and relaunch FocalBay so macOS activates the Screen Recording toggle")
                         }
                     }
                     Text("After turning it ON (or removing an older entry with \"−\" and re-adding), click Quit & Reopen.")
@@ -832,7 +832,7 @@ public struct SourcesInspectorView: View {
                 .font(.system(size: 11))
                 .help("Scales 4K/5K/ultrawide displays into 1920×1080 while preserving aspect ratio")
 
-            Toggle("Exclude PrismCam Studio windows", isOn: binding(for: source, keyPath: \.excludeOwnWindows))
+            Toggle("Exclude FocalBay windows", isOn: binding(for: source, keyPath: \.excludeOwnWindows))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.system(size: 11))
@@ -1175,6 +1175,11 @@ public struct SourcesInspectorView: View {
                 .controlSize(.mini)
                 .font(.system(size: 11))
 
+            Toggle("Continue playing while offstage", isOn: binding(for: source, keyPath: \.continuePlayingOffstage))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+
             // Isolated leaf view for live slide controls & video progress (0 parent redraws when static/paused!)
             MediaFilePlaybackControlsView(
                 provider: engine.playlistProvider(for: source.id),
@@ -1300,6 +1305,11 @@ public struct SourcesInspectorView: View {
             }
 
             Toggle("Keep audio playing across scenes", isOn: binding(for: source, keyPath: \.playAudioAcrossScenes))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11))
+
+            Toggle("Continue playing while offstage", isOn: binding(for: source, keyPath: \.continuePlayingOffstage))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.system(size: 11))
@@ -1495,7 +1505,7 @@ public struct SourcesInspectorView: View {
                 }
 
                 if engine.discoveredLANStreams.isEmpty {
-                    Text("Listening for PrismCam & Bonjour LAN feeds on your local network…")
+                    Text("Listening for FocalBay & Bonjour LAN feeds on your local network…")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 } else {
@@ -1793,7 +1803,7 @@ public struct SourcesInspectorView: View {
 
                 Text(isHTTPS
                      ? "Scan with iPhone or Android on the same Wi-Fi. On first visit, tap Show Details / Advanced → Proceed to trust the local camera certificate."
-                     : "Scan with your iPhone or Android camera on the same Wi-Fi network to stream directly into PrismCam Studio.")
+                     : "Scan with your iPhone or Android camera on the same Wi-Fi network to stream directly into FocalBay.")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

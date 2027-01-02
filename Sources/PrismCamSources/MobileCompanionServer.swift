@@ -403,9 +403,9 @@ public final class MobileCompanionServer: VideoFrameProvider {
             let isPage = upperMethod == "GET" && (cleanPath == "/" || cleanPath == "/index.html")
             if isPage {
                 let html = """
-                <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PrismCam Pairing Required</title></head>
+                <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FocalBay Pairing Required</title></head>
                 <body style="background:#0b0e14;color:#f2f5fa;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;text-align:center;">
-                <div><h2 style="margin-bottom:10px;">Pairing Token Required</h2><p style="color:#8b95a8;max-width:340px;line-height:1.5;">Scan the QR code in PrismCam Studio (Sources → Mobile Camera) to connect this device.</p></div></body></html>
+                <div><h2 style="margin-bottom:10px;">Pairing Token Required</h2><p style="color:#8b95a8;max-width:340px;line-height:1.5;">Scan the QR code in FocalBay (Sources → Mobile Camera) to connect this device.</p></div></body></html>
                 """
                 return HTTPResponse(statusCode: 401, statusText: "Unauthorized", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
             }
@@ -865,7 +865,7 @@ public final class MobileCompanionServer: VideoFrameProvider {
         x509_extensions = v3_req
         prompt = no
         [req_distinguished_name]
-        CN = PrismCam Studio Local Camera
+        CN = FocalBay Local Camera
         [v3_req]
         subjectAltName = @alt_names
         [alt_names]
@@ -951,7 +951,7 @@ public final class MobileCompanionServer: VideoFrameProvider {
     <head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-      <title>PrismCam Studio · Mobile Camera</title>
+      <title>FocalBay · Mobile Camera</title>
       <style>
         :root {
           --bg: #0b0e14;
@@ -1106,7 +1106,7 @@ public final class MobileCompanionServer: VideoFrameProvider {
       <header>
         <div class="brand">
           <span id="liveDot" class="dot"></span>
-          <span>PrismCam Mobile</span>
+          <span>FocalBay Mobile</span>
         </div>
         <div id="stats" class="stats">Standby · 0 fps</div>
       </header>
@@ -1136,7 +1136,7 @@ public final class MobileCompanionServer: VideoFrameProvider {
             <input id="snapFallbackInput" type="file" accept="image/*" capture="environment" style="display:none;">
           </label>
           <div class="notice">
-            Keep this tab open on the same Wi-Fi network as PrismCam Studio.<br>
+            Keep this tab open on the same Wi-Fi network as FocalBay.<br>
             JPEG frames stream directly to your Mac at low latency.
           </div>
         </div>

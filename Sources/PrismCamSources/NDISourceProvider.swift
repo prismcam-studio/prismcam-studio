@@ -220,7 +220,7 @@ public final class NDISourceProvider: VideoFrameProvider {
         recvDescBuf.storeBytes(of: NDILibRecvBandwidth.highest, toByteOffset: 20, as: Int32.self)
         recvDescBuf.storeBytes(of: UInt8(0), toByteOffset: 24, as: UInt8.self) // allow_video_fields = false
 
-        let receiver: UnsafeMutableRawPointer? = "PrismCam Studio".withCString { recvNamePtr in
+        let receiver: UnsafeMutableRawPointer? = "FocalBay".withCString { recvNamePtr in
             recvDescBuf.storeBytes(of: Optional(recvNamePtr), toByteOffset: 32, as: UnsafePointer<CChar>?.self)
             return api.recvCreateV3(UnsafeRawPointer(recvDescBuf))
         }

@@ -480,7 +480,7 @@ public struct AutomationAndSettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("PrismCam Studio v\(AppUpdateChecker.currentAppVersion())")
+                            Text("FocalBay v\(AppUpdateChecker.currentAppVersion())")
                                 .font(.caption.weight(.semibold))
                             Text(engine.updateStatusText)
                                 .font(.caption2)
@@ -600,7 +600,7 @@ public struct AutomationAndSettingsView: View {
                         .controlSize(.small)
 
                         Button("Copy MCP Config") {
-                            let execPath = Bundle.main.executableURL?.path ?? "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
+                            let execPath = Bundle.main.executableURL?.path ?? "/Applications/FocalBay.app/Contents/MacOS/FocalBay"
                             let snippet = LocalMCPServer.claudeDesktopConfigSnippet(
                                 executablePath: execPath,
                                 port: engine.project.mcpServerPort
@@ -642,12 +642,12 @@ public struct AutomationAndSettingsView: View {
 
     private func exportProjectPanel() {
         let panel = NSSavePanel()
-        panel.title = "Export PrismCam Studio Project"
+        panel.title = "Export FocalBay Project"
         panel.allowedContentTypes = [.json]
         let safeName = engine.project.name
             .replacingOccurrences(of: "/", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        panel.nameFieldStringValue = "\(safeName.isEmpty ? "PrismCamStudio" : safeName).prismcam.json"
+        panel.nameFieldStringValue = "\(safeName.isEmpty ? "FocalBay" : safeName).focalbay.json"
 
         if panel.runModal() == .OK, let url = panel.url {
             do {
@@ -660,7 +660,7 @@ public struct AutomationAndSettingsView: View {
 
     private func importProjectPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Import PrismCam Studio Project"
+        panel.title = "Import FocalBay Project"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

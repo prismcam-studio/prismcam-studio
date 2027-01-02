@@ -19,6 +19,7 @@ public final class CMIOSinkClient {
     public static let queueStallTimeoutSeconds: CFAbsoluteTime = 3.0
 
     private let lock = NSLock()
+    private let listenerLock = NSLock()
     private let deviceListenerQueue = DispatchQueue(label: "dev.aimickyj.prismcam.cmio.devicelistener", qos: .utility)
     private var deviceID: CMIODeviceID = CMIOSinkClient.unknownID
     private var sinkStreamID: CMIOStreamID = CMIOSinkClient.unknownID
@@ -156,6 +157,19 @@ public final class CMIOSinkClient {
 
     deinit {
         disconnect(notify: false)
+        removeDeviceListChangeListener()
+    }
+
+    /// Starts persistent monitoring of CoreMediaIO hardware device additions/removals so
+    /// reconnecting after sleep/wake, extension upgrades, or System Settings toggles works
+    /// automatically without requiring an existing active sink connection.
+    public func startMonitoringDevices() {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
+        let alreadyInstalled = lock.withLock { deviceListenerBlock != nil }
+        if !alreadyInstalled {
+            installDeviceListChangeListenerLocked()
+        }
     }
 
     /// Attempts to connect to the `PrismCam Studio Virtual Camera` CoreMediaIO sink stream.
@@ -224,7 +238,7 @@ public final class CMIOSinkClient {
         lastFormatQueryNanos = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
 
-        installDeviceListChangeListener()
+        startMonitoringDevices()
         Self.logger.info("Connected zero-copy CMIO Sink Stream (device=\(foundDeviceID), sink=\(foundSinkID), nv12=\(nv12Supported))")
         return true
     }
@@ -251,8 +265,6 @@ public final class CMIOSinkClient {
         let dev = deviceID
         let sink = sinkStreamID
         let wasStarted = isStreamStarted
-        let listenerBlock = deviceListenerBlock
-        deviceListenerBlock = nil
         deviceID = Self.unknownID
         sinkStreamID = Self.unknownID
         sourceStreamID = Self.unknownID
@@ -262,21 +274,16 @@ public final class CMIOSinkClient {
         queueFullSince = nil
         _supportsNV12Sink = false
         cachedConsumerDims = nil
+        cachedConsumerFPS = nil
+        cachedExternalViewerCount = 0
+        cachedViewerStatusKnown = false
+        lastClientQueryNanos = 0
+        lastFormatQueryNanos = 0
         lock.unlock()
 
-        if let listenerBlock {
-            var addr = CMIOObjectPropertyAddress(
-                mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
-                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-            )
-            _ = CMIOObjectRemovePropertyListenerBlock(
-                CMIOObjectID(kCMIOObjectSystemObject),
-                &addr,
-                deviceListenerQueue,
-                listenerBlock
-            )
-        }
+        // Keep `deviceListenerBlock` registered across disconnects so `onDeviceArrived`
+        // fires automatically when macOS respawns or re-enables the Camera Extension;
+        // listener teardown happens strictly in `deinit`.
 
         if wasStarted && dev != Self.unknownID && sink != Self.unknownID {
             _ = CMIODeviceStopStream(dev, sink)
@@ -297,8 +304,8 @@ public final class CMIOSinkClient {
         return (now - fullSince) >= threshold
     }
 
-    private func installDeviceListChangeListener() {
-        removeDeviceListChangeListener()
+    private func installDeviceListChangeListenerLocked() {
+        removeDeviceListChangeListenerLocked()
         var addr = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
@@ -338,6 +345,12 @@ public final class CMIOSinkClient {
     }
 
     private func removeDeviceListChangeListener() {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
+        removeDeviceListChangeListenerLocked()
+    }
+
+    private func removeDeviceListChangeListenerLocked() {
         lock.lock()
         let block = deviceListenerBlock
         deviceListenerBlock = nil

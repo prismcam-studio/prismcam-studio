@@ -1,20 +1,20 @@
 ---
-name: prismcam-studio-director
-description: Closed-loop AI cinematographer skill for PrismCam Studio's native Local MCP server. Lets Claude Desktop, Cursor, Antigravity, or any MCP client visually inspect your live camera, tune Metal color grading + UVC hardware focus/exposure + studio blur, and verify the updated result.
+name: focalbay-director
+description: Closed-loop AI cinematographer skill for FocalBay's native Local MCP server. Lets Claude Desktop, Cursor, Antigravity, or any MCP client visually inspect your live camera, tune Metal color grading + UVC hardware focus/exposure + studio blur, and verify the updated result.
 ---
 
-# PrismCam Studio — AI Studio Director Skill
+# FocalBay — AI Studio Director Skill
 
-Use this skill when the user asks you to optimize their camera picture, lighting, color balance, focus stability, background blur, or scene preset in **PrismCam Studio** on Apple Silicon macOS.
+Use this skill when the user asks you to optimize their camera picture, lighting, color balance, focus stability, background blur, or scene preset in **FocalBay** on Apple Silicon macOS.
 
 ## Prerequisites
-1. Enable **Local AI Bridge (MCP)** inside PrismCam Studio (**Layers & FX → AI Studio Director → Optimize → Enable Local AI Bridge**).
-2. Connect the local stdio MCP server (zero secrets in config — authenticates strictly over PrismCam Studio's private `0600` Unix domain socket using macOS Keychain):
+1. Enable **Local AI Bridge (MCP)** inside FocalBay (**Simple Mode → AI Director… → Enable Local AI Bridge**, or **Pro → Output → Local AI Bridge**).
+2. Connect the local stdio MCP server (zero secrets in config — authenticates strictly over FocalBay's private `0600` Unix domain socket using macOS Keychain):
    ```json
    {
      "mcpServers": {
-       "prismcam-studio": {
-         "command": "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio",
+       "focalbay": {
+         "command": "/Applications/FocalBay.app/Contents/MacOS/FocalBay",
          "args": ["--mcp-bridge"]
        }
      }

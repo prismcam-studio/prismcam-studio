@@ -5,9 +5,9 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>PrismCam Studio</string>
+    <string>FocalBay</string>
     <key>CFBundleExecutable</key>
-    <string>PrismCamStudio</string>
+    <string>FocalBay</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
@@ -15,13 +15,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PrismCam Studio</string>
+    <string>FocalBay</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.6.4</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>10604</string>
+    <string>20000</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.video</string>
     <key>LSMinimumSystemVersion</key>
@@ -31,11 +31,11 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <false/>
     <key>NSCameraUsageDescription</key>
-    <string>PrismCam Studio accesses your cameras to composite live video, apply virtual backgrounds, and drive virtual camera output.</string>
+    <string>FocalBay accesses your cameras to composite live video, apply virtual backgrounds, and drive virtual camera output.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PrismCam Studio accesses microphones for the multi-channel studio audio mixer, recordings, and live broadcasts.</string>
+    <string>FocalBay accesses microphones for the multi-channel studio audio mixer, recordings, and live broadcasts.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PrismCam Studio uses the local network for wireless mobile camera pairing, IP cameras, and LAN video broadcasting.</string>
+    <string>FocalBay uses the local network for wireless mobile camera pairing, IP cameras, and LAN video broadcasting.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_prismcam._tcp</string>

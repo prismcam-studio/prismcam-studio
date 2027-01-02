@@ -1113,77 +1113,77 @@ public final class LocalMCPServer: @unchecked Sendable {
     /// Scripts, intermediate helpers, free Apple Development certificates, unbundled tools, and unsigned apps ALWAYS trigger `.critical`.
     public static func approvalDialogPresentation(for info: MCPClientSessionInfo) -> (headline: String, isCritical: Bool) {
         guard info.isKernelVerifiedPeer else {
-            return ("Warning: Allow an unverified client to control PrismCam Studio?", true)
+            return ("Warning: Allow an unverified client to control FocalBay?", true)
         }
         if info.launchedViaScriptOrShell {
             switch info.signingTrust {
             case .developerID(let signerName, _):
                 if info.isInsideAppBundle {
-                    return ("Warning: A script running in app signed by \"\(signerName)\" wants to control PrismCam Studio?", true)
+                    return ("Warning: A script running in app signed by \"\(signerName)\" wants to control FocalBay?", true)
                 }
-                return ("Warning: A script running outside an app bundle (signed by \"\(signerName)\") wants to control PrismCam Studio?", true)
+                return ("Warning: A script running outside an app bundle (signed by \"\(signerName)\") wants to control FocalBay?", true)
             case .macAppStore(let signingID, let teamID):
                 let masLabel = formatMacAppStoreLabel(signingID: signingID, teamID: teamID)
                 if info.isInsideAppBundle {
-                    return ("Warning: A script running in Mac App Store app \(masLabel) wants to control PrismCam Studio?", true)
+                    return ("Warning: A script running in Mac App Store app \(masLabel) wants to control FocalBay?", true)
                 }
-                return ("Warning: A script running outside an app bundle (Mac App Store \(masLabel)) wants to control PrismCam Studio?", true)
+                return ("Warning: A script running outside an app bundle (Mac App Store \(masLabel)) wants to control FocalBay?", true)
             case .applePlatform(let signingID):
                 let verifiedLabel = signingID.isEmpty ? "Apple System App" : signingID
                 if info.isInsideAppBundle {
-                    return ("Warning: A script running in \(verifiedLabel) wants to control PrismCam Studio?", true)
+                    return ("Warning: A script running in \(verifiedLabel) wants to control FocalBay?", true)
                 }
-                return ("Warning: A script launched via \(verifiedLabel) wants to control PrismCam Studio?", true)
+                return ("Warning: A script launched via \(verifiedLabel) wants to control FocalBay?", true)
             case .appleDevelopment(let certSummary, _):
-                return ("Warning: A script running in a Development-signed app (\(certSummary)) wants to control PrismCam Studio?", true)
+                return ("Warning: A script running in a Development-signed app (\(certSummary)) wants to control FocalBay?", true)
             case .appleAnchoredOther(let summary):
-                return ("Warning: A script running in a non-distribution app (\(summary)) wants to control PrismCam Studio?", true)
+                return ("Warning: A script running in a non-distribution app (\(summary)) wants to control FocalBay?", true)
             case .untrusted:
-                return ("Warning: An UNSIGNED or UNVERIFIED script wants to control PrismCam Studio?", true)
+                return ("Warning: An UNSIGNED or UNVERIFIED script wants to control FocalBay?", true)
             }
         }
         if info.launchedViaNonBundleHelper {
             switch info.signingTrust {
             case .developerID(let signerName, _):
-                return ("Warning: A program launched through another process in app signed by \"\(signerName)\" wants to control PrismCam Studio?", true)
+                return ("Warning: A program launched through another process in app signed by \"\(signerName)\" wants to control FocalBay?", true)
             case .macAppStore(let signingID, let teamID):
                 let masLabel = formatMacAppStoreLabel(signingID: signingID, teamID: teamID)
-                return ("Warning: A program launched through another process in Mac App Store app \(masLabel) wants to control PrismCam Studio?", true)
+                return ("Warning: A program launched through another process in Mac App Store app \(masLabel) wants to control FocalBay?", true)
             case .applePlatform(let signingID):
                 let verifiedLabel = signingID.isEmpty ? "Apple System App" : signingID
-                return ("Warning: A program launched through another process in \(verifiedLabel) wants to control PrismCam Studio?", true)
+                return ("Warning: A program launched through another process in \(verifiedLabel) wants to control FocalBay?", true)
             case .appleDevelopment(let certSummary, _):
-                return ("Warning: A program launched through another process in a Development-signed app (\(certSummary)) wants to control PrismCam Studio?", true)
+                return ("Warning: A program launched through another process in a Development-signed app (\(certSummary)) wants to control FocalBay?", true)
             case .appleAnchoredOther(let summary):
-                return ("Warning: A program launched through another process in a non-distribution app (\(summary)) wants to control PrismCam Studio?", true)
+                return ("Warning: A program launched through another process in a non-distribution app (\(summary)) wants to control FocalBay?", true)
             case .untrusted:
-                return ("Warning: An UNSIGNED or UNVERIFIED program wants to control PrismCam Studio?", true)
+                return ("Warning: An UNSIGNED or UNVERIFIED program wants to control FocalBay?", true)
             }
         }
         switch info.signingTrust {
         case .developerID(let signerName, _):
             if info.isInsideAppBundle {
-                return ("Allow app signed by \"\(signerName)\" to control PrismCam Studio?", false)
+                return ("Allow app signed by \"\(signerName)\" to control FocalBay?", false)
             }
-            return ("Warning: Allow a command-line tool signed by \"\(signerName)\" (outside an app bundle) to control PrismCam Studio?", true)
+            return ("Warning: Allow a command-line tool signed by \"\(signerName)\" (outside an app bundle) to control FocalBay?", true)
         case .macAppStore(let signingID, let teamID):
             let masLabel = formatMacAppStoreLabel(signingID: signingID, teamID: teamID)
             if info.isInsideAppBundle {
-                return ("Allow Mac App Store app \(masLabel) to control PrismCam Studio?", false)
+                return ("Allow Mac App Store app \(masLabel) to control FocalBay?", false)
             }
-            return ("Warning: Allow an unbundled Mac App Store tool \(masLabel) to control PrismCam Studio?", true)
+            return ("Warning: Allow an unbundled Mac App Store tool \(masLabel) to control FocalBay?", true)
         case .applePlatform(let signingID):
             let verifiedLabel = signingID.isEmpty ? "Apple Platform Binary" : signingID
             if info.isInsideAppBundle {
-                return ("Allow Apple system app (\(verifiedLabel)) to control PrismCam Studio?", false)
+                return ("Allow Apple system app (\(verifiedLabel)) to control FocalBay?", false)
             }
-            return ("Warning: Allow an Apple command-line tool (\(verifiedLabel), outside a system app bundle) to control PrismCam Studio?", true)
+            return ("Warning: Allow an Apple command-line tool (\(verifiedLabel), outside a system app bundle) to control FocalBay?", true)
         case .appleDevelopment(let certSummary, _):
-            return ("Warning: Allow an app signed with a Development certificate (\(certSummary), not Developer ID) to control PrismCam Studio?", true)
+            return ("Warning: Allow an app signed with a Development certificate (\(certSummary), not Developer ID) to control FocalBay?", true)
         case .appleAnchoredOther(let summary):
-            return ("Warning: Allow an app with a non-distribution Apple certificate (\(summary)) to control PrismCam Studio?", true)
+            return ("Warning: Allow an app with a non-distribution Apple certificate (\(summary)) to control FocalBay?", true)
         case .untrusted:
-            return ("Warning: Allow an UNSIGNED or UNVERIFIED program to control PrismCam Studio?", true)
+            return ("Warning: Allow an UNSIGNED or UNVERIFIED program to control FocalBay?", true)
         }
     }
 
@@ -1622,8 +1622,8 @@ public final class LocalMCPServer: @unchecked Sendable {
                     "prompts": [:]
                 ],
                 "serverInfo": [
-                    "name": "prismcam-studio",
-                    "version": "1.6.4"
+                    "name": "focalbay",
+                    "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
                 ]
             ]
             return Self.jsonRPCResult(id: idValue ?? NSNull(), result: result)
@@ -1668,7 +1668,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         guard let handlers = stateLock.withLock({ self.handlers }) else {
             return [
                 "isError": true,
-                "content": [["type": "text", "text": "PrismCam Studio engine is not ready."]]
+                "content": [["type": "text", "text": "FocalBay engine is not ready."]]
             ]
         }
 
@@ -1689,7 +1689,7 @@ public final class LocalMCPServer: @unchecked Sendable {
                     ],
                     [
                         "type": "text",
-                        "text": "Captured live PrismCam Studio frame (\(jpeg.count) bytes JPEG)."
+                        "text": "Captured live FocalBay frame (\(jpeg.count) bytes JPEG)."
                     ]
                 ]
             ]
@@ -1976,9 +1976,9 @@ public final class LocalMCPServer: @unchecked Sendable {
     /// MCP clients reliably surface the 4-digit pairing code in the chat instead of swallowing a JSON-RPC error.
     public static func buildPendingApprovalResponse(id: Any, method: String, pairingCode: String) -> Data? {
         if method == "prompts/get" {
-            let promptText = "PrismCam Studio needs approval. Check its dialog shows pairing code \(pairingCode), click 'Allow for This Session', then pick this prompt again."
+            let promptText = "FocalBay needs approval. Check its dialog shows pairing code \(pairingCode), click 'Allow for This Session', then pick this prompt again."
             let promptResult: [String: Any] = [
-                "description": "PrismCam Studio approval required — Pairing Code: \(pairingCode)",
+                "description": "FocalBay approval required — Pairing Code: \(pairingCode)",
                 "messages": [
                     [
                         "role": "user",
@@ -1991,7 +1991,7 @@ public final class LocalMCPServer: @unchecked Sendable {
             ]
             return jsonRPCResult(id: id, result: promptResult)
         }
-        let toolText = "PrismCam Studio approval required — Pairing Code: \(pairingCode). Please ask the user to verify that the PrismCam Studio approval dialog displays pairing code \(pairingCode) and click 'Allow for This Session', then retry this tool call once they confirm."
+        let toolText = "FocalBay approval required — Pairing Code: \(pairingCode). Please ask the user to verify that the FocalBay approval dialog displays pairing code \(pairingCode) and click 'Allow for This Session', then retry this tool call once they confirm."
         let toolPayload: [String: Any] = [
             "isError": true,
             "content": [["type": "text", "text": toolText]]
@@ -2072,11 +2072,11 @@ public final class LocalMCPServer: @unchecked Sendable {
                         serverVerified = true
                     case .orphanedParent:
                         sessionApproved = false
-                        emitError(for: body, code: -32001, message: "PrismCam Studio rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
+                        emitError(for: body, code: -32001, message: "FocalBay rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
                         break
                     case .failed:
                         sessionApproved = false
-                        emitError(for: body, code: -32000, message: "PrismCam Studio Local AI Bridge is not running or failed verified handshake (channel \(port)).")
+                        emitError(for: body, code: -32000, message: "FocalBay Local AI Bridge is not running or failed verified handshake (channel \(port)).")
                         break
                     }
                     if !serverVerified { break }
@@ -2097,18 +2097,18 @@ public final class LocalMCPServer: @unchecked Sendable {
                         emitPairingRequired(for: body, method: rpcMethod, pairingCode: pairingCode)
                         break
                     case .busyOrRateLimited:
-                        emitError(for: body, code: -32002, message: "PrismCam Studio approval dialog is busy or rate-limited — please try again in a few seconds.")
+                        emitError(for: body, code: -32002, message: "FocalBay approval dialog is busy or rate-limited — please try again in a few seconds.")
                         break
                     case .orphanedParent:
                         serverVerified = false
-                        emitError(for: body, code: -32001, message: "PrismCam Studio rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
+                        emitError(for: body, code: -32001, message: "FocalBay rejected the MCP connection because the launching app could not be identified (parent process exited or is launchd).")
                         break
                     case .unreachable:
                         serverVerified = false
-                        emitError(for: body, code: -32000, message: "Lost connection to PrismCam Studio Local AI Bridge during approval.")
+                        emitError(for: body, code: -32000, message: "Lost connection to FocalBay Local AI Bridge during approval.")
                         break
                     case .denied:
-                        emitError(for: body, code: -32001, message: "PrismCam Studio user denied or did not approve MCP connection.")
+                        emitError(for: body, code: -32001, message: "FocalBay user denied or did not approve MCP connection.")
                         break
                     }
                     if !sessionApproved { break }
@@ -2143,13 +2143,13 @@ public final class LocalMCPServer: @unchecked Sendable {
                     } else {
                         serverVerified = false
                         sessionApproved = false
-                        emitError(for: body, code: -32000, message: "PrismCam Studio Local AI Bridge returned HTTP \(resp.statusCode).")
+                        emitError(for: body, code: -32000, message: "FocalBay Local AI Bridge returned HTTP \(resp.statusCode).")
                         break
                     }
                 } else {
                     serverVerified = false
                     sessionApproved = false
-                    emitError(for: body, code: -32000, message: "Lost connection to PrismCam Studio Local AI Bridge.")
+                    emitError(for: body, code: -32000, message: "Lost connection to FocalBay Local AI Bridge.")
                     break
                 }
             }
@@ -2159,11 +2159,11 @@ public final class LocalMCPServer: @unchecked Sendable {
 
     /// Generates the ready-to-paste MCP server entry for Claude Desktop / Cursor / Antigravity
     /// (zero plaintext secrets — `--mcp-bridge` authenticates via macOS Keychain).
-    public static func claudeDesktopConfigSnippet(executablePath: String = "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio", port: UInt16 = defaultPort) -> String {
+    public static func claudeDesktopConfigSnippet(executablePath: String = "/Applications/FocalBay.app/Contents/MacOS/FocalBay", port: UInt16 = defaultPort) -> String {
         let args: [String] = port == defaultPort ? ["--mcp-bridge"] : ["--mcp-bridge", "--mcp-port", "\(port)"]
         let obj: [String: Any] = [
             "mcpServers": [
-                "prismcam-studio": [
+                "focalbay": [
                     "command": executablePath,
                     "args": args
                 ]
@@ -2177,7 +2177,7 @@ public final class LocalMCPServer: @unchecked Sendable {
     private static let promptDefinitions: [[String: Any]] = [
         [
             "name": "studio_picture_director",
-            "description": "Closed-loop AI Cinematographer: inspects your live PrismCam frame, optimizes exposure/color/lighting/focus, verifies the updated image, and gives practical lighting coaching.",
+            "description": "Closed-loop AI Cinematographer: inspects your live FocalBay frame, optimizes exposure/color/lighting/focus, verifies the updated image, and gives practical lighting coaching.",
             "arguments": [
                 [
                     "name": "goal",
@@ -2220,7 +2220,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         }
 
         let instruction = """
-        Act as an expert studio cinematographer directing the user's live macOS camera in PrismCam Studio.
+        Act as an expert studio cinematographer directing the user's live macOS camera in FocalBay.
         Target look: \(goalText).
 
         Follow this exact closed-loop workflow:
@@ -2232,7 +2232,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         """
 
         return [
-            "description": "PrismCam Studio AI Director workflow for \(goalText)",
+            "description": "FocalBay AI Director workflow for \(goalText)",
             "messages": [
                 [
                     "role": "user",
@@ -2250,7 +2250,7 @@ public final class LocalMCPServer: @unchecked Sendable {
     private static let toolDefinitions: [[String: Any]] = [
         [
             "name": "prismcam_capture_snapshot",
-            "description": "Captures the current live video frame from PrismCam Studio as a JPEG image so you can visually inspect exposure, lighting, color cast, focus, and framing.",
+            "description": "Captures the current live video frame from FocalBay as a JPEG image so you can visually inspect exposure, lighting, color cast, focus, and framing.",
             "inputSchema": [
                 "type": "object",
                 "properties": [:]
@@ -2258,7 +2258,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         ],
         [
             "name": "prismcam_get_picture_state",
-            "description": "Returns the current PrismCam Studio color grading sliders, camera hardware settings, studio lighting, virtual background mode, and available scene presets.",
+            "description": "Returns the current FocalBay color grading sliders, camera hardware settings, studio lighting, virtual background mode, and available scene presets.",
             "inputSchema": [
                 "type": "object",
                 "properties": [:]
@@ -2266,7 +2266,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         ],
         [
             "name": "prismcam_apply_picture_look",
-            "description": "Applies strictly bounded visual color grading, studio lighting, background blur, or camera hardware focus/exposure adjustments to the active camera layer in PrismCam Studio. Always call prismcam_capture_snapshot afterwards to visually verify the result.",
+            "description": "Applies strictly bounded visual color grading, studio lighting, background blur, or camera hardware focus/exposure adjustments to the active camera layer in FocalBay. Always call prismcam_capture_snapshot afterwards to visually verify the result.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -2289,7 +2289,7 @@ public final class LocalMCPServer: @unchecked Sendable {
         ],
         [
             "name": "prismcam_switch_preset",
-            "description": "Switches the active PrismCam Studio scene preset by name or UUID.",
+            "description": "Switches the active FocalBay scene preset by name or UUID.",
             "inputSchema": [
                 "type": "object",
                 "properties": [

@@ -73,6 +73,8 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     private var _loopMode: PlaylistLoopMode = .loopAll
     private var _shuffle: Bool = false
     private var _isPlaying: Bool = false
+    private var _isCuePaused: Bool = false
+    private var _userPausedManually: Bool = false
     private var _activeItemIsImage: Bool = false
     private var _activeFilePath: String?
     private var _configuredMediaFilePath: String?
@@ -448,9 +450,71 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
 
     // MARK: - Playlist & Transport Controls
 
+    /// Current media playback time in seconds (0 when stopped or image).
+    public var currentPlaybackSeconds: Double {
+        stateLock.lock()
+        let isImage = _activeItemIsImage
+        let imageElapsed = _imageElapsedSeconds
+        let playing = _isPlaying
+        let lastTick = _imageLastTickHostTime
+        let player = _player
+        stateLock.unlock()
+        if isImage {
+            var elapsed = imageElapsed
+            if playing && lastTick > 0 {
+                elapsed += max(0, CACurrentMediaTime() - lastTick)
+            }
+            return max(0.0, elapsed)
+        }
+        guard let player else { return 0.0 }
+        let secs = CMTimeGetSeconds(player.currentTime())
+        return secs.isFinite ? max(0.0, secs) : 0.0
+    }
+
+    public var isCuePaused: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isCuePaused
+    }
+
+    /// Separates offstage preload/cueing (hover, Studio Preview, warm grace) from live Program playback (`OPT-01`).
+    /// When `cuePaused == true`, the provider loads and decodes frame 0 while holding the playhead paused;
+    /// when transitioning to `cuePaused == false` on Program cut, playback begins cleanly from the cue point
+    /// unless the user manually paused the clip or the item is a manual slide deck.
+    public func setCuePaused(_ cuePaused: Bool) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.setCuePausedOnControlQueue(cuePaused)
+        }
+    }
+
+    private func setCuePausedOnControlQueue(_ cuePaused: Bool) {
+        stateLock.lock()
+        let changed = (_isCuePaused != cuePaused)
+        _isCuePaused = cuePaused
+        let running = _isRunning
+        let playing = _isPlaying
+        let userPaused = _userPausedManually
+        let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
+        let playlistAllowsPlay = (_config.kind != .mediaPlaylist) || _config.playlist.isPlaying
+        stateLock.unlock()
+
+        guard changed && running else { return }
+        if cuePaused {
+            if playing {
+                pauseOnControlQueue(userInitiated: false)
+            }
+        } else {
+            if !playing && !userPaused && !isDeck && playlistAllowsPlay {
+                playOnControlQueue()
+            }
+        }
+    }
+
     public func play() {
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.stateLock.withLock { self._userPausedManually = false }
             self.playOnControlQueue()
         }
     }
@@ -458,7 +522,7 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
     public func pause() {
         controlQueue.async { [weak self] in
             guard let self else { return }
-            self.pauseOnControlQueue()
+            self.pauseOnControlQueue(userInitiated: true)
         }
     }
 
@@ -499,10 +563,12 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let items = _items
         let idx = _currentIndex
         let isDeck = items.count > 1 && items.allSatisfy(\.isImage)
-        // Pause single-file slide decks on Slide 1 by default so the presenter controls slide changes manually.
-        let shouldPlay = _config.kind == .mediaPlaylist
+        // Pause single-file slide decks on Slide 1 by default AND hold offstage preloaded clips paused
+        // at their cue point (`_isCuePaused`) until cut live to Program (`OPT-01`).
+        let baseShouldPlay = _config.kind == .mediaPlaylist
             ? _config.playlist.isPlaying
             : !isDeck
+        let shouldPlay = baseShouldPlay && !_isCuePaused && !_userPausedManually
         stateLock.unlock()
 
         rebuildShuffleOrder(anchorIndex: idx)
@@ -524,6 +590,7 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         stateLock.lock()
         _isRunning = false
         _isPlaying = false
+        _userPausedManually = false
         _statusText = "Stopped"
         _activeFilePath = nil
         _latestImage = nil
@@ -588,15 +655,18 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
 
         if needsReload {
             let isDeck = items.count > 1 && items.allSatisfy(\.isImage)
-            let autoPlay = newConfig.kind == .mediaPlaylist
+            let cuePaused = stateLock.withLock { _isCuePaused }
+            let autoPlay = !cuePaused && (newConfig.kind == .mediaPlaylist
                 ? newConfig.playlist.isPlaying
-                : !isDeck
+                : !isDeck)
             loadItemOnControlQueue(at: idx, autoPlay: autoPlay)
         } else if playingFlagChanged {
-            if newConfig.playlist.isPlaying {
+            let cuePaused = stateLock.withLock { _isCuePaused }
+            if newConfig.playlist.isPlaying && !cuePaused {
+                stateLock.withLock { _userPausedManually = false }
                 playOnControlQueue()
             } else {
-                pauseOnControlQueue()
+                pauseOnControlQueue(userInitiated: !newConfig.playlist.isPlaying)
             }
         }
     }
@@ -715,8 +785,11 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         updateStatusForCurrentItem()
     }
 
-    private func pauseOnControlQueue() {
+    private func pauseOnControlQueue(userInitiated: Bool = false) {
         stateLock.lock()
+        if userInitiated {
+            _userPausedManually = true
+        }
         if _activeItemIsImage && _isPlaying && _imageLastTickHostTime > 0 {
             _imageElapsedSeconds += max(0, CACurrentMediaTime() - _imageLastTickHostTime)
         }
@@ -773,18 +846,31 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             } else {
                 stateLock.lock()
                 let player = _player
+                let shouldLoopPlay = _isRunning && _isPlaying && !_isCuePaused
                 stateLock.unlock()
-                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak player] _ in
-                    player?.play()
+                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] _ in
+                    guard let self, let player else { return }
+                    let stillPlayable: Bool = self.stateLock.withLock {
+                        self._isRunning && self._isPlaying && !self._isCuePaused && self._player === player
+                    }
+                    if stillPlayable {
+                        player.play()
+                    }
+                }
+                if !shouldLoopPlay {
+                    player?.pause()
                 }
             }
             return
         }
 
         if count == 1 {
+            stateLock.lock()
+            let cuePaused = _isCuePaused
+            stateLock.unlock()
             if loopMode == .loopAll || loopMode == .loopOne || userInitiated {
                 seekOnControlQueue(toNormalized: 0.0)
-                if userInitiated || loopMode != .off {
+                if (userInitiated || loopMode != .off) && !cuePaused {
                     playOnControlQueue()
                 }
             } else {
@@ -825,9 +911,10 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
             }
             stateLock.lock()
             let wasPlaying = _isPlaying
+            let cuePaused = _isCuePaused
             let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
             stateLock.unlock()
-            let nextAutoPlay = (userInitiated && isDeck) ? wasPlaying : true
+            let nextAutoPlay = !cuePaused && ((userInitiated && isDeck) ? wasPlaying : true)
             loadItemOnControlQueue(at: target, autoPlay: nextAutoPlay)
         } else {
             pauseOnControlQueue()
@@ -840,11 +927,12 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
         let count = _items.count
         let current = _currentIndex
         let wasPlaying = _isPlaying
+        let cuePaused = _isCuePaused
         let isDeck = _items.count > 1 && _items.allSatisfy(\.isImage)
         stateLock.unlock()
 
         guard count > 0 else { return }
-        let prevAutoPlay = isDeck ? wasPlaying : true
+        let prevAutoPlay = !cuePaused && (isDeck ? wasPlaying : true)
 
         if let prev = playbackHistory.popLast(), prev >= 0 && prev < count {
             if let pos = shuffleOrder.firstIndex(of: prev) {
@@ -1052,6 +1140,32 @@ public final class MediaAndPlaylistProvider: VideoFrameProvider, @unchecked Send
 
             if autoPlay {
                 player.play()
+            } else {
+                // Prime frame 0 synchronously/quickly while holding the AVPlayer playhead strictly at 0.0 s
+                // so hover preloads and Studio Mode Preview display a crisp cue frame without advancing time (`OPT-01`).
+                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                Task.detached(priority: .utility) { [weak self, weak playerItem] in
+                    let generator = AVAssetImageGenerator(asset: asset)
+                    generator.appliesPreferredTrackTransform = true
+                    generator.requestedTimeToleranceBefore = .zero
+                    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+                    guard let cg = try? generator.copyCGImage(at: .zero, actualTime: nil) else { return }
+                    let ci = CIImage(cgImage: cg)
+                    self?.controlQueue.async { [weak self, weak playerItem] in
+                        guard let self, let playerItem else { return }
+                        var updated = false
+                        self.stateLock.lock()
+                        if self._playerItem === playerItem && self._latestImage == nil {
+                            self._latestImage = ci
+                            self._frameSequence &+= 1
+                            updated = true
+                        }
+                        self.stateLock.unlock()
+                        if updated {
+                            self.onNewFrame?()
+                        }
+                    }
+                }
             }
             updateStatusForCurrentItem()
         }

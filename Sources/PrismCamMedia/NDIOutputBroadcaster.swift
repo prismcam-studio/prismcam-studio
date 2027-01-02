@@ -230,7 +230,7 @@ public final class NDIOutputBroadcaster: @unchecked Sendable {
         stop()
 
         let sanitizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveName = sanitizedName.isEmpty ? "PrismCam Studio" : sanitizedName
+        let effectiveName = sanitizedName.isEmpty ? "FocalBay" : sanitizedName
         let effectiveFPS = max(1, min(120, fps))
 
         guard let runtime = Self.loadRuntimeIfAvailable() else {
@@ -287,7 +287,7 @@ public final class NDIOutputBroadcaster: @unchecked Sendable {
                 }
                 _isPushingFrame = true
                 let effectiveFPS = fps > 0 ? max(1, min(120, fps)) : _targetFPS
-                return (instance, runtime, effectiveFPS, _activeStreamName ?? "PrismCam Studio")
+                return (instance, runtime, effectiveFPS, _activeStreamName ?? "FocalBay")
             }
 
         guard let ctx = context else { return }

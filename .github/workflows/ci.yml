@@ -81,7 +81,7 @@ jobs:
           xcode-select -p
           swift --version
 
-      - name: Build PrismCam Studio (SwiftPM)
+      - name: Build FocalBay (SwiftPM)
         run: swift build --arch arm64
 
       - name: Run Swift Testing suite (unit & structural performance invariants)

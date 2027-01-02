@@ -183,10 +183,28 @@ public final class StudioEngine: ObservableObject {
     // Low-frequency broadcast & automation state
     @Published public var masterVolume: Double = 1.0
     @Published public var isMasterMuted: Bool = false
-    @Published public var isStreaming: Bool = false
-    @Published public var isRecording: Bool = false
+    @Published public var isStreaming: Bool = false {
+        didSet {
+            if oldValue && !isStreaming {
+                triggerDeferredUpdateIfSessionEnded()
+            }
+        }
+    }
+    @Published public var isRecording: Bool = false {
+        didSet {
+            if oldValue && !isRecording {
+                triggerDeferredUpdateIfSessionEnded()
+            }
+        }
+    }
     @Published public var isRecordingPaused: Bool = false
-    @Published public var isFinalizingRecording: Bool = false
+    @Published public var isFinalizingRecording: Bool = false {
+        didSet {
+            if oldValue && !isFinalizingRecording {
+                triggerDeferredUpdateIfSessionEnded()
+            }
+        }
+    }
     @Published public var lastCompletedRecording: RecordedTakeSummary?
     @Published public var recentRecordings: [RecordedTakeSummary] = []
     @Published public var isPrivacyHoldActive: Bool = false {
@@ -208,10 +226,13 @@ public final class StudioEngine: ObservableObject {
     }
     @Published public var virtualCamStatusMessage: String = ""
     @Published public var hasCameraExtensionUpdateAvailable: Bool = false
+    @Published public var cameraReadinessHoldWarning: String? = nil
     private var preHoldMasterMuted: Bool = false
     private var prePresentationCameraPresetID: UUID?
     private var reusablePresentationPresetID: UUID?
     private var setupCheckOverlayFrameCounter: Int = 0
+    private var wakingCameraSourceIDs: Set<UUID> = []
+    private var cameraReadinessTask: Task<Void, Never>?
     private var hoveredPresetID: UUID? {
         didSet {
             if hoveredPresetID != oldValue {
@@ -232,6 +253,7 @@ public final class StudioEngine: ObservableObject {
     @Published public var showingUpdateSheet: Bool = false
     @Published public var dismissedUpdateTag: String?
     @Published public var updateInstallState: AppUpdateInstallState = .idle
+    @Published public var installUpdateWhenSessionEnds: Bool = false
 
     // Active drawing/whiteboard tool state
     @Published public var isCanvasDrawModeActive: Bool = false
@@ -414,11 +436,16 @@ public final class StudioEngine: ObservableObject {
         let discoveredCams = WebcamSourceProvider.discoverCameras()
         let initialProject: StudioProject
         var shouldRewriteMigratedProject = false
+        let initialProjectURL = ProjectSerializer.resolvedInitialProjectURL
         if loadSavedProject,
-           let data = try? Data(contentsOf: ProjectSerializer.defaultProjectURL),
+           let data = try? Data(contentsOf: initialProjectURL),
            var decoded = try? ProjectSerializer.decode(data),
            !decoded.presets.isEmpty {
-            shouldRewriteMigratedProject = decoded.hydrateSecretsFromKeychain()
+            let migratedFromLegacyPath = (initialProjectURL == ProjectSerializer.legacyProjectURL)
+            shouldRewriteMigratedProject = decoded.hydrateSecretsFromKeychain() || migratedFromLegacyPath
+            if migratedFromLegacyPath && (decoded.name == "PrismCam Studio" || decoded.name == "My Studio") {
+                decoded.name = "FocalBay"
+            }
             initialProject = decoded
         } else {
             let firstCam = discoveredCams.first
@@ -537,7 +564,8 @@ public final class StudioEngine: ObservableObject {
             virtualCamSourceIsBGRAOnly: true,
             isPrivacyHoldActive: isPrivacyHoldActive,
             isAudioTabVisible: (project.interfaceMode == .pro && selectedTab == .audio) || isRunningSetupCheck || audioMixer.isSoundboardPlaying,
-            hoveredOrNextPresetID: hoveredPresetID
+            hoveredOrNextPresetID: hoveredPresetID,
+            wakingCameraSourceIDs: wakingCameraSourceIDs
         )
         return demandController.evaluate(input: input, now: now)
     }
@@ -548,6 +576,9 @@ public final class StudioEngine: ObservableObject {
         if lastSyncedActiveAudioSourceIDs != plan.activeAudioSourceIDs {
             lastSyncedActiveAudioSourceIDs = plan.activeAudioSourceIDs
             syncRenderSnapshot()
+        }
+        if installUpdateWhenSessionEnds {
+            triggerDeferredUpdateIfSessionEnded()
         }
         guard isEngineStarted else { return }
 
@@ -560,6 +591,7 @@ public final class StudioEngine: ObservableObject {
         sourceManager.syncSources(
             project.sources,
             activeIDs: plan.runningSourceIDs,
+            cuePausedIDs: plan.cuePausedSourceIDs,
             deferredStartIDs: deferred
         )
         sourceManager.setTargetCaptureFPS(plan.effectiveFPS)
@@ -819,7 +851,7 @@ public final class StudioEngine: ObservableObject {
                     let alert = NSAlert()
                     alert.alertStyle = .informational
                     alert.messageText = "You’re up to date!"
-                    alert.informativeText = "PrismCam Studio v\(current) is the latest version available."
+                    alert.informativeText = "FocalBay v\(current) is the latest version available."
                     alert.addButton(withTitle: "OK")
                     alert.runModal()
                 }
@@ -830,7 +862,7 @@ public final class StudioEngine: ObservableObject {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "Could Not Check for Updates"
-                alert.informativeText = "PrismCam Studio couldn’t reach GitHub Releases (\(error.localizedDescription)). Check your internet connection and try again."
+                alert.informativeText = "FocalBay couldn’t reach GitHub Releases (\(error.localizedDescription)). Check your internet connection and try again."
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
             }
@@ -853,7 +885,7 @@ public final class StudioEngine: ObservableObject {
         }
         updateInstallState = finalState
         if case .readyToRelaunch(_, _, _, let ver) = finalState {
-            notify("PrismCam Studio v\(ver) verified and ready to install.")
+            notify("FocalBay v\(ver) verified and ready to install.")
         }
     }
 
@@ -861,6 +893,11 @@ public final class StudioEngine: ObservableObject {
     /// and terminates this process so the updated app opens automatically.
     public func installStagedUpdateAndRelaunch() async {
         guard case .readyToRelaunch(let stagedAppURL, let targetAppURL, let stagingDir, _) = updateInstallState else {
+            return
+        }
+        guard FileManager.default.fileExists(atPath: stagedAppURL.path) else {
+            installUpdateWhenSessionEnds = false
+            updateInstallState = .failed(message: "Staged update bundle was removed from caches — please click Download & Install again.")
             return
         }
         updateInstallState = .installing
@@ -885,9 +922,49 @@ public final class StudioEngine: ObservableObject {
         }
     }
 
+    /// Triggers a previously deferred verified update once active recording, streaming,
+    /// and external virtual camera sessions have all ended (`UPD-01`).
+    private func triggerDeferredUpdateIfSessionEnded() {
+        guard installUpdateWhenSessionEnds,
+              !isRecording,
+              !isFinalizingRecording,
+              !isStreaming,
+              virtualCamera.externalViewerStatus.count == 0,
+              case .readyToRelaunch = updateInstallState else {
+            return
+        }
+        installUpdateWhenSessionEnds = false
+        Task { [weak self] in
+            await self?.installStagedUpdateAndRelaunch()
+        }
+    }
+
+    /// Cleanly finalizes any active recording/session and relaunches the app bundle (used after
+    /// macOS CoreMediaIO extension upgrades or Screen Recording permission changes).
+    public func relaunchApplication() async {
+        guard canRelaunchAppBundle else { return }
+        let bundlePath = Bundle.main.bundleURL.path
+        let pid = ProcessInfo.processInfo.processIdentifier
+        await shutdownAsync()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = [
+            "-c",
+            "PID=\"$1\"; APP=\"$2\"; i=0; while [ \"$i\" -lt 150 ] && /bin/kill -0 \"$PID\" 2>/dev/null; do /bin/sleep 0.1; i=$((i + 1)); done; /usr/bin/open \"$APP\"",
+            "focalbay-relaunch",
+            "\(pid)",
+            bundlePath
+        ]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+
     /// Asynchronous shutdown path invoked from `applicationShouldTerminate(_:)` so active recordings
     /// finalize cleanly on disk before the process exits (`FIX-03`).
     public func shutdownAsync() async {
+        cameraReadinessTask?.cancel()
+        cameraReadinessTask = nil
+        wakingCameraSourceIDs.removeAll()
         isEngineStarted = false
         demandReconcileTimer?.invalidate()
         demandReconcileTimer = nil
@@ -924,6 +1001,10 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func shutdown() {
+        cameraReadinessTask?.cancel()
+        cameraReadinessTask = nil
+        wakingCameraSourceIDs.removeAll()
+        cameraReadinessHoldWarning = nil
         isEngineStarted = false
         demandReconcileTimer?.invalidate()
         demandReconcileTimer = nil
@@ -1019,21 +1100,6 @@ public final class StudioEngine: ObservableObject {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
-    /// Cleanly quits and relaunches PrismCam Studio so macOS loads newly granted Screen Recording
-    /// TCC permissions (required on macOS Sequoia/Tahoe after toggling Screen Recording ON).
-    public func relaunchApplication() {
-        guard canRelaunchAppBundle else { return }
-        let bundlePath = Bundle.main.bundleURL.path
-        saveProjectQuietly()
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.6; /usr/bin/open \"$1\"", "_", bundlePath]
-        try? task.run()
-
-        NSApp.terminate(nil)
-    }
-
     public func queryUVCCapabilities(for locationID: UInt32) {
         uvcCapabilities[locationID] = sourceManager.uvcController.queryCapabilities(locationID: locationID)
     }
@@ -1085,7 +1151,12 @@ public final class StudioEngine: ObservableObject {
         )
         let deferred = deferredNetworkSourceIDs.union(persistedPaused)
         let plan = currentDemandPlan()
-        sourceManager.syncSources(project.sources, activeIDs: plan.runningSourceIDs, deferredStartIDs: deferred)
+        sourceManager.syncSources(
+            project.sources,
+            activeIDs: plan.runningSourceIDs,
+            cuePausedIDs: plan.cuePausedSourceIDs,
+            deferredStartIDs: deferred
+        )
     }
 
     /// Explicitly confirms a user-selected replacement for a closed window, disconnected display,
@@ -1197,30 +1268,34 @@ public final class StudioEngine: ObservableObject {
         selectedTab = tab
     }
 
-    /// Resolves a direct SwiftUI `Binding` to the active preset's primary webcam/mobile layer
-    /// (falling back to the selected or first layer) so Simple Mode controls always affect the live camera.
+    /// Resolves a direct SwiftUI `Binding` to the active preset's primary visible camera layer
+    /// using the single-source-of-truth `StudioPresentationSafety.resolveAITargetLayer` selector (`FIX-08`),
+    /// so hidden cameras above a visible camera are never accidentally bound in Simple Mode.
     public var primaryCameraLayerBinding: Binding<SceneLayer>? {
-        guard let pIdx = editingPresetIndex else { return selectedLayerBinding }
-        let layers = project.presets[pIdx].layers
-        let targetIdx: Int? = layers.firstIndex(where: { layer in
-            guard let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind else { return false }
-            return kind == .webcam || kind == .mobileCompanion
-        }) ?? layers.firstIndex(where: { $0.id == selectedLayerID }) ?? (layers.isEmpty ? nil : 0)
-
-        guard let lIdx = targetIdx else { return selectedLayerBinding }
+        var simpleViewProject = project
+        simpleViewProject.interfaceMode = .simple
+        guard let resolved = StudioPresentationSafety.resolveAITargetLayer(
+            in: simpleViewProject,
+            editingPresetID: editingPreset?.id,
+            selectedLayerID: selectedLayerID
+        ) else {
+            return selectedLayerBinding
+        }
+        let targetPresetID = resolved.presetID
+        let targetLayerID = resolved.layer.id
         return Binding(
             get: { [weak self] in
                 guard let self,
-                      self.project.presets.indices.contains(pIdx),
-                      self.project.presets[pIdx].layers.indices.contains(lIdx) else {
+                      let pIdx = self.project.presets.firstIndex(where: { $0.id == targetPresetID }),
+                      let lIdx = self.project.presets[pIdx].layers.firstIndex(where: { $0.id == targetLayerID }) else {
                     return SceneLayer(name: "", sourceID: UUID())
                 }
                 return self.project.presets[pIdx].layers[lIdx]
             },
             set: { [weak self] newVal in
                 guard let self,
-                      self.project.presets.indices.contains(pIdx),
-                      self.project.presets[pIdx].layers.indices.contains(lIdx) else { return }
+                      let pIdx = self.project.presets.firstIndex(where: { $0.id == targetPresetID }),
+                      let lIdx = self.project.presets[pIdx].layers.firstIndex(where: { $0.id == targetLayerID }) else { return }
                 self.project.presets[pIdx].layers[lIdx] = newVal
             }
         )
@@ -1260,6 +1335,13 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func switchProgram(to presetID: UUID, kind: TransitionKind) {
+        switchProgram(to: presetID, kind: kind, cancellingReadinessPoll: true)
+    }
+
+    private func switchProgram(to presetID: UUID, kind: TransitionKind, cancellingReadinessPoll: Bool) {
+        if cancellingReadinessPoll && (cameraReadinessTask != nil || !wakingCameraSourceIDs.isEmpty) {
+            cancelPendingCameraReadinessPoll()
+        }
         guard let currentID = project.activePresetID, currentID != presetID else {
             if kind == .cut {
                 transitionState = TransitionState(isActive: false)
@@ -1583,6 +1665,7 @@ public final class StudioEngine: ObservableObject {
     /// Shares a 1080p-auto-fitted presentation screen/window in a reusable presentation scene with Presenter Bubble,
     /// preserving the user's original camera-only scene intact and pruning unreferenced presentation sources (`NEW-02`).
     public func shareScreenWithPresenterBubble(displayID: UInt32? = nil, window: DiscoveredWindow? = nil) {
+        cancelPendingCameraReadinessPoll()
         let result = StudioPresentationSafety.applyShareWithPresenterBubble(
             to: &project,
             prePresentationCameraPresetID: &prePresentationCameraPresetID,
@@ -1602,48 +1685,120 @@ public final class StudioEngine: ObservableObject {
 
     /// Returns Program to a verified camera-only scene in 1 click (`NEW-02` / `NEW-03`).
     /// Cuts while Privacy Hold remains active, verifies zero global or preset screen/window capture layers,
-    /// and keeps Privacy Hold active (failing closed) if no verified camera-only destination exists.
+    /// verifies a real frame is ready from the destination camera before lifting Privacy Hold,
+    /// and keeps Privacy Hold active (failing closed & muted) if no verified camera-only destination or
+    /// live camera frame is available.
     @discardableResult
     public func returnToCameraScene() -> Bool {
-        let outcome = StudioPresentationSafety.evaluateReturnToCamera(
+        let baseOutcome = StudioPresentationSafety.evaluateReturnToCamera(
             in: project,
             preferredCameraPresetID: prePresentationCameraPresetID,
             isPrivacyHoldActive: isPrivacyHoldActive,
             currentMasterMuted: isMasterMuted,
-            preHoldMasterMuted: preHoldMasterMuted
+            preHoldMasterMuted: preHoldMasterMuted,
+            targetCameraHasFreshFrame: true
         )
 
-        guard outcome.succeeded, let targetID = outcome.targetPresetID else {
+        guard baseOutcome.succeeded, let targetID = baseOutcome.targetPresetID else {
             if !isPrivacyHoldActive {
-                activatePrivacyHold(message: outcome.reason)
+                activatePrivacyHold(message: baseOutcome.reason)
             } else {
-                notify(outcome.reason)
+                notify(baseOutcome.reason)
             }
             return false
         }
 
         // Cut Program directly to the verified camera-only scene WHILE Hold remains active (cancelling transitions).
-        switchProgram(to: targetID, kind: .cut)
-        syncAllSources()
-        syncRenderSnapshot()
+        switchProgram(to: targetID, kind: .cut, cancellingReadinessPoll: false)
 
         // Verify Program is genuinely on the clean camera-only destination before lifting Hold.
         guard let verified = activePreset,
               verified.id == targetID,
               isSafeReturnCameraDestination(verified) else {
+            syncAllSources()
+            syncRenderSnapshot()
             if !isPrivacyHoldActive {
                 activatePrivacyHold(message: "Could not verify camera-only scene — Privacy Hold enabled.")
             }
             return false
         }
 
-        if outcome.shouldLiftHold {
-            deactivatePrivacyHold(message: outcome.reason)
+        let targetCameraSourceIDs = Set(
+            verified.layers
+                .filter { $0.isVisible && $0.transform.opacity > 0.001 }
+                .map(\.sourceID)
+        )
+
+        if baseOutcome.shouldLiftHold {
+            // Wake destination camera(s) while Privacy Hold + mute remain on air so we can check for a real frame (`NEW-03`).
+            wakingCameraSourceIDs = targetCameraSourceIDs
+            syncAllSources()
+            syncRenderSnapshot()
+
+            let hasReadyFrameNow = targetCameraSourceIDs.contains { id in
+                sourceManager.pixelBuffer(for: id) != nil || sourceManager.frame(for: id) != nil
+            }
+            if hasReadyFrameNow {
+                wakingCameraSourceIDs.removeAll()
+                cameraReadinessHoldWarning = nil
+                deactivatePrivacyHold(message: baseOutcome.reason)
+                return true
+            }
+
+            // No camera frame available yet: keep Privacy Hold card & master mute active and wait briefly
+            // for hardware startup (or fail closed if the camera is unplugged/blocked/withheld).
+            cameraReadinessTask?.cancel()
+            cameraReadinessHoldWarning = "Waiting for camera frame — Privacy Hold kept active."
+            notify("Waiting for a live camera frame before resuming from Privacy Hold…")
+            cameraReadinessTask = Task { @MainActor [weak self] in
+                let deadline = CACurrentMediaTime() + 2.5
+                while !Task.isCancelled && CACurrentMediaTime() < deadline {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.isPrivacyHoldActive,
+                          self.activePreset?.id == targetID else { return }
+                    let ready = targetCameraSourceIDs.contains { id in
+                        self.sourceManager.pixelBuffer(for: id) != nil || self.sourceManager.frame(for: id) != nil
+                    }
+                    if ready,
+                       let current = self.activePreset,
+                       current.id == targetID,
+                       self.isSafeReturnCameraDestination(current) {
+                        self.cameraReadinessTask = nil
+                        self.wakingCameraSourceIDs.removeAll()
+                        self.cameraReadinessHoldWarning = nil
+                        self.deactivatePrivacyHold(message: baseOutcome.reason)
+                        return
+                    }
+                }
+                guard let self, !Task.isCancelled, self.isPrivacyHoldActive, self.activePreset?.id == targetID else { return }
+                self.cameraReadinessTask = nil
+                self.wakingCameraSourceIDs.removeAll()
+                self.reconcileDemandState()
+                self.cameraReadinessHoldWarning = "Camera not producing frames yet — Privacy Hold kept active. Pick another camera or click Resume Anyway."
+                self.notify(self.cameraReadinessHoldWarning ?? "Camera unavailable — Privacy Hold kept active.")
+            }
+            return false
         }
+
+        syncAllSources()
+        syncRenderSnapshot()
         return true
     }
 
+    private func cancelPendingCameraReadinessPoll() {
+        cameraReadinessTask?.cancel()
+        cameraReadinessTask = nil
+        cameraReadinessHoldWarning = nil
+        if !wakingCameraSourceIDs.isEmpty {
+            wakingCameraSourceIDs.removeAll()
+            reconcileDemandState()
+        }
+    }
+
     private func activatePrivacyHold(message: String) {
+        cancelPendingCameraReadinessPoll()
         guard !isPrivacyHoldActive else {
             notify(message)
             return
@@ -1675,6 +1830,10 @@ public final class StudioEngine: ObservableObject {
     }
 
     private func deactivatePrivacyHold(message: String) {
+        cameraReadinessTask?.cancel()
+        cameraReadinessTask = nil
+        wakingCameraSourceIDs.removeAll()
+        cameraReadinessHoldWarning = nil
         guard isPrivacyHoldActive else { return }
         isPrivacyHoldActive = false
         isMasterMuted = preHoldMasterMuted
@@ -1687,7 +1846,7 @@ public final class StudioEngine: ObservableObject {
     /// Immediately overwrites cached program buffers so MCP/user snapshots can never leak a pre-hold frame.
     public func togglePrivacyHold() {
         if !isPrivacyHoldActive {
-            activatePrivacyHold(message: "Privacy Hold active — camera & PrismCam audio paused.")
+            activatePrivacyHold(message: "Privacy Hold active — camera & FocalBay audio paused.")
         } else {
             let dest = currentHoldResumeDestinationLabel
             deactivatePrivacyHold(message: "Resumed \(dest) from Privacy Hold.")
@@ -1931,9 +2090,9 @@ public final class StudioEngine: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let summary = await self.recorder.stopRecordingAndValidate()
-                self.isRecording = false
                 self.isRecordingPaused = false
                 self.isFinalizingRecording = false
+                self.isRecording = false
                 self.reconcileDemandState()
                 if let summary {
                     self.lastCompletedRecording = summary
@@ -2097,6 +2256,7 @@ public final class StudioEngine: ObservableObject {
     }
 
     public func importProject(from url: URL) throws {
+        cancelPendingCameraReadinessPoll()
         let data = try Data(contentsOf: url)
         let loaded = try ProjectSerializer.decode(data)
         let (sanitized, deferredNetIDs) = loaded.sanitizedForUntrustedImport()
@@ -2143,7 +2303,7 @@ public final class StudioEngine: ObservableObject {
             alert.alertStyle = .informational
             alert.messageText = "Imported Project Contains Network Sources"
             alert.informativeText = """
-            For security, PrismCam Studio paused \(networkSources.count) network source(s) from "\(sanitized.name)", disabled RTMP destinations, LAN/NDI broadcasting & webhooks, and removed modifier-less hotkeys:
+            For security, FocalBay paused \(networkSources.count) network source(s) from "\(sanitized.name)", disabled RTMP destinations, LAN/NDI broadcasting & webhooks, and removed modifier-less hotkeys:
 
             \(summaryLines)
 
@@ -2499,14 +2659,17 @@ public final class StudioEngine: ObservableObject {
             reconcileDemandState()
         }
 
-        // Locate PrismCam Studio Camera via AVCaptureDevice discovery
+        // Locate FocalBay Virtual Camera (by stable modelID or display name / legacy PrismCam name)
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.external, .builtInWideAngleCamera],
             mediaType: .video,
             position: .unspecified
         )
         let vcamDevice = discovery.devices.first(where: {
+            $0.modelID == PrismCamVirtualCameraConstants.modelID ||
+            $0.localizedName.localizedCaseInsensitiveContains("FocalBay") ||
             $0.localizedName.localizedCaseInsensitiveContains("PrismCam") ||
+            $0.manufacturer.localizedCaseInsensitiveContains("FocalBay") ||
             $0.manufacturer.localizedCaseInsensitiveContains("PrismCam")
         })
 
@@ -2514,11 +2677,11 @@ public final class StudioEngine: ObservableObject {
             var tips: [String] = []
             let wasPreviouslyActivated = UserDefaults.standard.string(forKey: VirtualCameraController.activatedExtensionVersionDefaultsKey) != nil
             if virtualCamera.state == .needsApproval || (virtualCamera.isExtensionBundled && wasPreviouslyActivated) {
-                tips.append("Open System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ) and toggle PrismCam Studio Virtual Camera OFF then back ON.")
+                tips.append("Open System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ) and enable FocalBay Virtual Camera, then relaunch FocalBay once if needed.")
             } else if virtualCamera.state != .active {
                 tips.append("Click Install / Update Virtual Camera in the Virtual Camera menu and approve it in System Settings → Login Items & Extensions.")
             } else {
-                tips.append("macOS has not exposed PrismCam Studio Virtual Camera yet — toggle it OFF then ON in System Settings → Camera Extensions, or relaunch PrismCam Studio.")
+                tips.append("macOS has not exposed FocalBay Virtual Camera yet — enable it in System Settings → Camera Extensions, or relaunch FocalBay.")
             }
             if !micGranted { tips.append("Grant Microphone access in System Settings → Privacy & Security.") }
             lastSetupCheckResult = SetupCheckResult(
@@ -2619,7 +2782,7 @@ public final class StudioEngine: ObservableObject {
                 microphonePermissionGranted: micGranted,
                 screenPermissionGranted: screenGranted,
                 virtualCameraStatus: virtualCamera.currentViewerStatus,
-                summary: "Could not open PrismCam Studio Camera: \(startError.localizedDescription)",
+                summary: "Could not open FocalBay Virtual Camera: \(startError.localizedDescription)",
                 guidance: ["Check Camera permission in System Settings → Privacy & Security."]
             )
             return
@@ -2652,7 +2815,7 @@ public final class StudioEngine: ObservableObject {
         let passed = finalSnap.total >= 5 && !isFrozen && finalSnap.w > 0 && finalSnap.h > 0
         var guidance: [String] = []
         if finalSnap.total == 0 {
-            guidance.append("No frames reached PrismCam Studio Camera. Confirm Virtual Camera is active or relaunch PrismCam Studio.")
+            guidance.append("No frames reached FocalBay Virtual Camera. Confirm Virtual Camera is active or relaunch FocalBay.")
         } else if isFrozen {
             guidance.append("Frames arrived but stayed identical (frozen). Check your selected webcam or scene source.")
         }
@@ -2711,19 +2874,19 @@ public final class StudioEngine: ObservableObject {
         let configDir = URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent("Library/Application Support/Claude", isDirectory: true)
         let configURL = configDir.appendingPathComponent("claude_desktop_config.json")
-        let execPath = Bundle.main.executableURL?.path ?? "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
+        let execPath = Bundle.main.executableURL?.path ?? "/Applications/FocalBay.app/Contents/MacOS/FocalBay"
         let args: [String] = project.mcpServerPort == LocalMCPServer.defaultPort
             ? ["--mcp-bridge"]
             : ["--mcp-bridge", "--mcp-port", "\(project.mcpServerPort)"]
 
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Connect PrismCam Studio to Claude Desktop?"
+        alert.messageText = "Connect FocalBay to Claude Desktop?"
         alert.informativeText = """
-        This adds a "prismcam-studio" MCP entry to:
+        This adds a "focalbay" MCP entry to:
         \(configURL.path)
 
-        Zero secrets or tokens are written to the file — PrismCam authenticates locally via macOS Keychain over a private local Unix socket only when Local AI Bridge is enabled.
+        Zero secrets or tokens are written to the file — FocalBay authenticates locally via macOS Keychain over a private local Unix socket only when Local AI Bridge is enabled.
         """
         alert.addButton(withTitle: "Connect Claude Desktop")
         alert.addButton(withTitle: "Cancel")
@@ -2747,7 +2910,13 @@ public final class StudioEngine: ObservableObject {
                 try? existing.write(to: backupURL, options: .atomic)
             }
             var servers = root["mcpServers"] as? [String: Any] ?? [:]
-            servers["prismcam-studio"] = [
+            // Cleanly migrate any legacy PrismCam Studio bridge entry if it pointed to PrismCam Studio.app
+            if let legacyEntry = servers["prismcam-studio"] as? [String: Any],
+               let legacyCmd = legacyEntry["command"] as? String,
+               legacyCmd.contains("PrismCam Studio.app") {
+                servers.removeValue(forKey: "prismcam-studio")
+            }
+            servers["focalbay"] = [
                 "command": execPath,
                 "args": args
             ]
@@ -2757,7 +2926,7 @@ public final class StudioEngine: ObservableObject {
             if !project.mcpServerEnabled {
                 setMCPServerEnabled(true)
             }
-            notify("Connected! Restart Claude Desktop once, then say \"Optimize my PrismCam\".")
+            notify("Connected! Restart Claude Desktop once, then say \"Optimize my FocalBay\".")
         } catch {
             notify("Could not safely parse/update Claude Desktop config (file left untouched): \(error.localizedDescription)")
         }
@@ -2945,7 +3114,7 @@ public final class StudioEngine: ObservableObject {
         }
         let hosting = NSHostingController(rootView: content())
         let window = NSWindow(contentViewController: hosting)
-        window.title = "PrismCam Studio — Clean Program Feed"
+        window.title = "FocalBay — Clean Program Feed"
         window.setContentSize(NSSize(width: 960, height: 540))
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.backgroundColor = .black
@@ -3343,6 +3512,7 @@ public final class StudioEngine: ObservableObject {
                         canvasSize: canvasSize
                     )
                 } else {
+                    compositor.virtualBG.resetState(for: layer.id)
                     vbgMatte = nil
                 }
                 let faceBeauty: FaceTrackingProcessor.FastBeautyInput?
@@ -3553,6 +3723,7 @@ public final class StudioEngine: ObservableObject {
                             canvasSize: previewSize
                         )
                     } else {
+                        compositor.virtualBG.resetState(for: layer.id)
                         prevVbgMatte = nil
                     }
                     let prevFaceBeauty: FaceTrackingProcessor.FastBeautyInput?
@@ -3804,7 +3975,7 @@ public final class StudioEngine: ObservableObject {
             width: w,
             height: h,
             headline: "Back Shortly",
-            subtitle: "Camera & audio paused · PrismCam Studio",
+            subtitle: "Camera & audio paused · FocalBay",
             accentDotX: nil
         )
         cachedPrivacyHoldPB = pb
@@ -3981,6 +4152,9 @@ public final class StudioEngine: ObservableObject {
                 if streamMap != self.telemetryStore.streamStatuses {
                     self.telemetryStore.streamStatuses = streamMap
                 }
+                if self.installUpdateWhenSessionEnds && vcamExtCount == 0 {
+                    self.triggerDeferredUpdateIfSessionEnded()
+                }
             }
         }
     }
@@ -4016,7 +4190,7 @@ public final class StudioEngine: ObservableObject {
         }
         if project.motionDetection.sendDesktopNotification {
             let pct = String(format: "%.1f%%", intensity)
-            let script = "display notification \"Motion intensity \(pct) detected in PrismCam Studio\" with title \"PrismCam Motion Alert\""
+            let script = "display notification \"Motion intensity \(pct) detected in FocalBay\" with title \"FocalBay Motion Alert\""
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             proc.arguments = ["-e", script]

@@ -47,8 +47,9 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          # Derive strictly monotonic integer CFBundleVersion from strict numeric SemVer tag (e.g. 1.6.1 -> 10601)
-          # so app & Camera System Extension versions stay synchronized and monotonically increasing automatically.
+          # Derive strictly monotonic integer CFBundleVersion from strict numeric SemVer tag (e.g. 2.0.0 -> 20000)
+          # for FocalBay.app. The Camera System Extension version is intentionally decoupled in Extension/project.yml
+          # (EXTENSION_SHORT_VERSION / EXTENSION_BUILD_VERSION) so routine app updates never force macOS sysextd swaps.
           if [[ "$VERSION" == *-* ]]; then
             echo "ERROR: Pre-release tags ('${TAG}') are not supported by numeric CFBundleVersion derivation; use vX.Y.Z" >&2
             exit 1
@@ -236,10 +237,10 @@ jobs:
               -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           fi
 
-          test -f "$EXPORT_DIR/PrismCam Studio.app/Contents/Resources/default.metallib"
-          test -f "$EXPORT_DIR/PrismCam Studio.app/Contents/embedded.provisionprofile"
-          codesign --verify --deep --strict --verbose=2 "$EXPORT_DIR/PrismCam Studio.app"
-          if codesign -d --entitlements :- "$EXPORT_DIR/PrismCam Studio.app" 2>/dev/null | grep -q "disable-library-validation"; then
+          test -f "$EXPORT_DIR/FocalBay.app/Contents/Resources/default.metallib"
+          test -f "$EXPORT_DIR/FocalBay.app/Contents/embedded.provisionprofile"
+          codesign --verify --deep --strict --verbose=2 "$EXPORT_DIR/FocalBay.app"
+          if codesign -d --entitlements :- "$EXPORT_DIR/FocalBay.app" 2>/dev/null | grep -q "disable-library-validation"; then
             echo "ERROR: disable-library-validation must not be present in release entitlements!" >&2
             exit 1
           fi
@@ -247,7 +248,7 @@ jobs:
       - name: Run headless smoke test (virtualized CI GPU)
         if: steps.creds.outputs.signed == 'true'
         run: |
-          "$RUNNER_TEMP/export/PrismCam Studio.app/Contents/MacOS/PrismCam Studio" --smoke-test
+          "$RUNNER_TEMP/export/FocalBay.app/Contents/MacOS/FocalBay" --smoke-test
 
       - name: Package DMG, Notarize with Apple & Staple
         if: steps.creds.outputs.signed == 'true'
@@ -256,16 +257,16 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          DMG_NAME="PrismCamStudio-${VERSION}-arm64.dmg"
+          DMG_NAME="FocalBay-${VERSION}-arm64.dmg"
           OUT_DIR="$RUNNER_TEMP/release_assets"
           STAGE_DIR="$RUNNER_TEMP/dmg_stage"
           mkdir -p "$OUT_DIR" "$STAGE_DIR"
 
-          cp -R "$RUNNER_TEMP/export/PrismCam Studio.app" "$STAGE_DIR/"
+          cp -R "$RUNNER_TEMP/export/FocalBay.app" "$STAGE_DIR/"
           ln -s /Applications "$STAGE_DIR/Applications"
 
           hdiutil create \
-            -volname "PrismCam Studio" \
+            -volname "FocalBay" \
             -srcfolder "$STAGE_DIR" \
             -ov -format UDZO \
             "$OUT_DIR/$DMG_NAME"
@@ -291,7 +292,7 @@ jobs:
         if: steps.creds.outputs.signed == 'true'
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: '${{ runner.temp }}/release_assets/PrismCamStudio-*.dmg'
+          subject-path: '${{ runner.temp }}/release_assets/FocalBay-*.dmg'
 
       - name: Publish Draft GitHub Release Candidate (for real-Mac verification before promotion)
         if: steps.creds.outputs.signed == 'true'
@@ -330,17 +331,17 @@ jobs:
             exit 1
           elif [[ -s "$NOTES_FILE" ]]; then
             gh release create "$TAG" \
-              "$OUT_DIR"/PrismCamStudio-*.dmg \
+              "$OUT_DIR"/FocalBay-*.dmg \
               "$OUT_DIR/SHA256SUMS.txt" \
               "${DRAFT_FLAGS[@]}" \
-              --title "PrismCam Studio ${TAG}" \
+              --title "FocalBay ${TAG}" \
               --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" \
-              "$OUT_DIR"/PrismCamStudio-*.dmg \
+              "$OUT_DIR"/FocalBay-*.dmg \
               "$OUT_DIR/SHA256SUMS.txt" \
               "${DRAFT_FLAGS[@]}" \
-              --title "PrismCam Studio ${TAG}" \
+              --title "FocalBay ${TAG}" \
               --generate-notes
           fi
 
@@ -355,7 +356,7 @@ jobs:
             MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
             CODE_SIGNING_ALLOWED=NO
-          test -f "$RUNNER_TEMP/unsigned_dd/Build/Products/Release/PrismCam Studio.app/Contents/Resources/default.metallib"
+          test -f "$RUNNER_TEMP/unsigned_dd/Build/Products/Release/FocalBay.app/Contents/Resources/default.metallib"
 
       - name: Clean up temporary signing material
         if: always()

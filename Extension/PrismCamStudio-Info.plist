@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>PrismCam Studio</string>
+    <string>FocalBay</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIconFile</key>
@@ -15,7 +15,7 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PrismCam Studio</string>
+    <string>FocalBay</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -31,13 +31,13 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <false/>
     <key>NSCameraUsageDescription</key>
-    <string>PrismCam Studio accesses your cameras to composite live video, apply virtual backgrounds, and drive virtual camera output.</string>
+    <string>FocalBay accesses your cameras to composite live video, apply virtual backgrounds, and drive virtual camera output.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PrismCam Studio accesses microphones for the multi-channel studio audio mixer, recordings, and live broadcasts.</string>
+    <string>FocalBay accesses microphones for the multi-channel studio audio mixer, recordings, and live broadcasts.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PrismCam Studio uses the local network for wireless mobile camera pairing, IP cameras, and LAN video broadcasting.</string>
+    <string>FocalBay uses the local network for wireless mobile camera pairing, IP cameras, and LAN video broadcasting.</string>
     <key>NSSystemExtensionUsageDescription</key>
-    <string>PrismCam Studio installs a Camera Extension to provide PrismCam Studio Virtual Camera to Zoom, Teams, Meet, browsers, and other video apps.</string>
+    <string>FocalBay installs a Camera Extension to provide FocalBay Virtual Camera to Zoom, Teams, Meet, browsers, and other video apps.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_prismcam._tcp</string>

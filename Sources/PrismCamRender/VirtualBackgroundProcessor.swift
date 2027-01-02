@@ -289,12 +289,12 @@ public final class VirtualBackgroundProcessor {
 
     private let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private let lock = NSLock()
+    private let smoothingLock = NSLock()
     private let segmentationQueue = DispatchQueue(
         label: "com.prismcam.render.virtualbg.ane",
         qos: .userInitiated,
         autoreleaseFrequency: .workItem
     )
-    private var reusableRequests: [SegmentationQuality: VNGeneratePersonSegmentationRequest] = [:]
 
     private var layerStates: [UUID: LayerMaskState] = [:]
     private var backdropCache: [BackdropCacheKey: CIImage] = [:]
@@ -499,24 +499,19 @@ public final class VirtualBackgroundProcessor {
         )
     }
 
-    private func segmentPersonMaskPixelBuffer(from pixelBuffer: CVPixelBuffer, quality: SegmentationQuality) -> CVPixelBuffer? {
-        lock.lock()
-        let request: VNGeneratePersonSegmentationRequest
-        if let cached = reusableRequests[quality] {
-            request = cached
-        } else {
-            let created = VNGeneratePersonSegmentationRequest()
-            switch quality {
-            case .fast: created.qualityLevel = .fast
-            case .balanced: created.qualityLevel = .balanced
-            case .accurate: created.qualityLevel = .accurate
-            }
-            created.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            reusableRequests[quality] = created
-            request = created
+    private static func makeSegmentationRequest(quality: SegmentationQuality) -> VNGeneratePersonSegmentationRequest {
+        let request = VNGeneratePersonSegmentationRequest()
+        switch quality {
+        case .fast: request.qualityLevel = .fast
+        case .balanced: request.qualityLevel = .balanced
+        case .accurate: request.qualityLevel = .accurate
         }
-        lock.unlock()
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        return request
+    }
 
+    private func segmentPersonMaskPixelBuffer(from pixelBuffer: CVPixelBuffer, quality: SegmentationQuality) -> CVPixelBuffer? {
+        let request = Self.makeSegmentationRequest(quality: quality)
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
         do {
             try handler.perform([request])
@@ -541,8 +536,14 @@ public final class VirtualBackgroundProcessor {
         let h = CVPixelBufferGetHeight(currentMask)
         guard clampedSmoothing > 0.01, w > 0, h > 0,
               CVPixelBufferGetPixelFormatType(currentMask) == kCVPixelFormatType_OneComponent8 else {
+            lock.lock()
+            layerStates[layerID]?.hasValidR8Mask = false
+            lock.unlock()
             return currentMask
         }
+
+        smoothingLock.lock()
+        defer { smoothingLock.unlock() }
 
         lock.lock()
         let state = layerStates[layerID] ?? {
@@ -753,7 +754,8 @@ public final class VirtualBackgroundProcessor {
             ? state.r8Buffers[state.r8ActiveIndex]
             : state.latestRawR8Mask
         let minSegInterval: CFTimeInterval = (config.quality == .accurate) ? 0.066 : 0.050
-        let shouldDispatchAsync = (existingCachedMaskPB != nil) && !state.isSegmentingAsync && (now - state.lastSegmentationTime) >= minSegInterval
+        let isAlreadySegmenting = state.isSegmentingAsync
+        let shouldDispatchAsync = (existingCachedMaskPB != nil) && !isAlreadySegmenting && (now - state.lastSegmentationTime) >= minSegInterval
         if shouldDispatchAsync {
             state.isSegmentingAsync = true
             state.lastSegmentationTime = now
@@ -788,6 +790,10 @@ public final class VirtualBackgroundProcessor {
                     self.lock.unlock()
                 }
             }
+        } else if isAlreadySegmenting {
+            // An async Tier 1 segmentation job is already in flight for this layer; wait for it
+            // rather than racing synchronously against `segmentationQueue`.
+            return image
         } else {
             let rawMask: CVPixelBuffer?
             if let rawPB = rawSourcePixelBuffer {
@@ -919,23 +925,7 @@ public final class VirtualBackgroundProcessor {
     // MARK: - Vision Person Segmentation (CIImage Fallback)
 
     private func segmentPersonMaskPixelBuffer(from normalizedImage: CIImage, quality: SegmentationQuality) -> CVPixelBuffer? {
-        lock.lock()
-        let request: VNGeneratePersonSegmentationRequest
-        if let cached = reusableRequests[quality] {
-            request = cached
-        } else {
-            let created = VNGeneratePersonSegmentationRequest()
-            switch quality {
-            case .fast: created.qualityLevel = .fast
-            case .balanced: created.qualityLevel = .balanced
-            case .accurate: created.qualityLevel = .accurate
-            }
-            created.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            reusableRequests[quality] = created
-            request = created
-        }
-        lock.unlock()
-
+        let request = Self.makeSegmentationRequest(quality: quality)
         let handler = VNImageRequestHandler(ciImage: normalizedImage, options: [:])
         do {
             try handler.perform([request])

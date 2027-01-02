@@ -174,14 +174,17 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
 
         // Try zero-copy CoreMediaIO sink connection first; only open legacy SharedFrameBridge
         // when running as an unsigned dev build without an embedded .systemextension.
+        if isBundled {
+            self.sinkClient.startMonitoringDevices()
+        }
         let sinkReady = self.sinkClient.connectIfNeeded()
         let opened = (sinkReady || isBundled) ? true : self.bridge.openForWriting()
 
         if sinkReady || Self.isVirtualCameraRegisteredInSystem() {
             self._state = .active
             self._statusMessage = sinkReady
-                ? "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected)."
-                : "PrismCam Studio Virtual Camera is live and ready."
+                ? "FocalBay Virtual Camera is live (zero-copy CoreMediaIO sink connected)."
+                : "FocalBay Virtual Camera is live and ready."
         } else if opened {
             self._state = .bridgeReady
             if self.isExtensionBundled {
@@ -207,7 +210,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
             // FIX-07: Never leave the UI claiming "Virtual Camera Live" after a sink disconnect!
             self.updateState(
                 .bridgeReady,
-                message: "Virtual Camera disconnected — attempting automatic reconnect (relaunch PrismCam Studio if the camera extension was force-killed)."
+                message: "Virtual Camera disconnected — attempting automatic reconnect (relaunch FocalBay if the camera extension restarted)."
             )
             self.scheduleSinkReconnectTimerIfNeeded()
         }
@@ -250,7 +253,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
                     self.stateLock.withLock {
                         self._wasDisconnectedMidSession = false
                     }
-                    self.updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
+                    self.updateState(.active, message: "FocalBay Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
                 }
             }
             self.sinkReconnectTimer = timer
@@ -281,8 +284,8 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     }
 
     /// Pure post-activation outcome helper: distinguishes immediate sink readiness,
-    /// system-registered startup in progress, and macOS leaving an in-place extension
-    /// replacement unregistered until Camera Extensions is toggled Off → On.
+    /// macOS stale-DAL relaunch needed (extension registered, current process hasn't re-bound),
+    /// and macOS leaving an extension disabled until approved in Camera Extensions settings.
     public static func resolvePostActivationOutcome(
         sinkConnected: Bool,
         systemRegistered: Bool
@@ -290,20 +293,20 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         if sinkConnected {
             return (
                 .active,
-                "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).",
+                "FocalBay Virtual Camera is ready (zero-copy CoreMediaIO sink connected).",
                 false
             )
         }
         if systemRegistered {
             return (
-                .activating,
-                "Camera extension activated — connecting virtual camera sink...",
+                .bridgeReady,
+                "Camera extension activated — relaunch FocalBay once to attach to the updated virtual camera.",
                 false
             )
         }
         return (
             .needsApproval,
-            "Camera extension updated, but macOS hasn't started it yet. In System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ), toggle PrismCam Studio Virtual Camera OFF then back ON.",
+            "Camera extension installed. Enable FocalBay Virtual Camera in System Settings → General → Login Items & Extensions → Camera Extensions (ⓘ), then relaunch FocalBay once if needed.",
             true
         )
     }
@@ -368,7 +371,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
             let shouldPromoteToActive = (_state != .active)
             stateLock.unlock()
             if shouldPromoteToActive {
-                updateState(.active, message: "PrismCam Studio Virtual Camera is live (zero-copy CoreMediaIO sink connected).")
+                updateState(.active, message: "FocalBay Virtual Camera is live (zero-copy CoreMediaIO sink connected).")
             }
             return
         }
@@ -480,7 +483,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         }
 
         if Self.isVirtualCameraRegisteredInSystem() {
-            updateState(.active, message: "PrismCam Studio Virtual Camera is live and visible to video apps.")
+            updateState(.active, message: "FocalBay Virtual Camera is live and visible to video apps.")
         } else if bridge.isOpen {
             if isExtensionBundled {
                 updateState(.bridgeReady, message: "Shared frame bridge ready. Click Install Virtual Camera to register the CoreMediaIO extension.")
@@ -511,24 +514,39 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         stateLock.lock()
         pendingAction = .activate
         _activationGeneration &+= 1
+        let submitGen = _activationGeneration
         _wasDisconnectedMidSession = false
         stateLock.unlock()
 
-        updateState(.activating, message: "Disconnecting active stream and activating PrismCam Studio Virtual Camera extension...")
+        updateState(.activating, message: "Disconnecting active stream and activating FocalBay Virtual Camera extension...")
 
         requestQueue.async { [weak self] in
             guard let self else { return }
             self.stopSinkReconnectTimerOnQueue()
             self.cancelPostActivationCheckOnQueue()
-            // Release any open CoreMediaIO sink stream before sysextd swaps the extension process.
+            // Release any open CoreMediaIO sink stream and give `_cmiodalassistants` 350 ms
+            // to finish asynchronous XPC teardown before `sysextd` swaps the extension binary.
+            let wasConnected = self.sinkClient.isConnected
             self.sinkClient.disconnect(notify: false)
 
-            let request = OSSystemExtensionRequest.activationRequest(
-                forExtensionWithIdentifier: self.extensionIdentifier,
-                queue: self.requestQueue
-            )
-            request.delegate = self
-            OSSystemExtensionManager.shared.submitRequest(request)
+            let submit = { [weak self] in
+                guard let self else { return }
+                let stillCurrent: Bool = self.stateLock.withLock {
+                    self._activationGeneration == submitGen && self.pendingAction == .activate
+                }
+                guard stillCurrent else { return }
+                let request = OSSystemExtensionRequest.activationRequest(
+                    forExtensionWithIdentifier: self.extensionIdentifier,
+                    queue: self.requestQueue
+                )
+                request.delegate = self
+                OSSystemExtensionManager.shared.submitRequest(request)
+            }
+            if wasConnected {
+                self.requestQueue.asyncAfter(deadline: .now() + .milliseconds(350), execute: submit)
+            } else {
+                submit()
+            }
         }
     }
 
@@ -545,7 +563,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         _activationGeneration &+= 1
         stateLock.unlock()
 
-        updateState(.activating, message: "Requesting macOS to uninstall PrismCam Studio Virtual Camera extension...")
+        updateState(.activating, message: "Requesting macOS to uninstall FocalBay Virtual Camera extension...")
 
         requestQueue.async { [weak self] in
             guard let self else { return }
@@ -597,7 +615,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
         Self.logger.info("Virtual camera extension awaiting user approval in System Settings")
         updateState(
             .needsApproval,
-            message: "In System Settings → General → Login Items & Extensions, click (i) next to Camera Extensions and switch PrismCam Studio Virtual Camera ON."
+            message: "In System Settings → General → Login Items & Extensions, click (i) next to Camera Extensions and switch FocalBay Virtual Camera ON."
         )
         DispatchQueue.main.async {
             Self.openCameraExtensionsSettings()
@@ -621,7 +639,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
             if sinkClient.connectIfNeeded() {
                 stopSinkReconnectTimerOnQueue()
                 cancelPostActivationCheckOnQueue()
-                updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
+                updateState(.active, message: "FocalBay Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
             } else {
                 // Stay honest while macOS spins up the replacement CMIOExtension host process.
                 updateState(.activating, message: "Camera extension updated — waiting for macOS to start the virtual camera...")
@@ -636,27 +654,27 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
                     guard stillCurrent else { return }
                     if self.sinkClient.isConnected || self.sinkClient.connectIfNeeded() {
                         self.stopSinkReconnectTimerOnQueue()
-                        self.updateState(.active, message: "PrismCam Studio Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
+                        self.updateState(.active, message: "FocalBay Virtual Camera is ready (zero-copy CoreMediaIO sink connected).")
                         return
                     }
                     let outcome = Self.resolvePostActivationOutcome(
                         sinkConnected: false,
                         systemRegistered: Self.isVirtualCameraRegisteredInSystem()
                     )
-                    if outcome.needsToggleRecovery {
-                        Self.logger.warning("Extension activated cleanly but macOS has not registered the virtual camera device after 4s; prompting Camera Extensions toggle recovery")
+                    if outcome.needsToggleRecovery || outcome.state == .bridgeReady {
+                        Self.logger.warning("Extension activated cleanly but sink did not re-attach within 6s (registered=\(Self.isVirtualCameraRegisteredInSystem())); surfacing clean recovery action")
                         self.updateState(outcome.state, message: outcome.message)
                     }
                 }
                 postActivationCheckWorkItem = workItem
-                requestQueue.asyncAfter(deadline: .now() + .seconds(4), execute: workItem)
+                requestQueue.asyncAfter(deadline: .now() + .seconds(6), execute: workItem)
             }
         case (.activate, .willCompleteAfterReboot):
             Self.logger.info("Virtual camera extension activation pending reboot")
             updateState(.needsApproval, message: "Virtual Camera extension installed. Restart macOS to finish activation.")
         case (.deactivate, .completed):
             Self.logger.info("Virtual camera extension deactivated")
-            updateState(.inactive, message: "PrismCam Studio Virtual Camera extension has been uninstalled.")
+            updateState(.inactive, message: "FocalBay Virtual Camera extension has been uninstalled.")
         case (.deactivate, .willCompleteAfterReboot):
             Self.logger.info("Virtual camera extension deactivation pending reboot")
             updateState(.inactive, message: "Virtual Camera extension removal will complete after restarting macOS.")
@@ -699,7 +717,7 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
     }
 
     private static func unsignedBuildGuidance(bridgePath: String) -> String {
-        "Shared-memory frame bridge is active (\(bridgePath)). Running an unsigned SwiftPM build without an embedded .systemextension. To activate the macOS CoreMediaIO Virtual Camera, open Extension/project.yml in Xcode, assign your Apple Developer Team ID, and build & run the signed PrismCamStudio.app from /Applications."
+        "Shared-memory frame bridge is active (\(bridgePath)). Running an unsigned SwiftPM build without an embedded .systemextension. To activate the macOS CoreMediaIO Virtual Camera, open Extension/project.yml in Xcode, assign your Apple Developer Team ID, and build & run the signed FocalBay.app from /Applications."
     }
 
     private static func describeSystemExtensionError(_ error: Error) -> String {
@@ -708,11 +726,11 @@ public final class VirtualCameraController: NSObject, OSSystemExtensionRequestDe
            let code = OSSystemExtensionError.Code(rawValue: nsError.code) {
             switch code {
             case .unsupportedParentBundleLocation:
-                return "Move PrismCamStudio.app into /Applications before installing the Virtual Camera extension."
+                return "Move FocalBay.app into /Applications before installing the Virtual Camera extension."
             case .missingEntitlement:
-                return "Missing System Extension entitlement. Sign PrismCamStudio.app in Xcode with an Apple Developer Team ID."
+                return "Missing System Extension entitlement. Sign FocalBay.app in Xcode with an Apple Developer Team ID."
             case .extensionNotFound:
-                return "Embedded extension com.prismcam.studio.cameraextension.systemextension was not found inside the app bundle."
+                return "Embedded extension dev.aimickyj.prismcam.cameraextension.systemextension was not found inside the app bundle."
             case .authorizationRequired:
                 return "Administrator authorization is required to install or remove the Virtual Camera extension."
             case .requestCanceled:

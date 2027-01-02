@@ -169,12 +169,17 @@ public final class SourceManager {
     /// - Creates and starts providers for newly added sources
     /// - Updates existing providers whose configuration changed (replacing if provider class changed)
     /// - Stops and removes providers no longer present in `configs`
-    public func syncSources(_ configs: [VideoSourceConfig], deferredStartIDs: Set<UUID> = []) {
+    public func syncSources(
+        _ configs: [VideoSourceConfig],
+        cuePausedIDs: Set<UUID> = [],
+        deferredStartIDs: Set<UUID> = []
+    ) {
         let incomingByID = Dictionary(configs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var toStop: [VideoFrameProvider] = []
         var toStart: [VideoFrameProvider] = []
         var toUpdate: [(VideoFrameProvider, VideoSourceConfig)] = []
+        var mediaCueUpdates: [(MediaAndPlaylistProvider, Bool)] = []
 
         lock.lock()
         let audioCallback = _onSystemAudioSampleBuffer
@@ -214,6 +219,7 @@ public final class SourceManager {
                     } else if let mediaProvider = existing as? MediaAndPlaylistProvider {
                         mediaProvider.onAudioSampleBuffer = medCB
                         mediaProvider.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        mediaCueUpdates.append((mediaProvider, cuePausedIDs.contains(config.id)))
                     }
                     if existing.config != config {
                         toUpdate.append((existing, config))
@@ -233,6 +239,7 @@ public final class SourceManager {
                         mobile.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                     } else if let media = replacement as? MediaAndPlaylistProvider {
                         media.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                        mediaCueUpdates.append((media, cuePausedIDs.contains(config.id)))
                     }
                     providers[config.id] = replacement
                     if !deferredStartIDs.contains(config.id) {
@@ -253,6 +260,7 @@ public final class SourceManager {
                     mobile.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
                 } else if let media = created as? MediaAndPlaylistProvider {
                     media.onNewFrame = frameCallback.map { cb in { cb(config.id) } }
+                    mediaCueUpdates.append((media, cuePausedIDs.contains(config.id)))
                 }
                 providers[config.id] = created
                 if !deferredStartIDs.contains(config.id) {
@@ -262,9 +270,13 @@ public final class SourceManager {
         }
         lock.unlock()
 
-        // Execute lifecycle calls outside the lock to prevent re-entrant deadlocks
+        // Execute lifecycle calls outside the lock to prevent re-entrant deadlocks.
+        // Apply cue-paused state BEFORE `start()` so newly preloaded media files cue at t=0 without playing (`OPT-01`).
         for provider in toStop {
             provider.stop()
+        }
+        for (media, cuePaused) in mediaCueUpdates {
+            media.setCuePaused(cuePaused)
         }
         for (provider, config) in toUpdate {
             provider.updateConfig(config)
@@ -275,9 +287,14 @@ public final class SourceManager {
     }
 
     /// Synchronizes only sources whose IDs are in `activeIDs` (useful for starting only active/preview scene sources).
-    public func syncSources(_ allConfigs: [VideoSourceConfig], activeIDs: Set<UUID>, deferredStartIDs: Set<UUID> = []) {
+    public func syncSources(
+        _ allConfigs: [VideoSourceConfig],
+        activeIDs: Set<UUID>,
+        cuePausedIDs: Set<UUID> = [],
+        deferredStartIDs: Set<UUID> = []
+    ) {
         let filtered = allConfigs.filter { activeIDs.contains($0.id) }
-        syncSources(filtered, deferredStartIDs: deferredStartIDs)
+        syncSources(filtered, cuePausedIDs: cuePausedIDs, deferredStartIDs: deferredStartIDs)
     }
 
     /// Starts a previously deferred provider (for example after the user approves imported network sources).

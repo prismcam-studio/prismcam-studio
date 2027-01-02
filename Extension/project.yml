@@ -11,8 +11,12 @@ settings:
     ONLY_ACTIVE_ARCH: NO
     SWIFT_VERSION: "5.0"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
-    MARKETING_VERSION: "1.7.1"
-    CURRENT_PROJECT_VERSION: "10701"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "20000"
+    # Decoupled Camera Extension version — ONLY bump when Extension/ or CMIOCameraProvider.swift changes
+    # so routine app updates never force macOS sysextd to swap a healthy running virtual camera!
+    EXTENSION_SHORT_VERSION: "2.0.0"
+    EXTENSION_BUILD_VERSION: "20000"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
     DEAD_CODE_STRIPPING: YES
@@ -103,11 +107,11 @@ targets:
             xcrun -sdk macosx metallib "${AIR_OUT}" -o "${OUT_DIR}/default.metallib"
             echo "Compiled precompiled Metal shader library: ${OUT_DIR}/default.metallib"
           else
-            echo "note: Metal CLI toolchain not installed; PrismCam Studio will fall back to runtime shader compilation."
+            echo "note: Metal CLI toolchain not installed; FocalBay will fall back to runtime shader compilation."
           fi
     settings:
       base:
-        PRODUCT_NAME: "PrismCam Studio"
+        PRODUCT_NAME: "FocalBay"
         PRODUCT_MODULE_NAME: PrismCamStudio
         PRODUCT_BUNDLE_IDENTIFIER: dev.aimickyj.prismcam
         INFOPLIST_FILE: PrismCamStudio-Info.plist

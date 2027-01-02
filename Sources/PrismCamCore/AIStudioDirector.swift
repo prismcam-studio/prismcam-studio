@@ -628,10 +628,10 @@ public enum AIStudioDirectorClient {
             : ""
 
         return """
-        You are an expert studio cinematographer optimizing a live macOS webcam frame in PrismCam Studio.
+        You are an expert studio cinematographer optimizing a live macOS webcam frame in FocalBay.
         Target look: \(goal.rawValue) — \(goal.promptDescription)\(noteLine)\(passNote)
 
-        Current PrismCam color settings:
+        Current FocalBay color settings:
         exposure=\(String(format: "%.2f", currentColor.exposure)), brightness=\(String(format: "%.2f", currentColor.brightness)), contrast=\(String(format: "%.2f", currentColor.contrast)), saturation=\(String(format: "%.2f", currentColor.saturation)), gamma=\(String(format: "%.2f", currentColor.gamma)), temperature=\(String(format: "%.2f", currentColor.temperature)), tint=\(String(format: "%.2f", currentColor.tint)), sharpness=\(String(format: "%.2f", currentColor.sharpness)), vignette=\(String(format: "%.2f", currentColor.vignette))
         \(hwLine)
 
@@ -897,7 +897,7 @@ public enum AIStudioDirectorClient {
 
         let extractedText = extractAssistantText(from: data, provider: provider)
         guard let text = extractedText, let recipe = AIStudioLookRecipe.parse(from: text) else {
-            throw AIStudioDirectorError.unparseableResponse("The model responded, but did not return valid PrismCam look JSON.")
+            throw AIStudioDirectorError.unparseableResponse("The model responded, but did not return valid FocalBay look JSON.")
         }
         return recipe
     }

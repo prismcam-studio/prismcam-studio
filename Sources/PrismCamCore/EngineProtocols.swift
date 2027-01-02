@@ -611,8 +611,29 @@ public enum ProjectSerializer {
     public static var defaultProjectURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
-        let dir = appSupport.appendingPathComponent("PrismCamStudio", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("FocalBay", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("workspace.prismcam.json")
+        return dir.appendingPathComponent("workspace.focalbay.json")
+    }
+
+    /// Legacy workspace location from PrismCam Studio (auto-imported seamlessly on first launch of FocalBay).
+    public static var legacyProjectURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
+        return appSupport
+            .appendingPathComponent("PrismCamStudio", isDirectory: true)
+            .appendingPathComponent("workspace.prismcam.json")
+    }
+
+    /// Resolves the workspace file to read on startup: prefers `defaultProjectURL`, falling back seamlessly
+    /// to `legacyProjectURL` so existing PrismCam Studio users keep all scenes, cameras, LUTs, and settings.
+    public static var resolvedInitialProjectURL: URL {
+        if FileManager.default.fileExists(atPath: defaultProjectURL.path) {
+            return defaultProjectURL
+        }
+        if FileManager.default.fileExists(atPath: legacyProjectURL.path) {
+            return legacyProjectURL
+        }
+        return defaultProjectURL
     }
 }

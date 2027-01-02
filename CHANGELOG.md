@@ -1,6 +1,27 @@
 # Changelog
 
-All notable changes to **PrismCam Studio** are documented here.
+All notable changes to **FocalBay** *(formerly PrismCam Studio)* are documented here.
+
+## [2.0.0] — 2027-01-02
+
+### Rebranded to FocalBay + Native Tier 1 Metal Polish + Presentation, Preload & Extension Hardening
+- **New Name — FocalBay (`FocalBay.app` / `FocalBay Virtual Camera`)**: Renamed the app, Virtual Camera display name, menu bar controls, recordings (`FocalBay_*.mp4`), and documentation from *PrismCam Studio* to **FocalBay** to eliminate name collisions with existing "PrismCam" products. Kept internal bundle & system extension identifiers (`dev.aimickyj.prismcam` / `dev.aimickyj.prismcam.cameraextension`) intact and added automatic workspace import (`~/Library/Application Support/PrismCamStudio/workspace.prismcam.json` → `~/Library/Application Support/FocalBay/workspace.focalbay.json`) plus dual `FocalBay_` / `PrismCam_` recent-take discovery so existing users upgrade with zero lost scenes or re-permissions. *(Upgrading from v1.7.x uses a one-time DMG drag or `brew install --cask focalbay/tap/focalbay` due to the `.app` bundle rename; future 2.x updates install in 1 click.)*
+- **Zero-CoreImage Tier 1 Metal Sharpness & Studio Skin Smooth + Tier 2 & Webcam Hardening (`PR #2` / `Issue #1`)**:
+  - Added single-pass FP16 luminance sharpening (`kHasSharpen`) and analytical rotated face-ellipse + eye-exclusion bilateral Studio Skin Smooth (`kHasSkinSmooth`) directly to `MetalFastCompositor` and `PrismCamShaders.metal` across BGRA, `420v`/`420f` NV12, and YUV422, keeping Sharpness, Studio Skin Smooth, and all 4 **Auto-Tune** goals 100% on Tier 1 Metal with zero `CIContext` initialization.
+  - Hardened Tier 2 CoreImage fallback: raw un-blurred `CVPixelBuffer` Vision routing, cached quarter-res beauty masks, lock-free triple-buffered `OneComponent8` Virtual Background temporal smoothing, and async double-buffered `StudioCompositor.renderToPixelBufferAsync`.
+  - Ranked webcam capture formats by aspect-matched usable pixel area (`WebcamSourceProvider.selectBestFormatIndex`) so 16:9 `1920×1080` beats square Center Stage `1552×1552` on widescreen canvases; defaulted `lowLightBoost` to `false` and raised the 30 fps low-light floor to 24 fps.
+- **Stable Camera Extension Lifecycle & Persistent Reconnect**:
+  - Decoupled the Camera Extension's version (`EXTENSION_SHORT_VERSION` / `EXTENSION_BUILD_VERSION`, now `2.0.0` / `20000`) from routine app releases so future app updates leave the already-approved extension untouched with zero `Ext Update` badge, zero `sysextd` swaps, and zero System Settings toggles unless extension code actually changes.
+  - Fixed `CMIOSinkClient` tearing down its `kCMIOHardwarePropertyDevices` listener on disconnect (listener now stays registered across disconnects so `onDeviceArrived` fires automatically).
+  - Added a 350 ms CoreMediaIO teardown settle delay before in-place extension replacement and a 1-click **Relaunch** action if macOS's in-process CoreMediaIO DAL cache needs a fresh session.
+- **Protected Custom Scenes & Queued Studio Preview (`NEW-02`, `NEW-03`)**: Tagged app-managed presentation scenes with `ScenePreset.managedPresenterID` (automatically cleared on user edits or duplication, `nil` for legacy/custom layouts). One-click Share never repurposes user-authored scenes or a queued Studio Mode Preview, explicitly builds the screen + visible presenter camera pair, and keeps hidden clips and their audio off Program.
+- **Non-Destructive Verified Copy Exports (`NEW-04`)**: Added `VideoRecorder.nextAvailableVerifiedCopyURL(for:)` and hardened `exportVerifiedCopy(from:to:)` to refuse overwriting existing files, validate source playability before touching disk, remux into a hidden sibling temp file, validate output tracks & duration, stamp the finalized marker, and move atomically. Relabeled missing finalization metadata honestly as **Unverified**.
+- **Cue-Paused Offstage Media Preloading (`OPT-01`)**: Separated `StudioDemandPlan.programActiveSourceIDs` from `cuePausedSourceIDs`. Hovering a scene, queuing it in Studio Mode Preview, or entering 10 s warm grace now loads frame 0 paused at `t = 0.000 s` without silently advancing movie timelines (with an opt-in **Continue playing while offstage** toggle for clips that should keep rolling).
+- **Camera Frame Readiness Before Lifting Hold, Simple Camera Single Source of Truth & Live-Safe Updater (`NEW-03`, `FIX-08`, `UPD-01`)**:
+  - `returnToCameraScene()` now wakes only the verified destination camera while Privacy Hold + master mute stay on air, waiting up to 2.5 s for a real camera frame before lifting Hold (failing closed on Hold with an explicit override if the camera is unplugged or blocked).
+  - Unified `primaryCameraLayerBinding` onto `StudioPresentationSafety.resolveAITargetLayer` so Simple Mode never binds a hidden camera placed above a visible camera, and displays the active target layer name inline.
+  - Updated the in-app updater sheet to make **Install After Session** the default action whenever recording, streaming, or external Virtual Camera viewers are active.
+  - Replaced hardcoded MCP `serverInfo.version` with live `CFBundleShortVersionString` lookup.
 
 ## [1.7.1] — 2026-12-30
 

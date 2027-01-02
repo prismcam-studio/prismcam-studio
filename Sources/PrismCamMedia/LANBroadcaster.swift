@@ -141,8 +141,8 @@ public final class LANBroadcaster: @unchecked Sendable {
     // MARK: - Lifecycle
 
     public init(serviceName: String? = nil, jpegQuality: CGFloat = 0.78) {
-        let hostName = Host.current().localizedName ?? "PrismCam Studio"
-        self._serviceName = serviceName ?? "PrismCam (\(hostName))"
+        let hostName = Host.current().localizedName ?? "FocalBay"
+        self._serviceName = serviceName ?? "FocalBay (\(hostName))"
         self._jpegQuality = max(0.1, min(1.0, jpegQuality))
     }
 
@@ -663,7 +663,7 @@ public final class LANBroadcaster: @unchecked Sendable {
                 on: connection,
                 status: "401 Unauthorized",
                 contentType: "text/plain; charset=utf-8",
-                body: Data("401 Unauthorized — Provide a valid PrismCam access token (?token= or X-PrismCam-Token).".utf8)
+                body: Data("401 Unauthorized — Provide a valid FocalBay access token (?token= or X-PrismCam-Token).".utf8)
             )
             return
         }
@@ -909,7 +909,7 @@ public final class LANBroadcaster: @unchecked Sendable {
         <head>
           <meta charset="utf-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1" />
-          <title>\(title) — PrismCam LAN Feed</title>
+          <title>\(title) — FocalBay LAN Feed</title>
           <style>
             :root { color-scheme: dark; }
             * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -972,7 +972,7 @@ public final class LANBroadcaster: @unchecked Sendable {
           </header>
           <main>
             <div class="stage">
-              <img src="\(streamPath)" alt="PrismCam Live Stream" />
+              <img src="\(streamPath)" alt="FocalBay Live Stream" />
             </div>
           </main>
         </body>

@@ -300,6 +300,9 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
     // Media File & Playlist
     public var filePath: String?
     public var loopMedia: Bool
+    /// When true, media files keep advancing their timeline offstage (hover, Studio Preview, warm grace).
+    /// Defaults to false so preloaded clips hold cleanly at their cue point until cut live to Program (`OPT-01`).
+    public var continuePlayingOffstage: Bool
     public var playlist: PlaylistConfig
 
     // IP Camera / RTSP / MJPEG / LAN / NDI Stream
@@ -343,6 +346,7 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         requiresConnectionConfirmation: Bool = false,
         filePath: String? = nil,
         loopMedia: Bool = true,
+        continuePlayingOffstage: Bool = false,
         playlist: PlaylistConfig = PlaylistConfig(),
         streamURL: String? = nil,
         streamUsername: String? = nil,
@@ -375,6 +379,7 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         self.requiresConnectionConfirmation = requiresConnectionConfirmation
         self.filePath = filePath
         self.loopMedia = loopMedia
+        self.continuePlayingOffstage = continuePlayingOffstage
         self.playlist = playlist
         self.streamURL = streamURL
         self.streamUsername = streamUsername
@@ -394,7 +399,7 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         case displayID, windowID, windowTitle, windowOwnerBundleID, windowOwnerAppName
         case showCursor, excludeOwnWindows, captureSystemAudio, playAudioAcrossScenes, screenCropRect, autoFit1080p
         case requiresConnectionConfirmation
-        case filePath, loopMedia, playlist
+        case filePath, loopMedia, continuePlayingOffstage, playlist
         case streamURL, streamUsername, streamPassword, ndiSourceName
         case mobilePort, webURL, webCustomCSS
         case primaryColor, secondaryColor, useGradient, whiteboardStyle
@@ -421,6 +426,7 @@ public struct VideoSourceConfig: Codable, Identifiable, Equatable {
         requiresConnectionConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requiresConnectionConfirmation) ?? false
         filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
         loopMedia = try c.decodeIfPresent(Bool.self, forKey: .loopMedia) ?? true
+        continuePlayingOffstage = try c.decodeIfPresent(Bool.self, forKey: .continuePlayingOffstage) ?? false
         playlist = try c.decodeIfPresent(PlaylistConfig.self, forKey: .playlist) ?? PlaylistConfig()
         streamURL = try c.decodeIfPresent(String.self, forKey: .streamURL)
         streamUsername = try c.decodeIfPresent(String.self, forKey: .streamUsername)
@@ -781,7 +787,7 @@ public struct LowerThirdConfig: Codable, Equatable {
     public init(
         enabled: Bool = false,
         title: String = "Alex Rivera",
-        subtitle: String = "Live on PrismCam Studio",
+        subtitle: String = "Live on FocalBay",
         style: LowerThirdStyle = .minimalGlass,
         accentColor: RGBA = .accent,
         backgroundColor: RGBA = .darkSlate,
@@ -1010,23 +1016,50 @@ public enum LayoutTemplate: String, CaseIterable, Identifiable {
 
 public struct ScenePreset: Codable, Identifiable, Equatable {
     public var id: UUID
-    public var name: String
-    public var layers: [SceneLayer]
-    public var backgroundColor: RGBA
+    public var name: String {
+        didSet { if name != oldValue { managedPresenterID = nil } }
+    }
+    public var layers: [SceneLayer] {
+        didSet { if layers != oldValue { managedPresenterID = nil } }
+    }
+    public var backgroundColor: RGBA {
+        didSet { if backgroundColor != oldValue { managedPresenterID = nil } }
+    }
     public var hotkeyDigit: Int? // 1...9
+
+    /// Ownership marker set strictly on app-managed presentation scenes eligible for reuse by
+    /// one-click Share (`NEW-02`). Automatically cleared on any user edit (`name`, `layers`, `backgroundColor`),
+    /// `nil` for legacy/user-authored scenes, and invalidated when duplicated (new `id`).
+    public internal(set) var managedPresenterID: UUID? = nil
 
     public init(
         id: UUID = UUID(),
         name: String,
         layers: [SceneLayer] = [],
         backgroundColor: RGBA = RGBA(r: 0.05, g: 0.06, b: 0.08, a: 1),
-        hotkeyDigit: Int? = nil
+        hotkeyDigit: Int? = nil,
+        managedPresenterID: UUID? = nil
     ) {
         self.id = id
         self.name = name
         self.layers = layers
         self.backgroundColor = backgroundColor
         self.hotkeyDigit = hotkeyDigit
+        self.managedPresenterID = managedPresenterID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, layers, backgroundColor, hotkeyDigit, managedPresenterID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        layers = try c.decodeIfPresent([SceneLayer].self, forKey: .layers) ?? []
+        backgroundColor = try c.decodeIfPresent(RGBA.self, forKey: .backgroundColor) ?? RGBA(r: 0.05, g: 0.06, b: 0.08, a: 1)
+        hotkeyDigit = try c.decodeIfPresent(Int.self, forKey: .hotkeyDigit)
+        managedPresenterID = try c.decodeIfPresent(UUID.self, forKey: .managedPresenterID)
     }
 }
 
@@ -1141,7 +1174,7 @@ public struct RecordingConfig: Codable, Equatable {
     public var includeAudio: Bool
 
     public init(
-        outputDirectory: String = NSHomeDirectory() + "/Movies/PrismCam",
+        outputDirectory: String = NSHomeDirectory() + "/Movies/FocalBay",
         codec: RecordingCodec = .h264,
         videoBitrateKbps: Int = 12000,
         audioBitrateKbps: Int = 192,
@@ -1162,7 +1195,7 @@ public struct RecordingConfig: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? (NSHomeDirectory() + "/Movies/PrismCam")
+        outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory) ?? (NSHomeDirectory() + "/Movies/FocalBay")
         codec = try c.decodeIfPresent(RecordingCodec.self, forKey: .codec) ?? .h264
         videoBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .videoBitrateKbps) ?? 12000
         audioBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .audioBitrateKbps) ?? 192
@@ -1426,7 +1459,7 @@ public struct StudioProject: Codable, Equatable {
         lanBroadcastAllowRemoteNetwork: Bool = false,
         lanBroadcastPort: UInt16 = 8900,
         ndiOutputEnabled: Bool = false,
-        ndiOutputName: String = "PrismCam Studio",
+        ndiOutputName: String = "FocalBay",
         virtualAudioRoutingEnabled: Bool = false,
         virtualAudioOutputUID: String? = nil,
         virtualAudioMixMinusEnabled: Bool = true,
@@ -1503,7 +1536,7 @@ public struct StudioProject: Codable, Equatable {
         lanBroadcastAllowRemoteNetwork = try c.decodeIfPresent(Bool.self, forKey: .lanBroadcastAllowRemoteNetwork) ?? false
         lanBroadcastPort = try c.decodeIfPresent(UInt16.self, forKey: .lanBroadcastPort) ?? 8900
         ndiOutputEnabled = try c.decodeIfPresent(Bool.self, forKey: .ndiOutputEnabled) ?? false
-        ndiOutputName = try c.decodeIfPresent(String.self, forKey: .ndiOutputName) ?? "PrismCam Studio"
+        ndiOutputName = try c.decodeIfPresent(String.self, forKey: .ndiOutputName) ?? "FocalBay"
         virtualAudioRoutingEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualAudioRoutingEnabled) ?? false
         virtualAudioOutputUID = try c.decodeIfPresent(String.self, forKey: .virtualAudioOutputUID)
         virtualAudioMixMinusEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualAudioMixMinusEnabled) ?? true
@@ -1566,7 +1599,7 @@ public struct StudioProject: Codable, Equatable {
             layers: [SceneLayer(name: "Primary Camera", sourceID: camSource.id)],
             hotkeyDigit: 1
         )
-        let p2 = ScenePreset(
+        var p2 = ScenePreset(
             name: "2 · Screen + PiP",
             layers: [
                 SceneLayer(name: "Desktop Share", sourceID: deskSource.id),
@@ -1584,6 +1617,7 @@ public struct StudioProject: Codable, Equatable {
             ],
             hotkeyDigit: 2
         )
+        p2.managedPresenterID = p2.id
         let p3 = ScenePreset(
             name: "3 · Whiteboard",
             layers: [

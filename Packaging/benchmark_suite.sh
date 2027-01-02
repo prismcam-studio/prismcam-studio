@@ -14,8 +14,9 @@ resolve_binary() {
     fi
 
     local candidates=(
+        "/Applications/FocalBay.app/Contents/MacOS/FocalBay"
+        "$ROOT_DIR/dist/FocalBay.app/Contents/MacOS/FocalBay"
         "/Applications/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
-        "$ROOT_DIR/dist/PrismCam Studio.app/Contents/MacOS/PrismCam Studio"
         "$ROOT_DIR/.build/release/PrismCamStudio"
         "$ROOT_DIR/.build/arm64-apple-macosx/release/PrismCamStudio"
         "$ROOT_DIR/.build/debug/PrismCamStudio"
@@ -29,14 +30,14 @@ resolve_binary() {
         fi
     done
 
-    echo "ERROR: Could not locate PrismCam Studio binary. Pass path as \$1 or build the app first." >&2
+    echo "ERROR: Could not locate FocalBay binary. Pass path as \$1 or build the app first." >&2
     return 1
 }
 
 BIN="$(resolve_binary "${1:-}")"
 
 echo "================================================================"
-echo " PrismCam Studio — Pre-Release Smoke & Performance Gate"
+echo " FocalBay — Pre-Release Smoke & Performance Gate"
 echo " Binary: $BIN"
 echo "================================================================"
 echo ""

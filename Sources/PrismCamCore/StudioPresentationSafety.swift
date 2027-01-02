@@ -78,7 +78,8 @@ public enum StudioPresentationSafety {
         preferredCameraPresetID: UUID?,
         isPrivacyHoldActive: Bool,
         currentMasterMuted: Bool,
-        preHoldMasterMuted: Bool
+        preHoldMasterMuted: Bool,
+        targetCameraHasFreshFrame: Bool = true
     ) -> ReturnToCameraOutcome {
         if hasVisibleGlobalCaptureLayer(in: project) {
             return ReturnToCameraOutcome(
@@ -108,6 +109,17 @@ public enum StudioPresentationSafety {
                 shouldLiftHold: false,
                 resultingMasterMuted: true,
                 reason: "No camera-only scene available — Privacy Hold kept active so shared content stays off air."
+            )
+        }
+
+        if isPrivacyHoldActive && !targetCameraHasFreshFrame {
+            return ReturnToCameraOutcome(
+                succeeded: false,
+                targetPresetID: target.id,
+                shouldKeepOrEnableHold: true,
+                shouldLiftHold: false,
+                resultingMasterMuted: true,
+                reason: "Waiting for a live frame from \(target.name) — Privacy Hold kept active."
             )
         }
 
@@ -167,50 +179,50 @@ public enum StudioPresentationSafety {
         }
 
         let protectedCameraID = prePresentationCameraPresetID
-        let activeIdx = project.presets.firstIndex(where: { $0.id == project.activePresetID })
+        let queuedPreviewID = project.studioModeEnabled ? project.previewPresetID : nil
+        let kindBySourceID = Dictionary(project.sources.map { ($0.id, $0.kind) }, uniquingKeysWith: { first, _ in first })
+
+        // Strict eligibility check (`NEW-02`): one-click Share ONLY reuses an unedited app-managed
+        // presentation slot and NEVER repurposes a user-authored layout, a scene with extra/hidden
+        // media layers, or a queued Studio Mode Preview scene.
+        func isEligibleManagedPresenterSlot(_ scene: ScenePreset) -> Bool {
+            guard scene.managedPresenterID == scene.id,
+                  scene.id != protectedCameraID,
+                  scene.id != queuedPreviewID,
+                  let first = scene.layers.first,
+                  let firstKind = kindBySourceID[first.sourceID],
+                  isCaptureSourceKind(firstKind),
+                  scene.layers.allSatisfy({ $0.isVisible && $0.transform.opacity > 0.001 }) else {
+                return false
+            }
+            if scene.layers.count == 1 {
+                return templateCameraLayer == nil
+            }
+            guard scene.layers.count == 2,
+                  let secondKind = kindBySourceID[scene.layers[1].sourceID],
+                  isCameraSourceKind(secondKind) else {
+                return false
+            }
+            return scene.layers[1].sourceID == templateCameraLayer?.sourceID
+        }
 
         let presIdx: Int = {
             if let reuseID = reusablePresentationPresetID,
-               reuseID != protectedCameraID,
-               let idx = project.presets.firstIndex(where: { $0.id == reuseID }),
-               !isCleanCameraOnlyPreset(project.presets[idx], in: project) {
+               let idx = project.presets.firstIndex(where: { $0.id == reuseID && isEligibleManagedPresenterSlot($0) }) {
                 return idx
             }
-            if let idx = activeIdx,
-               project.presets[idx].id != protectedCameraID,
-               !isCleanCameraOnlyPreset(project.presets[idx], in: project),
-               project.presets[idx].layers.contains(where: { layer in
-                   guard let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind else { return false }
-                   return isCaptureSourceKind(kind)
-               }) {
-                reusablePresentationPresetID = project.presets[idx].id
-                return idx
-            }
-            if let existingIdx = project.presets.firstIndex(where: { preset in
-                guard preset.id != protectedCameraID && !isCleanCameraOnlyPreset(preset, in: project) else { return false }
-                return preset.layers.contains(where: { layer in
-                    guard let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind else { return false }
-                    return isCaptureSourceKind(kind)
-                })
-            }) {
+            if let existingIdx = project.presets.firstIndex(where: isEligibleManagedPresenterSlot) {
                 reusablePresentationPresetID = project.presets[existingIdx].id
                 return existingIdx
             }
 
-            var initialLayers: [SceneLayer] = []
-            if var camLayer = templateCameraLayer {
-                camLayer.id = UUID()
-                camLayer.isVisible = true
-                initialLayers.append(camLayer)
-            } else if let camSrc = project.sources.first(where: { isCameraSourceKind($0.kind) }) {
-                initialLayers.append(SceneLayer(name: "Presenter PiP", sourceID: camSrc.id, isVisible: true))
-            }
             let num = project.presets.count + 1
-            let newPreset = ScenePreset(
+            var newPreset = ScenePreset(
                 name: "\(num) · Presentation",
-                layers: initialLayers,
+                layers: [],
                 hotkeyDigit: num <= 9 ? num : nil
             )
+            newPreset.managedPresenterID = newPreset.id
             project.presets.append(newPreset)
             reusablePresentationPresetID = newPreset.id
             return project.presets.count - 1
@@ -218,21 +230,25 @@ public enum StudioPresentationSafety {
 
         let captureSourceIDs = Set(project.sources.filter { isCaptureSourceKind($0.kind) }.map(\.id))
         let replacedSourceIDs = Set(project.presets[presIdx].layers.map(\.sourceID).filter { captureSourceIDs.contains($0) })
-        project.presets[presIdx].layers.removeAll { captureSourceIDs.contains($0.sourceID) }
 
-        let hasCameraInPres = project.presets[presIdx].layers.contains { layer in
-            guard let kind = project.sources.first(where: { $0.id == layer.sourceID })?.kind else { return false }
-            return isCameraSourceKind(kind)
-        }
-        if !hasCameraInPres {
+        // Preserve the existing presenter PiP layer styling if this managed slot already carries the
+        // matching visible camera source; otherwise derive cleanly from the active visible camera layer.
+        let preservedPresenterLayer: SceneLayer? = {
+            if let existingCam = project.presets[presIdx].layers.first(where: { layer in
+                guard layer.isVisible && layer.transform.opacity > 0.001,
+                      let kind = kindBySourceID[layer.sourceID],
+                      isCameraSourceKind(kind) else { return false }
+                return templateCameraLayer == nil || layer.sourceID == templateCameraLayer?.sourceID
+            }) {
+                return existingCam
+            }
             if var camLayer = templateCameraLayer {
                 camLayer.id = UUID()
                 camLayer.isVisible = true
-                project.presets[presIdx].layers.append(camLayer)
-            } else if let camSrc = project.sources.first(where: { isCameraSourceKind($0.kind) }) {
-                project.presets[presIdx].layers.append(SceneLayer(name: "Presenter PiP", sourceID: camSrc.id, isVisible: true))
+                return camLayer
             }
-        }
+            return nil
+        }()
 
         let screenSrc: VideoSourceConfig
         if let window {
@@ -258,17 +274,18 @@ public enum StudioPresentationSafety {
             screenSrc = cfg
         }
 
-        let screenLayer = SceneLayer(name: screenSrc.name, sourceID: screenSrc.id, isVisible: true)
-        project.presets[presIdx].layers.insert(screenLayer, at: 0)
-
-        if project.presets[presIdx].layers.count >= 2 {
-            let kind0 = project.sources.first(where: { $0.id == project.presets[presIdx].layers[0].sourceID })?.kind
-            let kind1 = project.sources.first(where: { $0.id == project.presets[presIdx].layers[1].sourceID })?.kind
-            if let k0 = kind0, isCameraSourceKind(k0), let k1 = kind1, !isCameraSourceKind(k1) {
-                project.presets[presIdx].layers.swapAt(0, 1)
-            }
+        // Explicitly construct the screen + visible presenter camera pair so hidden/non-camera layers
+        // can NEVER be unhidden or mixed onto Program by template application.
+        var builtLayers: [SceneLayer] = [
+            SceneLayer(name: screenSrc.name, sourceID: screenSrc.id, isVisible: true)
+        ]
+        if let presenterLayer = preservedPresenterLayer {
+            builtLayers.append(presenterLayer)
         }
-        LayoutTemplateEngine.apply(template: .presenterBubble, to: &project.presets[presIdx].layers)
+        LayoutTemplateEngine.apply(template: .presenterBubble, to: &builtLayers)
+        project.presets[presIdx].layers = builtLayers
+        let managedID = project.presets[presIdx].id
+        project.presets[presIdx].managedPresenterID = managedID
 
         let referencedSourceIDs: Set<UUID> = {
             var ids = Set<UUID>()

@@ -394,7 +394,7 @@ private func runBenchmarkSuite() -> Never {
     var overlayStack = OverlayStack()
     overlayStack.lowerThird = LowerThirdConfig(
         enabled: true,
-        title: "PrismCam Studio",
+        title: "FocalBay",
         subtitle: "Apple Silicon Metal TBDR",
         style: .minimalGlass
     )
@@ -571,7 +571,7 @@ private func runBenchmarkSuite() -> Never {
     var benchOverlays = OverlayStack()
     benchOverlays.clock.enabled = true
     benchOverlays.textItems = [
-        TextOverlayItem(enabled: true, text: "PrismCam Studio Apple Silicon Benchmark Ticker", isScrollingTicker: true)
+        TextOverlayItem(enabled: true, text: "FocalBay Apple Silicon Benchmark Ticker", isScrollingTicker: true)
     ]
     let size720 = CGSize(width: 1280, height: 720)
     results.append(measureTier(name: "tier1_studio_mode_overlay", budgetP95Ms: 12.0) { idx in
@@ -681,7 +681,7 @@ private func runBenchmarkSuite() -> Never {
     let soakPassed = soakSucceeded && deltaMB < soakBudgetMB
 
     // Print aligned benchmark table
-    print("PrismCam Studio Headless Benchmark — GPU: \(compositor.gpuName)")
+    print("FocalBay Headless Benchmark — GPU: \(compositor.gpuName)")
     print(String(repeating: "-", count: 88))
     print(
         "Benchmark".padding(toLength: 32, withPad: " ", startingAt: 0) + " " +
@@ -764,7 +764,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "PrismCam Studio"
+        window.title = "FocalBay"
         window.minSize = NSSize(width: 1120, height: 680)
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
@@ -854,8 +854,8 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "PrismCam Studio")
-            button.toolTip = "PrismCam Studio Quick Control"
+            button.image = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "FocalBay")
+            button.toolTip = "FocalBay Quick Control"
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -912,11 +912,11 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let showItem = NSMenuItem(title: "Show PrismCam Studio", action: #selector(showMainWindowAction), keyEquivalent: "")
+        let showItem = NSMenuItem(title: "Show FocalBay", action: #selector(showMainWindowAction), keyEquivalent: "")
         showItem.target = self
         menu.addItem(showItem)
 
-        let quitItem = NSMenuItem(title: "Quit PrismCam Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit FocalBay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
         if let button = statusItem?.button {
@@ -928,7 +928,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 symbolName = "video.fill"
             }
-            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "PrismCam Studio")
+            button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "FocalBay")
         }
     }
 
@@ -1001,16 +1001,16 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About PrismCam Studio", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About FocalBay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         let checkUpdatesItem = appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdatesAction), keyEquivalent: "")
         checkUpdatesItem.target = self
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Hide PrismCam Studio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide FocalBay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Quit PrismCam Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit FocalBay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 

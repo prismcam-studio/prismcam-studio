@@ -126,6 +126,7 @@ public final class WebcamSourceProvider: NSObject, VideoFrameProvider, AVCapture
             "obs ",
             "obs-",
             "obs project",
+            "focalbay",
             "prismcam",
             "samplevideo",
             "snap camera",

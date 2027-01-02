@@ -23,4 +23,4 @@ Allow: /
 User-agent: Bingbot
 Allow: /
 
-Sitemap: https://prismcam-studio.github.io/sitemap.xml
+Sitemap: https://focalbay.github.io/sitemap.xml
